@@ -33,6 +33,7 @@ use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
 use pdf_studio_export::pdf_writer::{build_pdf_from_owned_pages, build_pdf_from_pages, PdfImagePage};
 use pdf_studio_export::zip_writer::StoredZipWriter;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
@@ -153,12 +154,15 @@ struct PointerSortSession {
     is_mouse: bool,
     start_x: f32,
     start_y: f32,
+    pending_x: f32,
+    pending_y: f32,
     active: bool,
     over: usize,
     src: String,
     width: f32,
     height: f32,
     hold_timer: Option<i32>,
+    raf_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,11 +183,63 @@ struct ProgressBubbleState {
     done: bool,
 }
 
+thread_local! {
+    /// Non-reactive store for full-resolution page JPEG bytes so reactive Leptos signals
+    /// only hold lightweight page metadata and IDs (never cloning or diffing image buffers).
+    static PAGE_JPEG_STORE: RefCell<HashMap<String, Arc<[u8]>>> = RefCell::new(HashMap::new());
+}
+
+fn store_page_jpeg(id: &str, bytes: Arc<[u8]>) -> usize {
+    let len = bytes.len();
+    PAGE_JPEG_STORE.with(|store| {
+        store.borrow_mut().insert(id.to_string(), bytes);
+    });
+    len
+}
+
+fn get_page_jpeg(id: &str) -> Arc<[u8]> {
+    PAGE_JPEG_STORE.with(|store| {
+        store
+            .borrow()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(&[][..]))
+    })
+}
+
+fn remove_page_jpeg(id: &str) {
+    PAGE_JPEG_STORE.with(|store| {
+        store.borrow_mut().remove(id);
+    });
+}
+
+fn create_jpeg_object_url(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let arr = js_sys::Uint8Array::from(bytes);
+    let parts = js_sys::Array::of1(&arr.buffer());
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type("image/jpeg");
+    if let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts) {
+        if let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) {
+            return url;
+        }
+    }
+    encode_data_url("image/jpeg", bytes)
+}
+
+fn revoke_object_url_if_blob(url: &str) {
+    if url.starts_with("blob:") {
+        let _ = web_sys::Url::revoke_object_url(url);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ScanPageItem {
     id: String,
     name: String,
-    jpeg_bytes: Arc<[u8]>,
+    jpeg_byte_len: usize,
     width: u32,
     height: u32,
     thumb_url: String,
@@ -195,6 +251,12 @@ struct ScanPageItem {
     filter: ScanFilterId,
     adj: ScanAdjustments,
     eraser: Vec<ScanEraseStroke>,
+}
+
+impl ScanPageItem {
+    fn jpeg_bytes(&self) -> Arc<[u8]> {
+        get_page_jpeg(&self.id)
+    }
 }
 
 #[derive(PartialEq)]
@@ -378,7 +440,7 @@ fn page_render_sig(p: &ScanPageItem) -> String {
     format!(
         "{}|{}|{}|{}|{:?}|{:.1},{:.1},{:.1},{:.1}|{:016x}",
         p.id,
-        p.jpeg_bytes.len(),
+        p.jpeg_byte_len,
         p.rotation,
         quad_key(p.quad),
         p.filter,
@@ -767,7 +829,9 @@ fn render_scan_page_rgba_export(
     page: &ScanPageItem,
     max_edge: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    let (src_rgba, sw, sh) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, max_edge)?;
+    let jpeg = page.jpeg_bytes();
+    let (src_rgba, sw, sh) = decode_rotated_rgba(&jpeg, page.rotation, max_edge)?;
+    drop(jpeg);
     let (mut buf, w, h) = if let Some(ref q) = page.quad {
         if !same_quad(q, &FULL_IMAGE_QUAD) && is_sane_quad(q) {
             let (warped, ww, wh) = warp_quad_rgba(&src_rgba, sw as usize, sh as usize, q, None);
@@ -814,7 +878,9 @@ fn render_scan_page_rgba_cached(
     let (src_rgba, sw, sh) = match cached {
         Some(hit) => hit,
         None => {
-            let (decoded, w, h) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, max_edge)?;
+            let jpeg = page.jpeg_bytes();
+            let (decoded, w, h) = decode_rotated_rgba(&jpeg, page.rotation, max_edge)?;
+            drop(jpeg);
             let arc_buf: Arc<[u8]> = Arc::from(decoded);
             if max_edge > 0 {
                 let entry = DecodedSourceEntry {
@@ -929,7 +995,9 @@ fn detect_crop_for_page(page: &ScanPageItem) -> Option<ScanQuad> {
             return Some(quad);
         }
     }
-    let (rgba, w, h) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, 840).ok()?;
+    let jpeg = page.jpeg_bytes();
+    let (rgba, w, h) = decode_rotated_rgba(&jpeg, page.rotation, 840).ok()?;
+    drop(jpeg);
     confident_crop_from_rgba(&rgba, w, h, page.camera_capture)
 }
 
@@ -990,13 +1058,15 @@ async fn scan_camera_frame(
     let upright = rotate(frame.into_rgba8(), angle);
     let (width, height) = upright.dimensions();
     let jpeg_bytes = encode_rgba_jpeg(upright.as_raw(), width, height, 95)?;
+    let id = next_uid("scan");
+    let jpeg_byte_len = store_page_jpeg(&id, Arc::from(jpeg_bytes));
     Ok(ScanPageItem {
-        id: next_uid("scan"),
+        id,
         name,
-        jpeg_bytes: Arc::from(jpeg_bytes),
+        jpeg_byte_len,
         width,
         height,
-        thumb_url: encode_data_url("image/jpeg", &thumb_bytes),
+        thumb_url: create_jpeg_object_url(&thumb_bytes),
         rotation: 0,
         camera_capture: true,
         quad,
@@ -1011,9 +1081,11 @@ async fn scan_camera_frame(
 /// 1:1 port of `renderFilterThumbnailsFast` (`scannerFilters.ts` lines 140–177).
 fn render_filter_thumbnails(page: &ScanPageItem) -> HashMap<ScanFilterId, String> {
     let mut map = HashMap::new();
-    let Ok((src_rgba, sw, sh)) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, 170) else {
+    let jpeg = page.jpeg_bytes();
+    let Ok((src_rgba, sw, sh)) = decode_rotated_rgba(&jpeg, page.rotation, 170) else {
         return map;
     };
+    drop(jpeg);
     let (warped, w, h) = if let Some(ref q) = page.quad {
         if !same_quad(q, &FULL_IMAGE_QUAD) && is_sane_quad(q) {
             let (wp, ww, wh) = warp_quad_rgba(&src_rgba, sw as usize, sh as usize, q, None);
@@ -1034,8 +1106,8 @@ fn render_filter_thumbnails(page: &ScanPageItem) -> HashMap<ScanFilterId, String
             fid,
             ScanAdjustments::default(),
         );
-        if let Ok(jpg) = encode_rgba_jpeg(&buf, w, h, 80) {
-            map.insert(fid, encode_data_url("image/jpeg", &jpg));
+        if let Ok(jpg) = encode_rgba_jpeg(&buf, w, h, 78) {
+            map.insert(fid, create_jpeg_object_url(&jpg));
         }
     }
     map
@@ -1638,7 +1710,13 @@ pub fn CamScanner(
     let drag_index = RwSignal::new(Option::<usize>::None);
     let over_index = RwSignal::new(Option::<usize>::None);
     let sort_ghost = RwSignal::new(Option::<SortGhost>::None);
-    let pointer_sort_session = RwSignal::new(Option::<PointerSortSession>::None);
+    let sort_ghost_ref = NodeRef::<html::Img>::new();
+    let pointer_sort_session = StoredValue::new_local(Option::<PointerSortSession>::None);
+    let arrange_preview_url = RwSignal::new(Option::<(String, String)>::None);
+    let arrange_preview_gen = RwSignal::new(0u64);
+    let page_order = Memo::new(move |_| {
+        pages.with(|list| list.iter().map(|p| p.id.clone()).collect::<Vec<String>>())
+    });
     let suppress_sort_click = RwSignal::new(false);
     let landing_drag_over = RwSignal::new(false);
     let editor_drag_over = RwSignal::new(false);
@@ -1877,12 +1955,14 @@ pub fn CamScanner(
                 thumb_img.height(),
                 76,
             )
-            .map(|b| encode_data_url("image/jpeg", &b))
-            .unwrap_or_else(|_| encode_data_url("image/jpeg", &raw_bytes));
+            .map(|b| create_jpeg_object_url(&b))
+            .unwrap_or_default();
+            let id = next_uid("scan");
+            let jpeg_byte_len = store_page_jpeg(&id, Arc::from(raw_bytes));
             return Some(ScanPageItem {
-                id: next_uid("scan"),
+                id,
                 name: label,
-                jpeg_bytes: Arc::from(raw_bytes),
+                jpeg_byte_len,
                 width: w,
                 height: h,
                 thumb_url,
@@ -1998,7 +2078,7 @@ pub fn CamScanner(
             thumb_rgba.height(),
             75,
         )
-        .map(|b| encode_data_url("image/jpeg", &b))
+        .map(|b| create_jpeg_object_url(&b))
         .unwrap_or_default();
 
         // Only re-encode on the rare mirrored EXIF tags (2, 4, 5, 7); otherwise preserve
@@ -2019,10 +2099,12 @@ pub fn CamScanner(
             (raw_bytes, w, h, angle)
         };
 
+        let id = next_uid("scan");
+        let jpeg_byte_len = store_page_jpeg(&id, Arc::from(jpeg_bytes));
         Some(ScanPageItem {
-            id: next_uid("scan"),
+            id,
             name: label,
-            jpeg_bytes: Arc::from(jpeg_bytes),
+            jpeg_byte_len,
             width: out_w,
             height: out_h,
             thumb_url,
@@ -2435,10 +2517,21 @@ pub fn CamScanner(
         }
         if filter_thumbs_page_id.get_untracked() != page.id {
             filter_thumbs_page_id.set(page.id.clone());
-            filter_thumbs.set(HashMap::new());
+            filter_thumbs.update(|map| {
+                for url in map.values() {
+                    revoke_object_url_if_blob(url);
+                }
+                map.clear();
+            });
         }
         filter_thumbs_key.set(geom_key);
-        filter_thumbs.set(render_filter_thumbnails(&page));
+        let next_thumbs = render_filter_thumbnails(&page);
+        filter_thumbs.update(|map| {
+            for url in map.values() {
+                revoke_object_url_if_blob(url);
+            }
+            *map = next_thumbs;
+        });
     });
 
     // 2. Two-tier interactive preview canvas effect (`720px` instant interactive -> `1200px` crisp debounced upgrade)
@@ -2549,7 +2642,12 @@ pub fn CamScanner(
                 thumbs_debounce_timer.set(None);
             }
             if snapshot.is_empty() {
-                processed_thumbs.set(HashMap::new());
+                processed_thumbs.update(|map| {
+                    for (_, url) in map.values() {
+                        revoke_object_url_if_blob(url);
+                    }
+                    map.clear();
+                });
                 return;
             }
             if in_subtool || processing_io {
@@ -2564,7 +2662,13 @@ pub fn CamScanner(
                     let current_ids: std::collections::HashSet<String> =
                         snapshot.iter().map(|p| p.id.clone()).collect();
                     processed_thumbs.update(|map| {
-                        map.retain(|k, _| current_ids.contains(k));
+                        map.retain(|k, (_, url)| {
+                            let keep = current_ids.contains(k);
+                            if !keep {
+                                revoke_object_url_if_blob(url);
+                            }
+                            keep
+                        });
                     });
                     for p in snapshot {
                         if thumbs_generation.get_untracked() != my_gen
@@ -2599,7 +2703,7 @@ pub fn CamScanner(
                         let fast_thumb = if last_rendered_sig.get_untracked() == live_sig {
                             cached_live_rgba.with_untracked(|slot| {
                                 slot.as_ref().map(|(rgba, _, w, h)| {
-                                    let sc = (240.0 / ((*w).max(*h).max(1) as f32)).min(1.0);
+                                    let sc = (200.0 / ((*w).max(*h).max(1) as f32)).min(1.0);
                                     resize_rgba_smooth(rgba, *w, *h, sc)
                                 })
                             })
@@ -2607,13 +2711,15 @@ pub fn CamScanner(
                             None
                         };
                         let thumb_rgba = fast_thumb.or_else(|| {
-                            render_scan_page_rgba_export(&p, 240).ok()
+                            render_scan_page_rgba_export(&p, 200).ok()
                         });
                         if let Some((rgba, w, h)) = thumb_rgba {
-                            if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, 80) {
-                                let url = encode_data_url("image/jpeg", &jpg);
+                            if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, 76) {
+                                let url = create_jpeg_object_url(&jpg);
                                 processed_thumbs.update(|map| {
-                                    map.insert(p.id.clone(), (sig, url));
+                                    if let Some((_, old_url)) = map.insert(p.id.clone(), (sig, url)) {
+                                        revoke_object_url_if_blob(&old_url);
+                                    }
                                 });
                             }
                         }
@@ -2627,6 +2733,57 @@ pub fn CamScanner(
                 thumbs_debounce_timer.set(Some(tid));
             }
         }
+    });
+
+    // 3b. Async Arranging selected-page preview (renders off the reactive view closure with ObjectURL revocation)
+    Effect::new(move |_| {
+        if current_screen.get() != ScannerScreen::Arranging {
+            return;
+        }
+        let sel = pages.with(|list| {
+            let target = arrange_selected_id.get();
+            target
+                .as_deref()
+                .and_then(|id| list.iter().find(|p| p.id == id).cloned())
+                .or_else(|| list.first().cloned())
+        });
+        let Some(sel_page) = sel else {
+            arrange_preview_url.update(|slot| {
+                if let Some((_, old)) = slot.take() {
+                    revoke_object_url_if_blob(&old);
+                }
+            });
+            return;
+        };
+        let sig = page_render_sig(&sel_page);
+        let already_ready = arrange_preview_url
+            .with_untracked(|slot| slot.as_ref().is_some_and(|(s, _)| s == &sig));
+        if already_ready {
+            return;
+        }
+        let gen = arrange_preview_gen.get_untracked().wrapping_add(1);
+        arrange_preview_gen.set(gen);
+        wasm_bindgen_futures::spawn_local(async move {
+            yield_browser_paint().await;
+            if arrange_preview_gen.get_untracked() != gen {
+                return;
+            }
+            if let Some(url) = render_scan_page_rgba_export(&sel_page, 840)
+                .ok()
+                .and_then(|(rgba, w, h)| encode_rgba_jpeg(&rgba, w, h, 84).ok())
+                .map(|jpg| create_jpeg_object_url(&jpg))
+            {
+                if arrange_preview_gen.get_untracked() != gen {
+                    revoke_object_url_if_blob(&url);
+                    return;
+                }
+                arrange_preview_url.update(|slot| {
+                    if let Some((_, old)) = slot.replace((sig, url)) {
+                        revoke_object_url_if_blob(&old);
+                    }
+                });
+            }
+        });
     });
 
     // 4. Apply Clean-up zoom + pan transform directly onto `<canvas>` (`CamScanner.tsx` lines 1183–1192)
@@ -2772,7 +2929,9 @@ pub fn CamScanner(
         wasm_bindgen_futures::spawn_local(async move {
             busy.set(Some("Detecting orientation…".to_string()));
             yield_browser_paint().await;
-            if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 1000) {
+            let cur_jpeg = cur.jpeg_bytes();
+            if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur_jpeg, cur.rotation, 1000) {
+                drop(cur_jpeg);
                 let (angle, reason, _) = detect_rgba_orientation_smart(&rgba, w, h).await;
                 match angle {
                     90 => {
@@ -2831,7 +2990,9 @@ pub fn CamScanner(
             let mut rotated_count = 0usize;
             for (idx, p) in snapshot.iter().enumerate() {
                 busy.set(Some(format!("Orienting page {} of {total}…", idx + 1)));
-                if let Ok((rgba, w, h)) = decode_rotated_rgba(&p.jpeg_bytes, p.rotation, 1000) {
+                let p_jpeg = p.jpeg_bytes();
+                if let Ok((rgba, w, h)) = decode_rotated_rgba(&p_jpeg, p.rotation, 1000) {
+                    drop(p_jpeg);
                     let (angle, _, _) = detect_rgba_orientation_smart(&rgba, w, h).await;
                     let steps = match angle {
                         90 => 1,
@@ -3158,15 +3319,20 @@ pub fn CamScanner(
                     }
                 }
                 if ev.key() == "Escape" {
-                    if pointer_sort_session.get_untracked().is_some() {
-                        if let Some(sess) = pointer_sort_session.get_untracked() {
-                            if let Some(tid) = sess.hold_timer {
+                    let had_sort = pointer_sort_session.with_value(|slot| slot.is_some());
+                    if had_sort {
+                        pointer_sort_session.update_value(|slot| {
+                            if let Some(sess) = slot.take() {
                                 if let Some(w) = web_sys::window() {
-                                    w.clear_timeout_with_handle(tid);
+                                    if let Some(tid) = sess.hold_timer {
+                                        w.clear_timeout_with_handle(tid);
+                                    }
+                                    if let Some(rid) = sess.raf_id {
+                                        let _ = w.cancel_animation_frame(rid);
+                                    }
                                 }
                             }
-                        }
-                        pointer_sort_session.set(None);
+                        });
                         drag_index.set(None);
                         over_index.set(None);
                         sort_ghost.set(None);
@@ -3216,80 +3382,139 @@ pub fn CamScanner(
         });
         let on_sort_move = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
             move |ev: web_sys::PointerEvent| {
-                let Some(mut sess) = pointer_sort_session.get_untracked() else {
-                    return;
-                };
-                if ev.pointer_id() != sess.pointer_id {
-                    return;
-                }
                 let cx = ev.client_x() as f32;
                 let cy = ev.client_y() as f32;
-                let dist = (cx - sess.start_x).hypot(cy - sess.start_y);
-                if !sess.active {
-                    if sess.is_mouse {
-                        if dist < 5.0 {
-                            return;
-                        }
-                        sess.active = true;
-                        drag_index.set(Some(sess.index));
-                        over_index.set(Some(sess.index));
-                        sort_ghost.set(Some(SortGhost {
-                            x: cx,
-                            y: cy,
-                            src: sess.src.clone(),
-                            width: sess.width,
-                            height: sess.height,
-                        }));
-                    } else {
-                        if dist > 9.0 {
-                            if let Some(tid) = sess.hold_timer {
-                                if let Some(w) = web_sys::window() {
-                                    w.clear_timeout_with_handle(tid);
-                                }
-                            }
-                            pointer_sort_session.set(None);
-                        }
+                let ev_pid = ev.pointer_id();
+                let mut should_prevent = false;
+                let mut schedule_raf = false;
+                let mut activated_ghost: Option<(usize, SortGhost)> = None;
+
+                pointer_sort_session.update_value(|slot| {
+                    let Some(sess) = slot.as_mut() else {
+                        return;
+                    };
+                    if ev_pid != sess.pointer_id {
                         return;
                     }
-                }
-                ev.prevent_default();
-                sort_ghost.update(|g| {
-                    if let Some(gh) = g {
-                        gh.x = cx;
-                        gh.y = cy;
+                    let dist = (cx - sess.start_x).hypot(cy - sess.start_y);
+                    if !sess.active {
+                        if sess.is_mouse {
+                            if dist < 5.0 {
+                                return;
+                            }
+                            sess.active = true;
+                            sess.pending_x = cx;
+                            sess.pending_y = cy;
+                            activated_ghost = Some((
+                                sess.index,
+                                SortGhost {
+                                    x: cx,
+                                    y: cy,
+                                    src: sess.src.clone(),
+                                    width: sess.width,
+                                    height: sess.height,
+                                },
+                            ));
+                        } else {
+                            if dist > 9.0 {
+                                if let Some(tid) = sess.hold_timer.take() {
+                                    if let Some(w) = web_sys::window() {
+                                        w.clear_timeout_with_handle(tid);
+                                    }
+                                }
+                                *slot = None;
+                            }
+                            return;
+                        }
+                    }
+                    should_prevent = true;
+                    sess.pending_x = cx;
+                    sess.pending_y = cy;
+                    if sess.raf_id.is_none() {
+                        schedule_raf = true;
                     }
                 });
-                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-                    if let Some(hit) = doc.element_from_point(cx, cy) {
-                        if let Ok(Some(tile)) = hit.closest("[data-sort-index]") {
-                            if let Some(idx_str) = tile.get_attribute("data-sort-index") {
-                                if let Ok(over) = idx_str.parse::<usize>() {
-                                    if over != sess.over {
-                                        sess.over = over;
-                                        over_index.set(Some(over));
+
+                if let Some((idx, gh)) = activated_ghost {
+                    drag_index.set(Some(idx));
+                    over_index.set(Some(idx));
+                    sort_ghost.set(Some(gh));
+                }
+                if !should_prevent {
+                    return;
+                }
+                ev.prevent_default();
+                if schedule_raf {
+                    if let Some(w) = web_sys::window() {
+                        let cb = Closure::once_into_js(move || {
+                            let mut coords: Option<(f32, f32, usize)> = None;
+                            pointer_sort_session.update_value(|slot| {
+                                if let Some(sess) = slot.as_mut() {
+                                    sess.raf_id = None;
+                                    if sess.active {
+                                        coords = Some((sess.pending_x, sess.pending_y, sess.over));
+                                    }
+                                }
+                            });
+                            let Some((px, py, prev_over)) = coords else {
+                                return;
+                            };
+                            if let Some(ghost_el) = sort_ghost_ref.get_untracked() {
+                                let _ = ghost_el.style().set_property(
+                                    "transform",
+                                    &format!("translate3d({px:.1}px, {py:.1}px, 0)"),
+                                );
+                            }
+                            if let Some(doc) = web_sys::window().and_then(|win| win.document()) {
+                                if let Some(hit) = doc.element_from_point(px, py) {
+                                    if let Ok(Some(tile)) = hit.closest("[data-sort-index]") {
+                                        if let Some(idx_str) = tile.get_attribute("data-sort-index") {
+                                            if let Ok(over) = idx_str.parse::<usize>() {
+                                                if over != prev_over {
+                                                    pointer_sort_session.update_value(|slot| {
+                                                        if let Some(sess) = slot.as_mut() {
+                                                            sess.over = over;
+                                                        }
+                                                    });
+                                                    over_index.set(Some(over));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        });
+                        if let Ok(rid) = w.request_animation_frame(cb.unchecked_ref()) {
+                            pointer_sort_session.update_value(|slot| {
+                                if let Some(sess) = slot.as_mut() {
+                                    sess.raf_id = Some(rid);
+                                }
+                            });
                         }
                     }
                 }
-                pointer_sort_session.set(Some(sess));
             },
         );
         let on_sort_up = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
             move |ev: web_sys::PointerEvent| {
-                let Some(sess) = pointer_sort_session.get_untracked() else {
+                let ev_pid = ev.pointer_id();
+                let mut finished: Option<PointerSortSession> = None;
+                pointer_sort_session.update_value(|slot| {
+                    if slot.as_ref().is_some_and(|s| s.pointer_id == ev_pid) {
+                        finished = slot.take();
+                    }
+                });
+                let Some(sess) = finished else {
                     return;
                 };
-                if ev.pointer_id() != sess.pointer_id {
-                    return;
-                }
-                if let Some(tid) = sess.hold_timer {
-                    if let Some(w) = web_sys::window() {
+                if let Some(w) = web_sys::window() {
+                    if let Some(tid) = sess.hold_timer {
                         w.clear_timeout_with_handle(tid);
                     }
+                    if let Some(rid) = sess.raf_id {
+                        let _ = w.cancel_animation_frame(rid);
+                    }
                 }
-                pointer_sort_session.set(None);
                 if sess.active {
                     suppress_sort_click.set(true);
                     if let Some(w) = web_sys::window() {
@@ -3362,6 +3587,37 @@ pub fn CamScanner(
             on_beforeunload,
         )));
         on_cleanup(move || {
+            let _ = pointer_sort_session.try_update_value(|slot| {
+                if let Some(sess) = slot.take() {
+                    if let Some(w) = web_sys::window() {
+                        if let Some(tid) = sess.hold_timer {
+                            w.clear_timeout_with_handle(tid);
+                        }
+                        if let Some(rid) = sess.raf_id {
+                            let _ = w.cancel_animation_frame(rid);
+                        }
+                    }
+                }
+            });
+            if let Some(list) = pages.try_get_untracked() {
+                for p in list {
+                    revoke_object_url_if_blob(&p.thumb_url);
+                    remove_page_jpeg(&p.id);
+                }
+            }
+            if let Some(map) = processed_thumbs.try_get_untracked() {
+                for (_, url) in map.values() {
+                    revoke_object_url_if_blob(url);
+                }
+            }
+            if let Some(map) = filter_thumbs.try_get_untracked() {
+                for url in map.values() {
+                    revoke_object_url_if_blob(url);
+                }
+            }
+            if let Some(Some((_, url))) = arrange_preview_url.try_get_untracked() {
+                revoke_object_url_if_blob(&url);
+            }
             let _ = listeners.try_update_value(|slot| {
                 if let Some((
                     w,
@@ -3412,7 +3668,7 @@ pub fn CamScanner(
     }
 
     let start_pointer_sort = move |ev: web_sys::PointerEvent, idx: usize, src: String| {
-        if ev.button() != 0 || pointer_sort_session.get_untracked().is_some() {
+        if ev.button() != 0 || pointer_sort_session.with_value(|slot| slot.is_some()) {
             return;
         }
         if let Some(target_el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
@@ -3439,23 +3695,30 @@ pub fn CamScanner(
             if let Some(win) = web_sys::window() {
                 let src_clone = src.clone();
                 let cb = Closure::once_into_js(move || {
-                    pointer_sort_session.update(|slot| {
+                    let mut activated: Option<(usize, SortGhost)> = None;
+                    pointer_sort_session.update_value(|slot| {
                         if let Some(s) = slot {
                             if s.pointer_id == pid && !s.active {
                                 s.active = true;
-                                drag_index.set(Some(s.index));
-                                over_index.set(Some(s.index));
-                                sort_ghost.set(Some(SortGhost {
-                                    x: sx,
-                                    y: sy,
-                                    src: src_clone,
-                                    width: w,
-                                    height: h,
-                                }));
-                                trigger_haptic(10);
+                                activated = Some((
+                                    s.index,
+                                    SortGhost {
+                                        x: sx,
+                                        y: sy,
+                                        src: src_clone,
+                                        width: w,
+                                        height: h,
+                                    },
+                                ));
                             }
                         }
                     });
+                    if let Some((active_idx, gh)) = activated {
+                        drag_index.set(Some(active_idx));
+                        over_index.set(Some(active_idx));
+                        sort_ghost.set(Some(gh));
+                        trigger_haptic(10);
+                    }
                 });
                 hold_timer = win
                     .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 230)
@@ -3463,33 +3726,47 @@ pub fn CamScanner(
             }
         }
 
-        pointer_sort_session.set(Some(PointerSortSession {
+        pointer_sort_session.set_value(Some(PointerSortSession {
             index: idx,
             pointer_id: pid,
             is_mouse,
             start_x: sx,
             start_y: sy,
+            pending_x: sx,
+            pending_y: sy,
             active: false,
             over: idx,
             src,
             width: w,
             height: h,
             hold_timer,
+            raf_id: None,
         }));
     };
 
     let delete_page = move |page_id: String| {
         let mut next_active = None;
         let mut became_empty = false;
+        let mut removed_thumb: Option<String> = None;
         pages.update(|list| {
             if let Some(pos) = list.iter().position(|p| p.id == page_id) {
-                list.remove(pos);
+                let removed = list.remove(pos);
+                removed_thumb = Some(removed.thumb_url);
                 if !list.is_empty() {
                     let idx = pos.min(list.len() - 1);
                     next_active = Some(list[idx].id.clone());
                 } else {
                     became_empty = true;
                 }
+            }
+        });
+        if let Some(url) = removed_thumb {
+            revoke_object_url_if_blob(&url);
+        }
+        remove_page_jpeg(&page_id);
+        processed_thumbs.update(|map| {
+            if let Some((_, url)) = map.remove(&page_id) {
+                revoke_object_url_if_blob(&url);
             }
         });
         if active_id.get_untracked().as_deref() == Some(page_id.as_str()) {
@@ -4672,7 +4949,10 @@ pub fn CamScanner(
                 }
             };
 
+            let snapshot_jpegs: Vec<Arc<[u8]>> = snapshot.iter().map(|p| p.jpeg_bytes()).collect();
+
             for (i, p) in snapshot.iter().enumerate() {
+                let p_jpeg = &snapshot_jpegs[i];
                 let pct = 5 + (((i + 1) * 70) / n.max(1)) as u8;
                 if i == 0 || i + 1 == n || now_ms().saturating_sub(last_yield) >= 40 {
                     busy.set(Some(format!("Processing page {} of {n}…", i + 1)));
@@ -4687,7 +4967,7 @@ pub fn CamScanner(
                 }
 
                 let untouched_jpeg = if allow_jpeg_passthrough && is_untouched_original_page(p) {
-                    inspect_upright_jpeg_stream(&p.jpeg_bytes)
+                    inspect_upright_jpeg_stream(p_jpeg)
                 } else {
                     None
                 };
@@ -4702,7 +4982,7 @@ pub fn CamScanner(
                                 height_pt: 1.0,
                                 pixel_width: info.width,
                                 pixel_height: info.height,
-                                jpeg_bytes: Cow::Borrowed(&p.jpeg_bytes[..info.trimmed_len]),
+                                jpeg_bytes: Cow::Borrowed(&p_jpeg[..info.trimmed_len]),
                                 draw_rect: None,
                             });
                             continue;
@@ -4748,7 +5028,7 @@ pub fn CamScanner(
                         let is_png = fmt == ScanExportFormat::Png;
                         if !is_png {
                             if let Some(info) = untouched_jpeg {
-                                store_image(i, Cow::Borrowed(&p.jpeg_bytes[..info.trimmed_len]));
+                                store_image(i, Cow::Borrowed(&p_jpeg[..info.trimmed_len]));
                                 continue;
                             }
                         }
@@ -4935,7 +5215,8 @@ pub fn CamScanner(
             for p in &snapshot {
                 yield_browser_paint().await;
                 if comp.is_none() && is_untouched_original_page(p) {
-                    if let Some(info) = inspect_upright_jpeg_stream(&p.jpeg_bytes)
+                    let p_jpeg = p.jpeg_bytes();
+                    if let Some(info) = inspect_upright_jpeg_stream(&p_jpeg)
                         .filter(|inf| inf.pdf_device_rgb_compatible)
                     {
                         let img_w_pt = ((info.width as f32) * 0.75).max(20.0);
@@ -4957,7 +5238,7 @@ pub fn CamScanner(
                                 height_pt: page_h,
                                 pixel_width: info.width,
                                 pixel_height: info.height,
-                                jpeg_bytes: p.jpeg_bytes[..info.trimmed_len].to_vec(),
+                                jpeg_bytes: p_jpeg[..info.trimmed_len].to_vec(),
                                 draw_rect: None,
                             }
                             .with_fitted_placement(margin_pt),
@@ -5078,14 +5359,15 @@ pub fn CamScanner(
             {/* Floating pointer-sort ghost preview (`usePointerSort.ts` portal equivalent) */}
             {move || sort_ghost.get().map(|gh| view! {
                 <img
+                    node_ref=sort_ghost_ref
                     class="scanner-sort-ghost"
                     src=gh.src
                     alt=""
                     aria-hidden="true"
                     draggable="false"
                     style=format!(
-                        "left: {:.1}px; top: {:.1}px; width: {:.1}px; height: {:.1}px;",
-                        gh.x, gh.y, gh.width, gh.height
+                        "left: 0; top: 0; width: {:.1}px; height: {:.1}px; transform: translate3d({:.1}px, {:.1}px, 0); will-change: transform;",
+                        gh.width, gh.height, gh.x, gh.y
                     )
                 />
             })}
@@ -5289,43 +5571,70 @@ pub fn CamScanner(
 
                         <div class="scanner-arrange-body">
                             <div class="scanner-arrange-grid" role="listbox" aria-label="Pages to rearrange" attr:data-sort-scroll="">
-                                {move || {
-                                    let page_list = pages.get();
-                                    let pthumbs = processed_thumbs.get();
-                                    let sel_id = arrange_selected_id
-                                        .get()
-                                        .or_else(|| page_list.first().map(|p| p.id.clone()));
-                                    let total_len = page_list.len();
-
-                                    page_list.into_iter().enumerate().map(|(idx, p)| {
-                                        let pid = p.id.clone();
-                                        let pid_del = p.id.clone();
-                                        let processed_url = pthumbs.get(&p.id).map(|(_, u)| u.clone());
-                                        let has_processed = processed_url.is_some();
-                                        let thumb = processed_url.unwrap_or_else(|| p.thumb_url.clone());
-                                        let sort_thumb = thumb.clone();
-                                        let rot = p.rotation;
-                                        let flabel = filter_label(p.filter);
-                                        let pname = p.name.clone();
-                                        let is_sel = sel_id.as_deref() == Some(p.id.as_str());
+                                <For
+                                    each=move || page_order.get()
+                                    key=|id| id.clone()
+                                    children=move |pid| {
+                                        let pid_idx = pid.clone();
+                                        let idx_memo = Memo::new(move |_| {
+                                            page_order.with(|ord| ord.iter().position(|x| x == &pid_idx).unwrap_or(0))
+                                        });
+                                        let total_memo = Memo::new(move |_| page_order.with(Vec::len));
+                                        let pid_sel = pid.clone();
+                                        let is_sel = Memo::new(move |_| {
+                                            let target = arrange_selected_id
+                                                .get()
+                                                .or_else(|| page_order.with(|ord| ord.first().cloned()));
+                                            target.as_deref() == Some(pid_sel.as_str())
+                                        });
+                                        let pid_thumb = pid.clone();
+                                        let thumb_info = Memo::new(move |_| {
+                                            if let Some(url) = processed_thumbs.with(|m| m.get(&pid_thumb).map(|(_, u)| u.clone())) {
+                                                return (url, true);
+                                            }
+                                            let fallback = pages.with(|list| {
+                                                list.iter()
+                                                    .find(|p| p.id == pid_thumb)
+                                                    .map(|p| p.thumb_url.clone())
+                                                    .unwrap_or_default()
+                                            });
+                                            (fallback, false)
+                                        });
+                                        let pid_meta = pid.clone();
+                                        let meta_memo = Memo::new(move |_| {
+                                            pages.with(|list| {
+                                                list.iter()
+                                                    .find(|p| p.id == pid_meta)
+                                                    .map(|p| (p.name.clone(), p.rotation, filter_label(p.filter)))
+                                                    .unwrap_or_else(|| (String::new(), 0, "Original"))
+                                            })
+                                        });
+                                        let pid_click = pid.clone();
+                                        let pid_del = pid.clone();
                                         view! {
                                             <div
                                                 role="option"
-                                                aria-selected=is_sel.to_string()
-                                                title=pname
+                                                aria-selected=move || is_sel.get().to_string()
+                                                title=move || meta_memo.get().0
                                                 tabindex="0"
-                                                attr:data-sort-index=idx.to_string()
+                                                attr:data-sort-index=move || idx_memo.get().to_string()
                                                 draggable="true"
                                                 class=move || {
+                                                    let idx = idx_memo.get();
                                                     let mut cls = String::from("scanner-arrange-tile");
-                                                    if is_sel { cls.push_str(" selected"); }
-                                                    if drag_index.get() == Some(idx) { cls.push_str(" dragging"); }
-                                                    if over_index.get() == Some(idx) && drag_index.get() != Some(idx) && drag_index.get().is_some() {
+                                                    if is_sel.get() { cls.push_str(" selected"); }
+                                                    let d = drag_index.get();
+                                                    if d == Some(idx) { cls.push_str(" dragging"); }
+                                                    if over_index.get() == Some(idx) && d != Some(idx) && d.is_some() {
                                                         cls.push_str(" over");
                                                     }
                                                     cls
                                                 }
-                                                on:pointerdown=move |ev| start_pointer_sort(ev, idx, sort_thumb.clone())
+                                                on:pointerdown=move |ev| {
+                                                    let idx = idx_memo.get_untracked();
+                                                    let (src, _) = thumb_info.get_untracked();
+                                                    start_pointer_sort(ev, idx, src);
+                                                }
                                                 on:click=move |ev| {
                                                     if suppress_sort_click.get_untracked() {
                                                         ev.prevent_default();
@@ -5333,23 +5642,26 @@ pub fn CamScanner(
                                                         suppress_sort_click.set(false);
                                                         return;
                                                     }
-                                                    arrange_selected_id.set(Some(pid.clone()));
+                                                    arrange_selected_id.set(Some(pid_click.clone()));
                                                 }
                                                 on:dragstart=move |ev| {
-                                                    if pointer_sort_session.get_untracked().is_some() {
+                                                    if pointer_sort_session.with_value(|slot| slot.is_some()) {
                                                         ev.prevent_default();
                                                     } else {
-                                                        drag_index.set(Some(idx));
+                                                        drag_index.set(Some(idx_memo.get_untracked()));
                                                     }
                                                 }
                                                 on:dragover=move |ev| {
                                                     ev.prevent_default();
-                                                    over_index.set(Some(idx));
+                                                    let idx = idx_memo.get_untracked();
+                                                    if over_index.get_untracked() != Some(idx) {
+                                                        over_index.set(Some(idx));
+                                                    }
                                                 }
                                                 on:drop=move |ev| {
                                                     ev.prevent_default();
                                                     if let Some(from) = drag_index.get_untracked() {
-                                                        move_page_to(from, idx);
+                                                        move_page_to(from, idx_memo.get_untracked());
                                                     }
                                                     drag_index.set(None);
                                                     over_index.set(None);
@@ -5359,25 +5671,35 @@ pub fn CamScanner(
                                                     over_index.set(None);
                                                 }
                                             >
-                                                <span class="scanner-thumb-num">{idx + 1}</span>
+                                                <span class="scanner-thumb-num">{move || idx_memo.get() + 1}</span>
                                                 <span class="scanner-arrange-img">
                                                     <img
-                                                        src=thumb
-                                                        alt=format!("Page {} preview", idx + 1)
+                                                        src=move || thumb_info.get().0
+                                                        alt=move || format!("Page {} preview", idx_memo.get() + 1)
                                                         draggable="false"
-                                                        style=if has_processed { String::new() } else { format!("transform: rotate({rot}deg);") }
+                                                        loading="lazy"
+                                                        decoding="async"
+                                                        style=move || {
+                                                            let (_, has_processed) = thumb_info.get();
+                                                            if has_processed {
+                                                                String::new()
+                                                            } else {
+                                                                format!("transform: rotate({}deg);", meta_memo.get().1)
+                                                            }
+                                                        }
                                                     />
                                                 </span>
                                                 <span class="scanner-arrange-label">
-                                                    {format!("Page {} · {flabel}", idx + 1)}
+                                                    {move || format!("Page {} · {}", idx_memo.get() + 1, meta_memo.get().2)}
                                                 </span>
                                                 <span class="scanner-arrange-actions">
                                                     <button
                                                         type="button"
                                                         title="Move earlier"
-                                                        disabled=idx == 0
+                                                        disabled=move || idx_memo.get() == 0
                                                         on:click=move |ev| {
                                                             ev.stop_propagation();
+                                                            let idx = idx_memo.get_untracked();
                                                             if idx > 0 { move_page_to(idx, idx - 1); }
                                                         }
                                                     >
@@ -5386,10 +5708,13 @@ pub fn CamScanner(
                                                     <button
                                                         type="button"
                                                         title="Move later"
-                                                        disabled=!(idx + 1 < total_len)
+                                                        disabled=move || !(idx_memo.get() + 1 < total_memo.get())
                                                         on:click=move |ev| {
                                                             ev.stop_propagation();
-                                                            if idx + 1 < total_len { move_page_to(idx, idx + 1); }
+                                                            let idx = idx_memo.get_untracked();
+                                                            if idx + 1 < total_memo.get_untracked() {
+                                                                move_page_to(idx, idx + 1);
+                                                            }
                                                         }
                                                     >
                                                         <Icon kind=IconKind::ArrowRight size=13 />
@@ -5409,25 +5734,38 @@ pub fn CamScanner(
                                                 <Icon kind=IconKind::GripVertical size=15 class="scanner-arrange-grip" />
                                             </div>
                                         }
-                                    }).collect_view()
-                                }}
+                                    }
+                                />
                             </div>
 
                             {move || {
-                                let page_list = pages.get();
-                                let sel = arrange_selected_id
-                                    .get()
-                                    .and_then(|id| page_list.iter().find(|p| p.id == id).cloned())
-                                    .or_else(|| page_list.first().cloned());
-                                sel.map(|sel_page| {
-                                    let sel_idx = page_list.iter().position(|x| x.id == sel_page.id).unwrap_or(0) + 1;
-                                    let total_len = page_list.len();
-                                    let flabel = filter_label(sel_page.filter);
-                                    let preview_url = render_scan_page_rgba_export(&sel_page, 840)
-                                        .ok()
-                                        .and_then(|(rgba, w, h)| encode_rgba_jpeg(&rgba, w, h, 86).ok())
-                                        .map(|jpg| encode_data_url("image/jpeg", &jpg))
-                                        .unwrap_or_else(|| sel_page.thumb_url.clone());
+                                let sel = pages.with(|list| {
+                                    let target = arrange_selected_id.get();
+                                    let found = target
+                                        .as_deref()
+                                        .and_then(|id| list.iter().enumerate().find(|(_, p)| p.id == id))
+                                        .or_else(|| list.first().map(|p| (0, p)));
+                                    found.map(|(i, p)| {
+                                        (
+                                            p.id.clone(),
+                                            i + 1,
+                                            list.len(),
+                                            filter_label(p.filter),
+                                            page_render_sig(p),
+                                            p.thumb_url.clone(),
+                                        )
+                                    })
+                                });
+                                sel.map(|(sel_id, sel_idx, total_len, flabel, sig, fallback_thumb)| {
+                                    let preview_url = arrange_preview_url
+                                        .with(|slot| {
+                                            slot.as_ref()
+                                                .and_then(|(s, u)| if s == &sig { Some(u.clone()) } else { None })
+                                        })
+                                        .or_else(|| {
+                                            processed_thumbs.with(|m| m.get(&sel_id).map(|(_, u)| u.clone()))
+                                        })
+                                        .unwrap_or(fallback_thumb);
                                     view! {
                                         <aside class="scanner-arrange-preview" aria-label="Selected page preview">
                                             <div class="scanner-arrange-preview-head">
@@ -6434,138 +6772,181 @@ pub fn CamScanner(
                             </aside>
                         </div>
 
-                        {/* Bottom Filmstrip with processed thumbnails & pointer sort */}
+                        {/* Bottom Filmstrip with keyed <For>, ObjectURL thumbnails & pointer sort */}
                         {move || (!erase_mode.get() && !crop_mode.get()).then(|| {
-                            let list = pages.get();
-                            let pthumbs = processed_thumbs.get();
-                            let cur_id = active_page.get().map(|p| p.id);
-                            let total_len = list.len();
                             view! {
                                 <div class="scanner-strip" role="listbox" aria-label="Scanned pages" attr:data-sort-scroll="">
-                                    {list.into_iter().enumerate().map(|(idx, p)| {
-                                        let pid = p.id.clone();
-                                        let pid_key = p.id.clone();
-                                        let pid_del = p.id.clone();
-                                        let is_on = cur_id.as_deref() == Some(p.id.as_str());
-                                        let flabel = filter_label(p.filter);
-                                        let rot = p.rotation;
-                                        let processed_url = pthumbs.get(&p.id).map(|(_, u)| u.clone());
-                                        let has_processed = processed_url.is_some();
-                                        let thumb = processed_url.unwrap_or(p.thumb_url);
-                                        let sort_thumb = thumb.clone();
-                                        let pname = p.name;
-                                        view! {
-                                            <div
-                                                role="option"
-                                                aria-selected=is_on.to_string()
-                                                title=pname
-                                                tabindex="0"
-                                                attr:data-sort-index=idx.to_string()
-                                                draggable="true"
-                                                class=move || {
-                                                    let mut cls = String::from("scanner-thumb");
-                                                    if is_on { cls.push_str(" on"); }
-                                                    if drag_index.get() == Some(idx) { cls.push_str(" dragging"); }
-                                                    if over_index.get() == Some(idx) && drag_index.get() != Some(idx) && drag_index.get().is_some() {
-                                                        cls.push_str(" over");
-                                                    }
-                                                    cls
+                                    <For
+                                        each=move || page_order.get()
+                                        key=|id| id.clone()
+                                        children=move |pid| {
+                                            let pid_idx = pid.clone();
+                                            let idx_memo = Memo::new(move |_| {
+                                                page_order.with(|ord| ord.iter().position(|x| x == &pid_idx).unwrap_or(0))
+                                            });
+                                            let total_memo = Memo::new(move |_| page_order.with(Vec::len));
+                                            let pid_on = pid.clone();
+                                            let is_on = Memo::new(move |_| {
+                                                active_page.with(|p| p.as_ref().is_some_and(|x| x.id == pid_on))
+                                            });
+                                            let pid_thumb = pid.clone();
+                                            let thumb_info = Memo::new(move |_| {
+                                                if let Some(url) = processed_thumbs.with(|m| m.get(&pid_thumb).map(|(_, u)| u.clone())) {
+                                                    return (url, true);
                                                 }
-                                                on:pointerdown=move |ev| start_pointer_sort(ev, idx, sort_thumb.clone())
-                                                on:click=move |ev| {
-                                                    if suppress_sort_click.get_untracked() {
-                                                        ev.prevent_default();
-                                                        ev.stop_propagation();
-                                                        suppress_sort_click.set(false);
-                                                        return;
+                                                let fallback = pages.with(|list| {
+                                                    list.iter()
+                                                        .find(|p| p.id == pid_thumb)
+                                                        .map(|p| p.thumb_url.clone())
+                                                        .unwrap_or_default()
+                                                });
+                                                (fallback, false)
+                                            });
+                                            let pid_meta = pid.clone();
+                                            let meta_memo = Memo::new(move |_| {
+                                                pages.with(|list| {
+                                                    list.iter()
+                                                        .find(|p| p.id == pid_meta)
+                                                        .map(|p| (p.name.clone(), p.rotation, filter_label(p.filter)))
+                                                        .unwrap_or_else(|| (String::new(), 0, "Original"))
+                                                })
+                                            });
+                                            let pid_click = pid.clone();
+                                            let pid_key = pid.clone();
+                                            let pid_del = pid.clone();
+                                            view! {
+                                                <div
+                                                    role="option"
+                                                    aria-selected=move || is_on.get().to_string()
+                                                    title=move || meta_memo.get().0
+                                                    tabindex="0"
+                                                    attr:data-sort-index=move || idx_memo.get().to_string()
+                                                    draggable="true"
+                                                    class=move || {
+                                                        let idx = idx_memo.get();
+                                                        let mut cls = String::from("scanner-thumb");
+                                                        if is_on.get() { cls.push_str(" on"); }
+                                                        let d = drag_index.get();
+                                                        if d == Some(idx) { cls.push_str(" dragging"); }
+                                                        if over_index.get() == Some(idx) && d != Some(idx) && d.is_some() {
+                                                            cls.push_str(" over");
+                                                        }
+                                                        cls
                                                     }
-                                                    active_id.set(Some(pid.clone()));
-                                                    crop_mode.set(false);
-                                                    erase_mode.set(false);
-                                                }
-                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                                    if ev.key() == "Enter" || ev.key() == " " {
-                                                        ev.prevent_default();
-                                                        active_id.set(Some(pid_key.clone()));
+                                                    on:pointerdown=move |ev| {
+                                                        let idx = idx_memo.get_untracked();
+                                                        let (src, _) = thumb_info.get_untracked();
+                                                        start_pointer_sort(ev, idx, src);
+                                                    }
+                                                    on:click=move |ev| {
+                                                        if suppress_sort_click.get_untracked() {
+                                                            ev.prevent_default();
+                                                            ev.stop_propagation();
+                                                            suppress_sort_click.set(false);
+                                                            return;
+                                                        }
+                                                        active_id.set(Some(pid_click.clone()));
                                                         crop_mode.set(false);
                                                         erase_mode.set(false);
                                                     }
-                                                }
-                                                on:dragstart=move |ev| {
-                                                    if pointer_sort_session.get_untracked().is_some() {
+                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                        if ev.key() == "Enter" || ev.key() == " " {
+                                                            ev.prevent_default();
+                                                            active_id.set(Some(pid_key.clone()));
+                                                            crop_mode.set(false);
+                                                            erase_mode.set(false);
+                                                        }
+                                                    }
+                                                    on:dragstart=move |ev| {
+                                                        if pointer_sort_session.with_value(|slot| slot.is_some()) {
+                                                            ev.prevent_default();
+                                                        } else {
+                                                            drag_index.set(Some(idx_memo.get_untracked()));
+                                                        }
+                                                    }
+                                                    on:dragover=move |ev| {
                                                         ev.prevent_default();
-                                                    } else {
-                                                        drag_index.set(Some(idx));
+                                                        let idx = idx_memo.get_untracked();
+                                                        if over_index.get_untracked() != Some(idx) {
+                                                            over_index.set(Some(idx));
+                                                        }
                                                     }
-                                                }
-                                                on:dragover=move |ev| {
-                                                    ev.prevent_default();
-                                                    over_index.set(Some(idx));
-                                                }
-                                                on:drop=move |ev| {
-                                                    ev.prevent_default();
-                                                    if let Some(from) = drag_index.get_untracked() {
-                                                        move_page_to(from, idx);
+                                                    on:drop=move |ev| {
+                                                        ev.prevent_default();
+                                                        if let Some(from) = drag_index.get_untracked() {
+                                                            move_page_to(from, idx_memo.get_untracked());
+                                                        }
+                                                        drag_index.set(None);
+                                                        over_index.set(None);
                                                     }
-                                                    drag_index.set(None);
-                                                    over_index.set(None);
-                                                }
-                                                on:dragend=move |_| {
-                                                    drag_index.set(None);
-                                                    over_index.set(None);
-                                                }
-                                            >
-                                                <span class="scanner-thumb-num">{idx + 1}</span>
-                                                <img
-                                                    src=thumb
-                                                    alt=format!("Page {}", idx + 1)
-                                                    draggable="false"
-                                                    loading="lazy"
-                                                    decoding="async"
-                                                    style=if has_processed { String::new() } else { format!("transform: rotate({rot}deg);") }
-                                                />
-                                                <span class="scanner-thumb-filter">{flabel}</span>
-                                                <span class="scanner-thumb-actions">
-                                                    <button
-                                                        type="button"
-                                                        title="Move earlier"
-                                                        aria-label=format!("Move page {} earlier", idx + 1)
-                                                        disabled=idx == 0
-                                                        on:click=move |ev| {
-                                                            ev.stop_propagation();
-                                                            if idx > 0 { move_page_to(idx, idx - 1); }
+                                                    on:dragend=move |_| {
+                                                        drag_index.set(None);
+                                                        over_index.set(None);
+                                                    }
+                                                >
+                                                    <span class="scanner-thumb-num">{move || idx_memo.get() + 1}</span>
+                                                    <img
+                                                        src=move || thumb_info.get().0
+                                                        alt=move || format!("Page {}", idx_memo.get() + 1)
+                                                        draggable="false"
+                                                        loading="lazy"
+                                                        decoding="async"
+                                                        style=move || {
+                                                            let (_, has_processed) = thumb_info.get();
+                                                            if has_processed {
+                                                                String::new()
+                                                            } else {
+                                                                format!("transform: rotate({}deg);", meta_memo.get().1)
+                                                            }
                                                         }
-                                                    >
-                                                        <Icon kind=IconKind::ArrowLeft size=12 />
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        title="Move later"
-                                                        aria-label=format!("Move page {} later", idx + 1)
-                                                        disabled=!(idx + 1 < total_len)
-                                                        on:click=move |ev| {
-                                                            ev.stop_propagation();
-                                                            if idx + 1 < total_len { move_page_to(idx, idx + 1); }
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::ArrowRight size=12 />
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="danger-text"
-                                                        title="Delete page"
-                                                        aria-label=format!("Delete page {}", idx + 1)
-                                                        on:click=move |ev| {
-                                                            ev.stop_propagation();
-                                                            delete_page(pid_del.clone());
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::Trash2 size=12 />
-                                                    </button>
-                                                </span>
-                                            </div>
+                                                    />
+                                                    <span class="scanner-thumb-filter">{move || meta_memo.get().2}</span>
+                                                    <span class="scanner-thumb-actions">
+                                                        <button
+                                                            type="button"
+                                                            title="Move earlier"
+                                                            aria-label=move || format!("Move page {} earlier", idx_memo.get() + 1)
+                                                            disabled=move || idx_memo.get() == 0
+                                                            on:click=move |ev| {
+                                                                ev.stop_propagation();
+                                                                let idx = idx_memo.get_untracked();
+                                                                if idx > 0 { move_page_to(idx, idx - 1); }
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::ArrowLeft size=12 />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            title="Move later"
+                                                            aria-label=move || format!("Move page {} later", idx_memo.get() + 1)
+                                                            disabled=move || !(idx_memo.get() + 1 < total_memo.get())
+                                                            on:click=move |ev| {
+                                                                ev.stop_propagation();
+                                                                let idx = idx_memo.get_untracked();
+                                                                if idx + 1 < total_memo.get_untracked() {
+                                                                    move_page_to(idx, idx + 1);
+                                                                }
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::ArrowRight size=12 />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="danger-text"
+                                                            title="Delete page"
+                                                            aria-label=move || format!("Delete page {}", idx_memo.get() + 1)
+                                                            on:click=move |ev| {
+                                                                ev.stop_propagation();
+                                                                delete_page(pid_del.clone());
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::Trash2 size=12 />
+                                                        </button>
+                                                    </span>
+                                                </div>
+                                            }
                                         }
-                                    }).collect_view()}
+                                    />
 
                                     <button
                                         type="button"
