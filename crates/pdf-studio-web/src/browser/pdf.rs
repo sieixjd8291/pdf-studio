@@ -87,6 +87,7 @@ impl RenderLruCache {
 thread_local! {
     static MODULE: RefCell<Option<Promise>> = const { RefCell::new(None) };
     static DOCUMENTS: RefCell<HashMap<u32, JsValue>> = RefCell::new(HashMap::new());
+    static DOCUMENT_URLS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
     static NEXT_HANDLE: Cell<u32> = const { Cell::new(1) };
     static RENDER_CACHE: RefCell<RenderLruCache> = RefCell::new(RenderLruCache::default());
 }
@@ -196,11 +197,47 @@ fn register_document(doc: JsValue) -> JsResult<(u32, u32)> {
     Ok((handle, num_pages))
 }
 
+async fn load_document_from_url(url: &str) -> JsResult<JsValue> {
+    let lib = module().await?;
+    let settings = options(&[
+        ("url", &JsValue::from_str(url)),
+        ("disableAutoFetch", &JsValue::TRUE),
+        ("cMapUrl", &JsValue::from_str(&format!("{CDN_BASE}/cmaps/"))),
+        ("cMapPacked", &JsValue::TRUE),
+        ("standardFontDataUrl", &JsValue::from_str(&format!("{CDN_BASE}/standard_fonts/"))),
+        ("wasmUrl", &JsValue::from_str(&format!("{CDN_BASE}/wasm/"))),
+    ])?;
+    let task = method(&lib, "getDocument")?.call1(&lib, &settings)?;
+    resolve(get(&task, "promise")?).await
+}
+
 pub(in crate::pdf_interop) async fn open_raster_document(
     data: Uint8Array,
 ) -> Result<(u32, u32), String> {
     let doc = load_document(data).await.map_err(message)?;
     register_document(doc).map_err(message)
+}
+
+pub(in crate::pdf_interop) async fn open_raster_file_document(
+    file: &web_sys::File,
+) -> Result<(u32, u32), String> {
+    let url = web_sys::Url::create_object_url_with_blob(file).map_err(message)?;
+    match load_document_from_url(&url).await {
+        Ok(doc) => match register_document(doc) {
+            Ok((handle, num_pages)) => {
+                DOCUMENT_URLS.with(|urls| urls.borrow_mut().insert(handle, url));
+                Ok((handle, num_pages))
+            }
+            Err(err) => {
+                let _ = web_sys::Url::revoke_object_url(&url);
+                Err(message(err))
+            }
+        },
+        Err(err) => {
+            let _ = web_sys::Url::revoke_object_url(&url);
+            Err(message(err))
+        }
+    }
 }
 
 pub(in crate::pdf_interop) async fn open_document(bytes: &[u8]) -> Result<OpenedPdfInfo, String> {
@@ -229,10 +266,16 @@ pub(in crate::pdf_interop) async fn open_document(bytes: &[u8]) -> Result<Opened
 
 pub(in crate::pdf_interop) fn close_document(handle: u32) {
     RENDER_CACHE.with(|cache| cache.borrow_mut().clear_handle(handle));
+    let url = DOCUMENT_URLS.with(|urls| urls.borrow_mut().remove(&handle));
     if let Some(doc) = DOCUMENTS.with(|docs| docs.borrow_mut().remove(&handle)) {
         wasm_bindgen_futures::spawn_local(async move {
             let _ = async { resolve(method(&doc, "destroy")?.call0(&doc)?).await }.await;
+            if let Some(url) = url {
+                let _ = web_sys::Url::revoke_object_url(&url);
+            }
         });
+    } else if let Some(url) = url {
+        let _ = web_sys::Url::revoke_object_url(&url);
     }
 }
 
@@ -355,4 +398,79 @@ pub(in crate::pdf_interop) async fn render_jpeg(handle: u32, page_number: u32, s
     .map_err(message)?;
     RENDER_CACHE.with(|cache| cache.borrow_mut().insert(cache_key, bytes.clone()));
     Ok(bytes)
+}
+
+/// One-shot import renderer: bypasses `RENDER_CACHE` and creates the 160px thumbnail
+/// on the browser's hardware-accelerated canvas so large multi-page PDF imports avoid
+/// full-page Rust CPU JPEG decode, resize, and re-encode on the main thread.
+pub(in crate::pdf_interop) async fn render_jpeg_for_import(
+    handle: u32,
+    page_number: u32,
+    scale: f64,
+    max_edge: u32,
+    quality: f64,
+) -> Result<(Vec<u8>, u32, u32, String), String> {
+    let quality = if quality > 0.0 && quality <= 1.0 { quality } else { 0.85 };
+    async {
+        let page = page(&document(handle)?, page_number).await?;
+        let result = async {
+            let mut vp = viewport(&page, scale)?;
+            let edge = number(&vp, "width")?.max(number(&vp, "height")?);
+            if max_edge > 0 && edge > f64::from(max_edge) {
+                vp = viewport(&page, scale * f64::from(max_edge) / edge)?;
+            }
+            let canvas = render(&page, &vp).await?;
+            let w = canvas.0.width();
+            let h = canvas.0.height();
+
+            let long = w.max(h).max(1);
+            let thumb_scale = (160.0 / f64::from(long)).min(1.0);
+            let tw = (f64::from(w) * thumb_scale).round().max(1.0) as u32;
+            let th = (f64::from(h) * thumb_scale).round().max(1.0) as u32;
+            let thumb_canvas = ScratchCanvas::new(tw, th)?;
+            let thumb_ctx = canvas_context(&thumb_canvas.0, "alpha", false)?;
+            thumb_ctx.set_fill_style_str("#ffffff");
+            thumb_ctx.fill_rect(0.0, 0.0, f64::from(tw), f64::from(th));
+            thumb_ctx.draw_image_with_html_canvas_element_and_dw_and_dh(
+                &canvas.0,
+                0.0,
+                0.0,
+                f64::from(tw),
+                f64::from(th),
+            )?;
+
+            let main_promise = Promise::new(&mut |resolve, reject| {
+                if let Err(error) = canvas.0.to_blob_with_type_and_encoder_options(
+                    &resolve,
+                    "image/jpeg",
+                    &JsValue::from_f64(quality),
+                ) {
+                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
+                }
+            });
+            let thumb_promise = Promise::new(&mut |resolve, reject| {
+                if let Err(error) = thumb_canvas.0.to_blob_with_type_and_encoder_options(
+                    &resolve,
+                    "image/jpeg",
+                    &JsValue::from_f64(0.74),
+                ) {
+                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
+                }
+            });
+
+            let main_blob = JsFuture::from(main_promise).await?.dyn_into::<Blob>()?;
+            let thumb_blob = JsFuture::from(thumb_promise).await?.dyn_into::<Blob>()?;
+            drop(thumb_canvas);
+            drop(canvas);
+
+            let thumb_url = web_sys::Url::create_object_url_with_blob(&thumb_blob).unwrap_or_default();
+            let data = JsFuture::from(main_blob.array_buffer()).await?;
+            Ok((Uint8Array::new(&data).to_vec(), w, h, thumb_url))
+        }
+        .await;
+        cleanup_page(&page);
+        result
+    }
+    .await
+    .map_err(message)
 }

@@ -10,8 +10,13 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 #[wasm_bindgen(inline_js = r#"
 export const importBrowserModule = url => import(url);
 export const yieldToMain = () => new Promise(resolve => {
-  if (!globalThis.document?.hidden && typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => setTimeout(resolve, 0));
+  if (typeof MessageChannel === 'function') {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      ch.port1.onmessage = null;
+      resolve();
+    };
+    ch.port2.postMessage(null);
   } else {
     setTimeout(resolve, 0);
   }

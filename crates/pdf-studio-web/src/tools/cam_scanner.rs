@@ -10,8 +10,8 @@ use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     close_pdf_document, detect_rgba_orientation_smart, download_bytes,
-    encode_data_url, open_raster_pdf_document, preload_orient_model, render_pdf_page_jpeg_bytes_capped,
-    try_neural_orientation,
+    encode_data_url, open_raster_pdf_document, open_raster_pdf_file_document,
+    preload_orient_model, render_pdf_page_for_import, try_neural_orientation,
 };
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::{record_and_sync_activity, use_auth};
@@ -692,22 +692,19 @@ fn trigger_haptic(ms: u32) {
 }
 
 async fn yield_browser_paint() {
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        let scheduled = web_sys::window().is_some_and(|win| {
-            win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0).is_ok()
-        });
-        if !scheduled {
-            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-        }
-    });
-    let _ = JsFuture::from(promise).await;
+    crate::browser::yield_to_main().await;
 }
 
-/// Yields to the browser only when at least ~40ms have elapsed since the previous yield,
-/// avoiding per-page `setTimeout(0)` timer clamping during fast multi-page imports and exports.
+/// Yields to the browser via `MessageChannel` (not throttled to 1000ms in background tabs):
+/// every ~28ms while visible for smooth 30–60fps UI updates, and every ~80ms when hidden
+/// so large multi-page imports/exports finish quickly in the background.
 async fn maybe_yield_browser_paint(last_yield_ms: &mut u64) {
+    let hidden = web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.hidden());
+    let interval_ms = if hidden { 80 } else { 28 };
     let now = now_ms();
-    if now.saturating_sub(*last_yield_ms) >= 40 {
+    if now.saturating_sub(*last_yield_ms) >= interval_ms {
         yield_browser_paint().await;
         *last_yield_ms = now_ms();
     }
@@ -1916,6 +1913,43 @@ pub fn CamScanner(
         });
     };
 
+    /// Fast zero-decode ingest for PDF.js-rendered pages that already have exact pixel dimensions
+    /// and a GPU-generated thumbnail URL. Falls back to `ingest_raw_page_bytes` only when
+    /// `auto_orient` is explicitly enabled on smaller PDFs.
+    async fn ingest_rendered_pdf_page(
+        raw_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        thumb_url: String,
+        label: String,
+        auto_orient: bool,
+    ) -> Option<ScanPageItem> {
+        if auto_orient {
+            if thumb_url.starts_with("blob:") {
+                let _ = web_sys::Url::revoke_object_url(&thumb_url);
+            }
+            return ingest_raw_page_bytes(raw_bytes, label, true, false, true).await;
+        }
+        let id = next_uid("scan");
+        let jpeg_byte_len = store_page_jpeg(&id, Arc::from(raw_bytes));
+        Some(ScanPageItem {
+            id,
+            name: label,
+            jpeg_byte_len,
+            width,
+            height,
+            thumb_url,
+            rotation: 0,
+            camera_capture: false,
+            quad: None,
+            auto_detected_quad: None,
+            crop_revision: 0,
+            filter: ScanFilterId::Original,
+            adj: ScanAdjustments::default(),
+            eraser: Vec::new(),
+        })
+    }
+
     async fn ingest_raw_page_bytes(
         raw_bytes: Vec<u8>,
         label: String,
@@ -2260,12 +2294,248 @@ pub fn CamScanner(
             }));
             yield_browser_paint().await;
             let mut last_yield = now_ms();
+            let mut last_ui_update = last_yield;
+            let import_label = files
+                .first()
+                .map(|f| f.name())
+                .unwrap_or_else(|| format!("{total_files} files"));
+            let bg_job = crate::storage::BgJobGuard::start(
+                "cam_imp",
+                crate::storage::BackgroundJobKind::Import,
+                "Cam Scanner",
+                import_label,
+                total_files,
+            );
 
             let mut added_count = 0usize;
             let mut pending_batch: Vec<ScanPageItem> = Vec::with_capacity(6);
             let flush_batch = |batch: &mut Vec<ScanPageItem>| {
                 if batch.is_empty() {
                     return;
+                }
+                let drained: Vec<ScanPageItem> = batch.drain(..).collect();
+                pages.update(|list| {
+                    if list.is_empty() {
+                        if let Some(first) = drained.first() {
+                            active_id.set(Some(first.id.clone()));
+                        }
+                    }
+                    list.extend(drained);
+                });
+            };
+
+            for (fi, file) in files.into_iter().enumerate() {
+                let fname = file.name();
+                let lower = fname.to_ascii_lowercase();
+                let ftype = file.type_().to_ascii_lowercase();
+                let is_pdf = lower.ends_with(".pdf") || ftype == "application/pdf";
+                let is_zip = lower.ends_with(".zip")
+                    || ftype == "application/zip"
+                    || ftype == "application/x-zip-compressed";
+
+                if is_pdf {
+                    // Stream directly from the File via object URL so 50–100MB PDFs do not
+                    // allocate and duplicate a full ArrayBuffer on the main thread.
+                    if let Ok((handle, num_pages)) = open_raster_pdf_file_document(&file).await {
+                        let num = num_pages.max(1);
+                        let (eff_edge, eff_q) = if num > 40 {
+                            (pdf_max_edge.min(if high_q { 1440 } else { 1280 }), pdf_jpeg_q.min(0.78))
+                        } else if num > 20 {
+                            (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
+                        } else {
+                            (pdf_max_edge, pdf_jpeg_q)
+                        };
+                        let page_auto_orient = auto_orient && num <= 40;
+                        let page_bg_job = crate::storage::BgJobGuard::start(
+                            "cam_imp_pdf",
+                            crate::storage::BackgroundJobKind::Import,
+                            "Cam Scanner",
+                            fname.clone(),
+                            num as usize,
+                        );
+                        for p in 1..=num {
+                            let pct = 10 + (((p as usize) * 84) / (num as usize).max(1)) as u8;
+                            let now = now_ms();
+                            if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 80 {
+                                last_ui_update = now;
+                                page_bg_job.update(p as usize);
+                                progress.set(Some(ProgressBubbleState {
+                                    kind_import: true,
+                                    format_label: "PDF".to_string(),
+                                    message: format!("Importing PDF page {p} of {num}…"),
+                                    percent: pct.min(96),
+                                    done: false,
+                                }));
+                            }
+                            maybe_yield_browser_paint(&mut last_yield).await;
+                            if let Ok((jpg, w, h, thumb_url)) = render_pdf_page_for_import(
+                                handle,
+                                p,
+                                pdf_import_scale,
+                                eff_edge,
+                                eff_q,
+                            )
+                            .await
+                            {
+                                if let Some(item) = ingest_rendered_pdf_page(
+                                    jpg,
+                                    w,
+                                    h,
+                                    thumb_url,
+                                    format!("{fname} p{p}"),
+                                    page_auto_orient,
+                                )
+                                .await
+                                {
+                                    pending_batch.push(item);
+                                    added_count += 1;
+                                    if added_count == 1 || pending_batch.len() >= 6 {
+                                        flush_batch(&mut pending_batch);
+                                    }
+                                }
+                            }
+                        }
+                        close_pdf_document(handle);
+                    }
+                    bg_job.update(fi + 1);
+                    continue;
+                }
+
+                let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
+                    continue;
+                };
+                let bytes = js_sys::Uint8Array::new(&ab);
+                drop(ab);
+
+                if is_zip {
+                    let archive = bytes.to_vec();
+                    drop(bytes);
+                    if let Ok(mut entries) = list_zip_raw_entries(&archive) {
+                        entries.retain(|entry| {
+                            let name = entry.name.to_ascii_lowercase();
+                            [".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp"]
+                                .iter()
+                                .any(|ext| name.ends_with(*ext))
+                        });
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                        let total_z = entries.len().max(1);
+                        for (zi, entry) in entries.into_iter().enumerate() {
+                            maybe_yield_browser_paint(&mut last_yield).await;
+                            let Some(entry_bytes) = entry.read() else {
+                                continue;
+                            };
+                            let short = entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string();
+                            let pct = 10 + (((zi + 1) * 85) / total_z) as u8;
+                            if short.to_ascii_lowercase().ends_with(".pdf") {
+                                let data = js_sys::Uint8Array::from(entry_bytes.as_slice());
+                                drop(entry_bytes);
+                                if let Ok((handle, num_pages)) = open_raster_pdf_document(data).await {
+                                    let num = num_pages.max(1);
+                                    let (eff_edge, eff_q) = if num > 40 {
+                                        (pdf_max_edge.min(if high_q { 1440 } else { 1280 }), pdf_jpeg_q.min(0.78))
+                                    } else if num > 20 {
+                                        (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
+                                    } else {
+                                        (pdf_max_edge, pdf_jpeg_q)
+                                    };
+                                    let page_auto_orient = auto_orient && num <= 40;
+                                    for p in 1..=num {
+                                        let now = now_ms();
+                                        if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 80 {
+                                            last_ui_update = now;
+                                            progress.set(Some(ProgressBubbleState {
+                                                kind_import: true,
+                                                format_label: "ZIP".to_string(),
+                                                message: format!("Importing {short} · page {p}/{num}…"),
+                                                percent: pct.min(96),
+                                                done: false,
+                                            }));
+                                        }
+                                        maybe_yield_browser_paint(&mut last_yield).await;
+                                        if let Ok((jpg, w, h, thumb_url)) =
+                                            render_pdf_page_for_import(
+                                                handle,
+                                                p,
+                                                pdf_import_scale,
+                                                eff_edge,
+                                                eff_q,
+                                            )
+                                            .await
+                                        {
+                                            if let Some(item) = ingest_rendered_pdf_page(
+                                                jpg,
+                                                w,
+                                                h,
+                                                thumb_url,
+                                                format!("{short} · Page {p}"),
+                                                page_auto_orient,
+                                            )
+                                            .await
+                                            {
+                                                pending_batch.push(item);
+                                                added_count += 1;
+                                                if added_count == 1 || pending_batch.len() >= 6 {
+                                                    flush_batch(&mut pending_batch);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    close_pdf_document(handle);
+                                }
+                            } else {
+                                progress.set(Some(ProgressBubbleState {
+                                    kind_import: true,
+                                    format_label: "ZIP".to_string(),
+                                    message: format!("Importing {short} ({}/{total_z})…", zi + 1),
+                                    percent: pct.min(96),
+                                    done: false,
+                                }));
+                                maybe_yield_browser_paint(&mut last_yield).await;
+                                if let Some(item) = ingest_raw_page_bytes(
+                                    entry_bytes,
+                                    short,
+                                    auto_orient,
+                                    auto_crop,
+                                    false,
+                                )
+                                .await
+                                {
+                                    pending_batch.push(item);
+                                    added_count += 1;
+                                    if added_count == 1 || pending_batch.len() >= 8 {
+                                        flush_batch(&mut pending_batch);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bg_job.update(fi + 1);
+                } else {
+                    let raw_bytes = bytes.to_vec();
+                    drop(bytes);
+                    let pct = 12 + (((fi + 1) * 82) / total_files.max(1)) as u8;
+                    progress.set(Some(ProgressBubbleState {
+                        kind_import: true,
+                        format_label: "Image".to_string(),
+                        message: format!("Analyzing picture {} of {total_files}…", fi + 1),
+                        percent: pct.min(96),
+                        done: false,
+                    }));
+                    maybe_yield_browser_paint(&mut last_yield).await;
+                    let base_name = fname
+                        .rsplit_once('.')
+                        .map(|(s, _)| s.to_string())
+                        .unwrap_or(fname);
+                    if let Some(item) =
+                        ingest_raw_page_bytes(raw_bytes, base_name, auto_orient, auto_crop, false).await
+                    {
+                        pending_batch.push(item);
+                        added_count += 1;
+                        if added_count == 1 || pending_batch.len() >= 8 {
+                            flush_batch(&mut pending_batch);
+                        }
+                    }
+                    bg_job.update(fi + 1);
                 }
                 let drained: Vec<ScanPageItem> = batch.drain(..).collect();
                 pages.update(|list| {

@@ -83,6 +83,10 @@ pub(crate) async fn open_raster_pdf_document(data: js_sys::Uint8Array) -> Result
     browser::pdf::open_raster_document(data).await
 }
 
+pub(crate) async fn open_raster_pdf_file_document(file: &web_sys::File) -> Result<(u32, u32), String> {
+    browser::pdf::open_raster_file_document(file).await
+}
+
 pub fn close_pdf_document(handle: u32) {
     browser::pdf::close_document(handle);
 }
@@ -120,6 +124,16 @@ pub async fn render_pdf_page_jpeg_bytes_capped(
     quality: f64,
 ) -> Result<Vec<u8>, String> {
     browser::pdf::render_jpeg(handle, page_number, scale, max_edge, quality).await
+}
+
+pub(crate) async fn render_pdf_page_for_import(
+    handle: u32,
+    page_number: u32,
+    scale: f64,
+    max_edge: u32,
+    quality: f64,
+) -> Result<(Vec<u8>, u32, u32, String), String> {
+    browser::pdf::render_jpeg_for_import(handle, page_number, scale, max_edge, quality).await
 }
 
 /* --------------------------------------------------------------------------
