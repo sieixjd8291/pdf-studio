@@ -14,8 +14,8 @@ use image::codecs::png::PngEncoder;
 use image::ImageEncoder;
 use leptos::prelude::*;
 use pdf_studio_export::docx_writer::{build_docx_bytes, DocxBlock};
-use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
-use pdf_studio_export::zip_writer::ZipBuilder;
+use pdf_studio_export::pdf_writer::{IncrementalPdfWriter, PdfImagePage};
+use pdf_studio_export::zip_writer::StoredZipWriter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use wasm_bindgen::closure::Closure;
@@ -3365,66 +3365,121 @@ pub fn AssignmentMaker() -> impl IntoView {
                 return;
             };
 
-            let mut rendered_rgba: Vec<(usize, Vec<u8>)> = Vec::with_capacity(pages_list.len());
-            for (idx, &pg) in pages_list.iter().enumerate() {
-                export_busy.set(Some(format!("Page {}/{}", idx + 1, pages_list.len())));
-                crate::pdf_interop::yield_to_ui().await;
-                let params = RenderPageParams {
-                    doc: &d,
-                    composed: &comp,
-                    custom_fonts: &cf,
-                    doc_photo: d_photo.as_ref(),
-                    page_images: &p_imgs,
-                    diagram_images: &dg_imgs,
-                    tinted_diagrams: Some(&tn_imgs),
-                    include_diagrams: true,
-                    page: pg,
-                    scale,
-                    guides: false,
-                    active_guide: None,
-                    fast: false,
-                };
-                if let Some(rgba) = render_page_to_canvas(&scratch, &params) {
-                    rendered_rgba.push((pg, rgba));
-                }
-            }
-
+            let total_pages = pages_list.len();
+            let job_id = crate::storage::next_uid("am_exp");
+            let job_label = format!("{fname} ({total_pages} pages)");
+            crate::storage::upsert_bg_job_checkpoint(
+                &job_id,
+                crate::storage::BackgroundJobKind::Export,
+                "Assignment Maker",
+                &job_label,
+                0,
+                total_pages,
+            );
             match format {
                 ExportFormat::Pdf => {
-                    let mut pdf_pages = Vec::with_capacity(rendered_rgba.len());
-                    for (idx, (_pg, rgba)) in rendered_rgba.iter().enumerate() {
-                        export_busy.set(Some(format!("Encoding PDF {}/{}", idx + 1, rendered_rgba.len())));
+                    let mut writer = IncrementalPdfWriter::with_capacity(
+                        total_pages,
+                        total_pages.saturating_mul(180_000),
+                    );
+                    for (idx, &pg) in pages_list.iter().enumerate() {
+                        export_busy.set(Some(format!("Exporting PDF {}/{}", idx + 1, total_pages)));
                         crate::pdf_interop::yield_to_ui().await;
-                        if let Ok(p_img) = PdfImagePage::from_rgba(rgba, w, h, pt_w as f32, pt_h as f32, quality) {
-                            pdf_pages.push(p_img);
+                        let params = RenderPageParams {
+                            doc: &d,
+                            composed: &comp,
+                            custom_fonts: &cf,
+                            doc_photo: d_photo.as_ref(),
+                            page_images: &p_imgs,
+                            diagram_images: &dg_imgs,
+                            tinted_diagrams: Some(&tn_imgs),
+                            include_diagrams: true,
+                            page: pg,
+                            scale,
+                            guides: false,
+                            active_guide: None,
+                            fast: false,
+                        };
+                        if let Some(rgba) = render_page_to_canvas(&scratch, &params) {
+                            if let Ok(p_img) = PdfImagePage::from_rgba(
+                                &rgba,
+                                w,
+                                h,
+                                pt_w as f32,
+                                pt_h as f32,
+                                quality,
+                            ) {
+                                writer.push_page(&p_img);
+                            }
                         }
                     }
-                    let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+                    let pdf_bytes = writer.finish(&[]);
                     trigger_browser_download(&pdf_bytes, "application/pdf", &format!("{fname}.pdf"));
                     toast.show("PDF downloaded.", ToastKind::Success);
                 }
-                ExportFormat::Jpg | ExportFormat::Png if rendered_rgba.len() == 1 => {
-                    let (pg, ref rgba) = rendered_rgba[0];
-                    if format == ExportFormat::Png {
-                        if let Ok(png) = encode_rgba_png(rgba, w, h) {
-                            trigger_browser_download(&png, "image/png", &format!("{fname}-page-{}.png", pg + 1));
-                            toast.show("PNG downloaded.", ToastKind::Success);
+                ExportFormat::Jpg | ExportFormat::Png if total_pages == 1 => {
+                    let pg = pages_list[0];
+                    export_busy.set(Some("Page 1/1".to_string()));
+                    crate::pdf_interop::yield_to_ui().await;
+                    let params = RenderPageParams {
+                        doc: &d,
+                        composed: &comp,
+                        custom_fonts: &cf,
+                        doc_photo: d_photo.as_ref(),
+                        page_images: &p_imgs,
+                        diagram_images: &dg_imgs,
+                        tinted_diagrams: Some(&tn_imgs),
+                        include_diagrams: true,
+                        page: pg,
+                        scale,
+                        guides: false,
+                        active_guide: None,
+                        fast: false,
+                    };
+                    if let Some(rgba) = render_page_to_canvas(&scratch, &params) {
+                        if format == ExportFormat::Png {
+                            if let Ok(png) = encode_rgba_png(&rgba, w, h) {
+                                trigger_browser_download(&png, "image/png", &format!("{fname}-page-{}.png", pg + 1));
+                                toast.show("PNG downloaded.", ToastKind::Success);
+                            }
+                        } else if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, quality) {
+                            trigger_browser_download(&jpg, "image/jpeg", &format!("{fname}-page-{}.jpg", pg + 1));
+                            toast.show("JPG downloaded.", ToastKind::Success);
                         }
-                    } else if let Ok(jpg) = encode_rgba_jpeg(rgba, w, h, quality) {
-                        trigger_browser_download(&jpg, "image/jpeg", &format!("{fname}-page-{}.jpg", pg + 1));
-                        toast.show("JPG downloaded.", ToastKind::Success);
                     }
                 }
                 ExportFormat::Zip | ExportFormat::Jpg | ExportFormat::Png => {
-                    let mut zip = ZipBuilder::new();
                     let as_png = format == ExportFormat::Png;
-                    for (pg, rgba) in &rendered_rgba {
-                        if as_png {
-                            if let Ok(png) = encode_rgba_png(rgba, w, h) {
-                                zip.add_file(&format!("{fname}-page-{:02}.png", pg + 1), png);
+                    let mut zip = StoredZipWriter::with_capacity(
+                        total_pages.saturating_mul(if as_png { 380_000 } else { 180_000 }),
+                        total_pages,
+                    );
+                    for (idx, &pg) in pages_list.iter().enumerate() {
+                        export_busy.set(Some(format!("Packing page {}/{}", idx + 1, total_pages)));
+                        crate::pdf_interop::yield_to_ui().await;
+                        let params = RenderPageParams {
+                            doc: &d,
+                            composed: &comp,
+                            custom_fonts: &cf,
+                            doc_photo: d_photo.as_ref(),
+                            page_images: &p_imgs,
+                            diagram_images: &dg_imgs,
+                            tinted_diagrams: Some(&tn_imgs),
+                            include_diagrams: true,
+                            page: pg,
+                            scale,
+                            guides: false,
+                            active_guide: None,
+                            fast: false,
+                        };
+                        if let Some(rgba) = render_page_to_canvas(&scratch, &params) {
+                            if as_png {
+                                if let Ok(png) = encode_rgba_png(&rgba, w, h) {
+                                    zip.add_file(&format!("{fname}-page-{:02}.png", pg + 1), &png);
+                                }
+                            } else if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, quality) {
+                                zip.add_file(&format!("{fname}-page-{:02}.jpg", pg + 1), &jpg);
                             }
-                        } else if let Ok(jpg) = encode_rgba_jpeg(rgba, w, h, quality) {
-                            zip.add_file(&format!("{fname}-page-{:02}.jpg", pg + 1), jpg);
                         }
                     }
                     let zip_bytes = zip.finish();
@@ -3434,6 +3489,7 @@ pub fn AssignmentMaker() -> impl IntoView {
                 ExportFormat::Docx => {}
             }
             release_canvas(&scratch);
+            crate::storage::complete_bg_job_checkpoint(&job_id);
             export_busy.set(None);
         });
     });

@@ -120,6 +120,28 @@ self.addEventListener('fetch', (event) => {
 
   if (CDN_HOSTS.has(url.hostname)) event.respondWith(staleWhileRevalidate(request));
 });
+
+let hasActiveBgJob = false;
+
+self.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || typeof data !== 'object') return;
+  if (data.type === 'PDF_STUDIO_JOB_STATE') {
+    hasActiveBgJob = Boolean(data.active);
+  }
+});
+
+self.addEventListener('sync', (event) => {
+  if (event.tag === 'pdf-studio-resume-jobs') {
+    event.waitUntil(
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+        for (const client of clients) {
+          client.postMessage({ type: 'PDF_STUDIO_RESUME_JOBS', active: hasActiveBgJob });
+        }
+      })
+    );
+  }
+});
 "#;
 
 fn workspace_root() -> PathBuf {

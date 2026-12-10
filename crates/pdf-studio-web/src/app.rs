@@ -17,7 +17,10 @@ use crate::pdf_interop::{
     detect_questions_hybrid, encode_data_url, extract_pdf_page_text, open_pdf_document,
     preload_orient_model, render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf, yield_to_ui,
 };
-use crate::storage::{detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms};
+use crate::storage::{
+    detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms,
+    take_interrupted_bg_jobs, BG_RESUME_EVENT,
+};
 use crate::supabase::{
     current_workspace_revision, enqueue_cloud_save, install_broadcast_listener,
     load_cloud_workspace_strict, provide_auth_context, provision_cloud_workspace, read_cloud_cache,
@@ -43,10 +46,33 @@ use wasm_bindgen_futures::JsFuture;
 #[component]
 pub fn App() -> impl IntoView {
     init_theme();
-    provide_toast_context();
+    crate::browser::install_lifecycle_hooks();
+    let toast = provide_toast_context();
     provide_online_status();
     let auth = provide_auth_context();
     let _ = use_auth();
+
+    // Notify user if a previous tab session was suspended mid-import/export
+    {
+        let notify_interrupted = move || {
+            let interrupted = take_interrupted_bg_jobs();
+            if let Some(first) = interrupted.first() {
+                toast.info(format!(
+                    "Previous {} ({}) was interrupted at {}/{}. You can safely re-run it now.",
+                    first.tool, first.label, first.completed, first.total
+                ));
+            }
+        };
+        notify_interrupted();
+        if let Some(win) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(notify_interrupted);
+            let _ = win.add_event_listener_with_callback(
+                BG_RESUME_EVENT,
+                wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
+            );
+            cb.forget();
+        }
+    }
 
     let is_in_app_browser = detect_in_app_browser();
     let app_mode = RwSignal::new(AppMode::Dashboard);
