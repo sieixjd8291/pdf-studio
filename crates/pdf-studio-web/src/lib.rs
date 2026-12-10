@@ -2,6 +2,7 @@ pub mod app;
 pub mod components;
 pub mod icons;
 pub mod pdf_interop;
+pub(crate) use pdf_interop::browser;
 pub mod storage;
 pub mod supabase;
 pub mod theme;

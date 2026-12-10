@@ -3462,7 +3462,7 @@ pub fn CamScanner(
                                 return;
                             };
                             if let Some(ghost_el) = sort_ghost_ref.get_untracked() {
-                                let _ = ghost_el.style().set_property(
+                                let _ = web_sys::HtmlElement::style(&ghost_el).set_property(
                                     "transform",
                                     &format!("translate3d({px:.1}px, {py:.1}px, 0)"),
                                 );

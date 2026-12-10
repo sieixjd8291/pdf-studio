@@ -73,7 +73,7 @@ pub struct CroppedQuestionAssets {
 }
 
 #[path = "browser/mod.rs"]
-mod browser;
+pub(crate) mod browser;
 
 pub async fn open_pdf_document(bytes: &[u8]) -> Result<OpenedPdfInfo, String> {
     browser::pdf::open_document(bytes).await

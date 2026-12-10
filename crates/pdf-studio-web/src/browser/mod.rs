@@ -102,7 +102,8 @@ pub(crate) fn install_lifecycle_hooks() {
     let nav = win.navigator();
     if Reflect::has(&nav, &JsValue::from_str("serviceWorker")).unwrap_or(false) {
         let sw = nav.service_worker();
-        let on_sw_msg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev| {
+        let on_sw_msg =
+            Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
             let is_resume = Reflect::get(&ev.data(), &JsValue::from_str("type"))
                 .ok()
                 .and_then(|v| v.as_string())
