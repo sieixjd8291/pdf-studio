@@ -10,7 +10,7 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 #[wasm_bindgen(inline_js = r#"
 export const importBrowserModule = url => import(url);
 export const yieldToMain = () => new Promise(resolve => {
-  if (typeof requestAnimationFrame === 'function') {
+  if (!globalThis.document?.hidden && typeof requestAnimationFrame === 'function') {
     requestAnimationFrame(() => setTimeout(resolve, 0));
   } else {
     setTimeout(resolve, 0);
@@ -18,6 +18,22 @@ export const yieldToMain = () => new Promise(resolve => {
 });
 export const isCrossOriginIsolated = () => Boolean(globalThis.crossOriginIsolated);
 export const hardwareConcurrency = () => Math.max(1, Math.min(4, Number(globalThis.navigator?.hardwareConcurrency) || 1));
+export const notifySwJobState = (active) => {
+  try {
+    const sw = globalThis.navigator?.serviceWorker;
+    if (!sw) return;
+    if (sw.controller) {
+      sw.controller.postMessage({ type: 'PDF_STUDIO_JOB_STATE', active: Boolean(active) });
+    }
+    if (active && sw.ready) {
+      sw.ready.then(reg => {
+        if (reg && reg.sync && typeof reg.sync.register === 'function') {
+          reg.sync.register('pdf-studio-resume-jobs').catch(() => {});
+        }
+      }).catch(() => {});
+    }
+  } catch {}
+};
 "#)]
 extern "C" {
     #[wasm_bindgen(js_name = importBrowserModule)]
@@ -28,10 +44,79 @@ extern "C" {
     pub(super) fn is_cross_origin_isolated() -> bool;
     #[wasm_bindgen(js_name = hardwareConcurrency)]
     pub(super) fn hardware_concurrency() -> u32;
+    #[wasm_bindgen(js_name = notifySwJobState)]
+    pub(crate) fn notify_sw_job_state(active: bool);
 }
 
 pub(crate) async fn yield_to_main() {
     let _ = JsFuture::from(yield_to_main_promise()).await;
+}
+
+thread_local! {
+    static LIFECYCLE_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs page visibility/lifecycle hooks once per tab:
+/// - Trims in-memory PDF page render LRU cache when backgrounded/hidden (`visibilitychange` / `pagehide`)
+///   so mobile browsers don't OOM-kill suspended tabs.
+/// - Dispatches `pdf-studio-resume-jobs` when returning to foreground or woken by the Service Worker.
+pub(crate) fn install_lifecycle_hooks() {
+    let already = LIFECYCLE_INSTALLED.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+    if already {
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    if let Some(doc) = win.document() {
+        let doc_vis = doc.clone();
+        let on_vis = Closure::<dyn FnMut()>::new(move || {
+            if doc_vis.hidden() {
+                pdf::clear_render_cache();
+            } else {
+                crate::storage::dispatch_window_event(crate::storage::BG_RESUME_EVENT);
+            }
+        });
+        let _ = doc.add_event_listener_with_callback(
+            "visibilitychange",
+            on_vis.as_ref().unchecked_ref(),
+        );
+        on_vis.forget();
+    }
+    let on_pagehide = Closure::<dyn FnMut()>::new(move || {
+        pdf::clear_render_cache();
+    });
+    let _ = win.add_event_listener_with_callback(
+        "pagehide",
+        on_pagehide.as_ref().unchecked_ref(),
+    );
+    on_pagehide.forget();
+
+    let nav = win.navigator();
+    if Reflect::has(&nav, &JsValue::from_str("serviceWorker")).unwrap_or(false) {
+        let sw = nav.service_worker();
+        let on_sw_msg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev| {
+            let is_resume = Reflect::get(&ev.data(), &JsValue::from_str("type"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .is_some_and(|t| t == "PDF_STUDIO_RESUME_JOBS");
+            if is_resume {
+                crate::storage::dispatch_window_event(crate::storage::BG_RESUME_EVENT);
+            }
+        });
+        let _ = sw.add_event_listener_with_callback(
+            "message",
+            on_sw_msg.as_ref().unchecked_ref(),
+        );
+        on_sw_msg.forget();
+    }
 }
 
 type JsResult<T> = Result<T, JsValue>;

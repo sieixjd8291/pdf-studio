@@ -62,8 +62,28 @@ impl ZipBuilder {
     }
 
     pub fn finish(&self) -> Vec<u8> {
-        let mut writer = StoredZipWriter::default();
+        let estimated_bytes: usize = self
+            .entries
+            .iter()
+            .map(|e| e.data.len() + e.path.len() * 2 + 80)
+            .sum::<usize>()
+            + 32;
+        let mut writer = StoredZipWriter::with_capacity(estimated_bytes, self.entries.len());
         for entry in &self.entries {
+            writer.write_entry(&entry.path, &entry.data);
+        }
+        writer.finish()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        let estimated_bytes: usize = self
+            .entries
+            .iter()
+            .map(|e| e.data.len() + e.path.len() * 2 + 80)
+            .sum::<usize>()
+            + 32;
+        let mut writer = StoredZipWriter::with_capacity(estimated_bytes, self.entries.len());
+        for entry in self.entries {
             writer.write_entry(&entry.path, &entry.data);
         }
         writer.finish()
@@ -79,6 +99,14 @@ pub struct StoredZipWriter {
 }
 
 impl StoredZipWriter {
+    pub fn with_capacity(estimated_payload_bytes: usize, estimated_entries: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(estimated_payload_bytes.saturating_add(estimated_entries * 64 + 64)),
+            central_dir: Vec::with_capacity(estimated_entries * 80),
+            count: 0,
+        }
+    }
+
     pub fn add_file(&mut self, path: &str, data: &[u8]) {
         if path.starts_with('/') || path.contains('\\') {
             self.write_entry(&path.trim_start_matches('/').replace('\\', "/"), data);

@@ -178,10 +178,17 @@ impl Inference {
         let input = Reflect::construct(&self.tensor, &args)?;
         let feeds = options(&[(&self.input, &input)])?;
         let output = resolve(method(&self.session, "run")?.call1(&self.session, &feeds)?).await?;
-        let data = get(&get(&output, &self.output)?, "data")?;
+        let out_tensor = get(&output, &self.output)?;
+        let data = get(&out_tensor, "data")?;
         let scores = std::array::from_fn(|i| {
             Reflect::get(&data, &JsValue::from(i as u32)).ok().and_then(|v| v.as_f64()).filter(|n| n.is_finite()).unwrap_or(0.0)
         });
+        if let Ok(dispose) = method(&input, "dispose") {
+            let _ = dispose.call0(&input);
+        }
+        if let Ok(dispose) = method(&out_tensor, "dispose") {
+            let _ = dispose.call0(&out_tensor);
+        }
         Ok(probabilities(scores))
     }
 }

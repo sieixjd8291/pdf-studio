@@ -12,7 +12,7 @@ use crate::pdf_interop::{
 use leptos::prelude::*;
 use pdf_studio_core::book_pagination::parse_imported_book_mapping_json;
 use pdf_studio_core::types::{AppMode, BookChapter, BookMappingResult, ChapterSource};
-use pdf_studio_export::zip_writer::ZipBuilder;
+use pdf_studio_export::zip_writer::StoredZipWriter;
 use std::collections::HashMap;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -334,14 +334,24 @@ pub fn BookChapterMapperView(
         export_progress.set(Some((0, valid.len())));
 
         wasm_bindgen_futures::spawn_local(async move {
+            let job_id = crate::storage::next_uid("bm_zip");
+            let job_label = format!("{} chapters ZIP", valid.len());
+            crate::storage::upsert_bg_job_checkpoint(
+                &job_id,
+                crate::storage::BackgroundJobKind::Export,
+                "Book Mapper",
+                &job_label,
+                0,
+                valid.len(),
+            );
             let folder = format!("{}_chapters", sanitize_export_stem(&m.book_title));
-            let mut zip = ZipBuilder::new();
+            let mut zip = StoredZipWriter::with_capacity(valid.len() * 512_000, valid.len() + 2);
 
             let mut clean_map = m.clone();
             clean_map.chapters = valid.clone();
             clean_map.total_discovered_chapters = valid.len();
             let raw_json = format_book_mapping_to_json(&clean_map);
-            zip.add_file(&format!("{folder}/book_chapters_map.json"), raw_json.into_bytes());
+            zip.add_file(&format!("{folder}/book_chapters_map.json"), raw_json.as_bytes());
 
             let mut summary = String::new();
             summary.push_str("BOOK CHAPTER PAGINATION & STRUCTURAL MAP\n");
@@ -358,10 +368,18 @@ pub fn BookChapterMapperView(
                     ch.chapter_index, ch.chapter_title, ch.start_page, ch.end_page, span
                 ));
             }
-            zip.add_file(&format!("{folder}/SUMMARY_RANGES.txt"), summary.into_bytes());
+            zip.add_file(&format!("{folder}/SUMMARY_RANGES.txt"), summary.as_bytes());
 
             for (i, ch) in valid.iter().enumerate() {
                 export_progress.set(Some((i + 1, valid.len())));
+                crate::storage::upsert_bg_job_checkpoint(
+                    &job_id,
+                    crate::storage::BackgroundJobKind::Export,
+                    "Book Mapper",
+                    &job_label,
+                    i + 1,
+                    valid.len(),
+                );
                 if let Ok(pdf_bytes) = export_chapter_pdf_bytes(handle, ch, tot).await {
                     let pdf_name = format!(
                         "{folder}/{:02}_{}_p{}-p{}.pdf",
@@ -370,11 +388,13 @@ pub fn BookChapterMapperView(
                         ch.start_page,
                         ch.end_page
                     );
-                    zip.add_file(&pdf_name, pdf_bytes);
+                    zip.add_file(&pdf_name, &pdf_bytes);
                 }
+                crate::pdf_interop::yield_to_ui().await;
             }
 
             let zip_bytes = zip.finish();
+            crate::storage::complete_bg_job_checkpoint(&job_id);
             let zip_name = format!(
                 "{}_chapters_split.zip",
                 sanitize_export_stem(&m.book_title)

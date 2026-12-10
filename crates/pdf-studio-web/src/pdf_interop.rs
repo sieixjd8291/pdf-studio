@@ -19,7 +19,9 @@ use pdf_studio_core::question_detector::{
 use pdf_studio_core::types::{
     BookChapter, BookMappingResult, ChapterSource, ExportFormat, NamingScheme, QuestionDetection,
 };
-use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
+use pdf_studio_export::pdf_writer::{
+    build_pdf_from_pages, jpeg_dimensions, IncrementalPdfWriter, PdfBookmark, PdfImagePage,
+};
 use pdf_studio_export::zip_writer::ZipBuilder;
 use pdf_studio_orient::{
     analyze_and_correct_buffer_orientation, analyze_rgba_orientation, normalize_exif_buffer,
@@ -382,19 +384,21 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
     };
     let (orig_w, orig_h) = img.dimensions();
 
-    let max_dim = orig_w.max(orig_h);
-    let analysis_img = if max_dim > 768 {
-        img.resize(768, 768, image::imageops::FilterType::Triangle)
-    } else {
-        img.clone()
+    let (angle, reason) = {
+        let max_dim = orig_w.max(orig_h);
+        let analysis_img = if max_dim > 768 {
+            img.resize(768, 768, image::imageops::FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let rgba = analysis_img.to_rgba8();
+        drop(analysis_img);
+        let (aw, ah) = rgba.dimensions();
+        yield_to_ui().await;
+        let (angle, reason, _used_neural) =
+            detect_rgba_orientation_smart(rgba.as_raw(), aw, ah).await;
+        (angle % 360, reason)
     };
-    let rgba = analysis_img.to_rgba8();
-    let (aw, ah) = rgba.dimensions();
-    yield_to_ui().await;
-    let (angle, reason, _used_neural) =
-        detect_rgba_orientation_smart(rgba.as_raw(), aw, ah).await;
-
-    let angle = angle % 360;
     if angle == 0 {
         return (working_bytes, orig_w, orig_h, 0, reason);
     }
@@ -408,7 +412,8 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
     };
     let (rw, rh) = rotated.dimensions();
     let rgb = rotated.to_rgb8();
-    let mut jpg = Vec::new();
+    drop(rotated);
+    let mut jpg = Vec::with_capacity(((rw as usize) * (rh as usize) / 6).max(4096));
     if JpegEncoder::new_with_quality(&mut jpg, 96)
         .write_image(&rgb, rw, rh, image::ExtendedColorType::Rgb8)
         .is_ok()
@@ -902,35 +907,34 @@ pub async fn export_chapter_pdf_bytes(
 ) -> Result<Vec<u8>, String> {
     let start = chapter.start_page.clamp(1, total_pages.max(1));
     let end = chapter.end_page.clamp(start, total_pages.max(start));
+    let page_count = (end - start + 1) as usize;
     let render_scale = crate::storage::load_settings().render_scale.clamp(2, 3) as f64;
-    let mut pages = Vec::new();
+    let mut writer = IncrementalPdfWriter::with_capacity(page_count, page_count * 160_000);
     for p in start..=end {
         let jpeg = render_pdf_page_jpeg_bytes(handle, p, render_scale).await?;
-        let (pw, ph) = image::load_from_memory(&jpeg)
-            .map(|im| im.dimensions())
-            .unwrap_or((1000, 1400));
+        let (pw, ph) = jpeg_dimensions(&jpeg).unwrap_or((1000, 1400));
         let width_pt = 595.28f32;
         let height_pt = if pw > 0 {
             (width_pt * ((ph as f32) / (pw as f32))).max(72.0)
         } else {
             841.89
         };
-        pages.push(PdfImagePage {
-            jpeg_bytes: jpeg,
+        let page = PdfImagePage {
+            jpeg_bytes: jpeg.as_slice(),
             pixel_width: pw,
             pixel_height: ph,
             width_pt,
             height_pt,
             draw_rect: None,
-        });
+        };
+        writer.push_page(&page);
+        drop(jpeg);
+        yield_to_ui().await;
     }
-    Ok(build_pdf_from_pages(
-        &pages,
-        &[PdfBookmark {
-            title: chapter.chapter_title.clone(),
-            page_index: 0,
-        }],
-    ))
+    Ok(writer.finish(&[PdfBookmark {
+        title: chapter.chapter_title.clone(),
+        page_index: 0,
+    }]))
 }
 
 /* --------------------------------------------------------------------------

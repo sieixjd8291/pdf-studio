@@ -23,7 +23,10 @@ pub const WORKSPACE_KEY: &str = "pdf-studio-latex-projects-v2";
 pub const LEGACY_V1_KEY: &str = "pdf-studio-latex-projects-v1";
 pub const LEGACY_DRAFT_KEY: &str = "pdf-studio-latex-draft";
 pub const ACTIVITY_KEY: &str = "pdf-studio-activity-v1";
+pub const BG_JOBS_STORAGE_KEY: &str = "pdf-studio-bg-jobs-v1";
+pub const BG_RESUME_EVENT: &str = "pdf-studio-resume-jobs";
 const MAX_ACTIVITY_ENTRIES: usize = 200;
+const MAX_BG_JOB_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
 static UID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -397,4 +400,162 @@ pub fn record_local_activity(entry: ActivityEntry) {
     if let Ok(json) = serde_json::to_string(&all) {
         let _ = storage_set(ACTIVITY_KEY, &json);
     }
+}
+
+/* --------------------------------------------------------------------------
+   Local-Only Background Import/Export Job Checkpointing (Device Isolated)
+   -------------------------------------------------------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackgroundJobKind {
+    Import,
+    Export,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundJobCheckpoint {
+    pub id: String,
+    pub session_id: String,
+    pub kind: BackgroundJobKind,
+    pub tool: String,
+    pub label: String,
+    pub completed: usize,
+    pub total: usize,
+    pub updated_at_ms: u64,
+}
+
+thread_local! {
+    static TAB_SESSION_ID: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
+}
+
+fn tab_session_id() -> String {
+    TAB_SESSION_ID.with(|cell| cell.get_or_init(|| next_uid("tab")).clone())
+}
+
+fn load_bg_jobs() -> Vec<BackgroundJobCheckpoint> {
+    let Some(raw) = storage_get(BG_JOBS_STORAGE_KEY) else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    serde_json::from_str::<Vec<BackgroundJobCheckpoint>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| now.saturating_sub(j.updated_at_ms) <= MAX_BG_JOB_AGE_MS)
+        .collect()
+}
+
+fn save_bg_jobs(jobs: &[BackgroundJobCheckpoint]) {
+    if jobs.is_empty() {
+        storage_remove(BG_JOBS_STORAGE_KEY);
+        crate::browser::notify_sw_job_state(false);
+    } else if let Ok(json) = serde_json::to_string(jobs) {
+        let _ = storage_set(BG_JOBS_STORAGE_KEY, &json);
+        crate::browser::notify_sw_job_state(true);
+    }
+}
+
+pub fn upsert_bg_job_checkpoint(
+    id: &str,
+    kind: BackgroundJobKind,
+    tool: &str,
+    label: &str,
+    completed: usize,
+    total: usize,
+) {
+    let mut jobs = load_bg_jobs();
+    let entry = BackgroundJobCheckpoint {
+        id: id.to_string(),
+        session_id: tab_session_id(),
+        kind,
+        tool: tool.to_string(),
+        label: label.to_string(),
+        completed,
+        total,
+        updated_at_ms: now_ms(),
+    };
+    if let Some(existing) = jobs.iter_mut().find(|j| j.id == id) {
+        *existing = entry;
+    } else {
+        jobs.push(entry);
+    }
+    save_bg_jobs(&jobs);
+}
+
+pub fn complete_bg_job_checkpoint(id: &str) {
+    let mut jobs = load_bg_jobs();
+    let before = jobs.len();
+    jobs.retain(|j| j.id != id);
+    if jobs.len() != before {
+        save_bg_jobs(&jobs);
+    }
+}
+
+/// RAII guard that removes a background job checkpoint on normal task completion/error return,
+/// leaving it persisted only if the browser tab is suspended or killed mid-job.
+pub struct BgJobGuard {
+    id: String,
+    kind: BackgroundJobKind,
+    tool: String,
+    label: String,
+    total: usize,
+}
+
+impl BgJobGuard {
+    pub fn start(
+        prefix: &str,
+        kind: BackgroundJobKind,
+        tool: impl Into<String>,
+        label: impl Into<String>,
+        total: usize,
+    ) -> Self {
+        let id = next_uid(prefix);
+        let tool = tool.into();
+        let label = label.into();
+        upsert_bg_job_checkpoint(&id, kind.clone(), &tool, &label, 0, total);
+        Self {
+            id,
+            kind,
+            tool,
+            label,
+            total,
+        }
+    }
+
+    pub fn update(&self, completed: usize) {
+        upsert_bg_job_checkpoint(
+            &self.id,
+            self.kind.clone(),
+            &self.tool,
+            &self.label,
+            completed,
+            self.total,
+        );
+    }
+}
+
+impl Drop for BgJobGuard {
+    fn drop(&mut self) {
+        complete_bg_job_checkpoint(&self.id);
+    }
+}
+
+/// Returns and clears any unfinished jobs left behind by a previous suspended/closed tab session.
+pub fn take_interrupted_bg_jobs() -> Vec<BackgroundJobCheckpoint> {
+    let current = tab_session_id();
+    let all = load_bg_jobs();
+    let mut interrupted = Vec::new();
+    let mut active = Vec::new();
+    for job in all {
+        if job.session_id == current {
+            active.push(job);
+        } else {
+            interrupted.push(job);
+        }
+    }
+    if !interrupted.is_empty() {
+        save_bg_jobs(&active);
+    }
+    interrupted
 }

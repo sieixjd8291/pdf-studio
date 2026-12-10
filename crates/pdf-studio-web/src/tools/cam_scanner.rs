@@ -30,7 +30,9 @@ use pdf_studio_cv::edge_detector::{detect_camera_crop_rgba, detect_scanner_crop_
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
-use pdf_studio_export::pdf_writer::{build_pdf_from_owned_pages, build_pdf_from_pages, PdfImagePage};
+use pdf_studio_export::pdf_writer::{
+    build_pdf_from_owned_pages, IncrementalPdfWriter, PdfImagePage,
+};
 use pdf_studio_export::zip_writer::StoredZipWriter;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -4930,6 +4932,13 @@ pub fn CamScanner(
                 done: false,
             }));
             yield_browser_paint().await;
+            let bg_job = crate::storage::BgJobGuard::start(
+                "cam_exp",
+                crate::storage::BackgroundJobKind::Export,
+                "Cam Scanner",
+                format!("{stem} ({})", label),
+                n,
+            );
             let mut last_yield = now_ms();
 
             let mut raw_pdf_pages: Vec<PdfImagePage<Cow<'_, [u8]>>> = if fmt == ScanExportFormat::Pdf {
@@ -4939,7 +4948,7 @@ pub fn CamScanner(
             };
             let mut single_image = None;
             let mut image_archive = (fmt != ScanExportFormat::Pdf && n > 1)
-                .then(StoredZipWriter::default);
+                .then(|| StoredZipWriter::with_capacity(n.saturating_mul(240_000), n));
             let mut store_image = |i: usize, data: Cow<'_, [u8]>| {
                 if let Some(zip) = image_archive.as_mut() {
                     let path = format!("{stem}_page_{:03}.{}", i + 1, fmt.ext());
@@ -4955,6 +4964,7 @@ pub fn CamScanner(
                 let p_jpeg = &snapshot_jpegs[i];
                 let pct = 5 + (((i + 1) * 70) / n.max(1)) as u8;
                 if i == 0 || i + 1 == n || now_ms().saturating_sub(last_yield) >= 40 {
+                    bg_job.update(i + 1);
                     busy.set(Some(format!("Processing page {} of {n}…", i + 1)));
                     progress.set(Some(ProgressBubbleState {
                         kind_import: false,
@@ -5211,7 +5221,10 @@ pub fn CamScanner(
         wasm_bindgen_futures::spawn_local(async move {
             busy.set(Some("Preparing PDF to share…".to_string()));
             yield_browser_paint().await;
-            let mut pdf_pages = Vec::with_capacity(snapshot.len());
+            let mut writer = IncrementalPdfWriter::with_capacity(
+                snapshot.len(),
+                snapshot.len().saturating_mul(180_000),
+            );
             for p in &snapshot {
                 yield_browser_paint().await;
                 if comp.is_none() && is_untouched_original_page(p) {
@@ -5232,17 +5245,16 @@ pub fn CamScanner(
                                 if img_w_pt > img_h_pt { (bh, bw) } else { (bw, bh) }
                             }
                         };
-                        pdf_pages.push(
-                            PdfImagePage {
-                                width_pt: page_w,
-                                height_pt: page_h,
-                                pixel_width: info.width,
-                                pixel_height: info.height,
-                                jpeg_bytes: p_jpeg[..info.trimmed_len].to_vec(),
-                                draw_rect: None,
-                            }
-                            .with_fitted_placement(margin_pt),
-                        );
+                        let page = PdfImagePage {
+                            width_pt: page_w,
+                            height_pt: page_h,
+                            pixel_width: info.width,
+                            pixel_height: info.height,
+                            jpeg_bytes: &p_jpeg[..info.trimmed_len],
+                            draw_rect: None,
+                        }
+                        .with_fitted_placement(margin_pt);
+                        writer.push_page(&page);
                         continue;
                     }
                 }
@@ -5274,15 +5286,15 @@ pub fn CamScanner(
                     if let Ok(pp) = PdfImagePage::from_rgba_fitted(
                         &rgba, w, h, page_w, page_h, margin_pt, jpeg_q,
                     ) {
-                        pdf_pages.push(pp);
+                        writer.push_page(&pp);
                     }
                 }
             }
             busy.set(None);
-            if pdf_pages.is_empty() {
+            if writer.page_count() == 0 {
                 return;
             }
-            let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+            let pdf_bytes = writer.finish(&[]);
             let fname = format!("{stem}.pdf");
             if let Some(win) = web_sys::window() {
                 let nav = win.navigator();

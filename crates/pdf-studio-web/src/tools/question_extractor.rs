@@ -16,7 +16,7 @@ use pdf_studio_core::types::{
     ExportFormat, ExtractionSettings, NamingScheme, PageData, QuestionDetection, QuestionValidation,
 };
 use pdf_studio_export::docx_writer::{build_docx_with_images_bytes, DocxImageBlock};
-use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
+use pdf_studio_export::pdf_writer::{jpeg_dimensions, IncrementalPdfWriter, PdfImagePage};
 use std::collections::HashSet;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -928,7 +928,8 @@ pub fn QuestionExtractorView(
         if list.is_empty() {
             return;
         }
-        let mut pdf_pages = Vec::with_capacity(list.len());
+        let mut writer =
+            IncrementalPdfWriter::with_capacity(list.len(), list.len().saturating_mul(120_000));
         for q in &list {
             let Some(url) = q.jpg_data_url.as_deref().or(q.png_data_url.as_deref()) else {
                 continue;
@@ -936,35 +937,56 @@ pub fn QuestionExtractorView(
             let Ok(raw_bytes) = decode_data_url_bytes(url) else {
                 continue;
             };
+            let margin = 28.0f32;
+            let page_w = 595.28f32;
+            let avail_w = page_w - margin * 2.0;
+            if url.starts_with("data:image/jpeg") {
+                if let Some((w, h)) = jpeg_dimensions(&raw_bytes).or_else(|| {
+                    q.crop_width
+                        .zip(q.crop_height)
+                        .filter(|(cw, ch)| *cw > 0 && *ch > 0)
+                }) {
+                    let scale = avail_w / (w.max(1) as f32);
+                    let draw_h = (h.max(1) as f32) * scale;
+                    let page_h = (draw_h + margin * 2.0).max(220.0);
+                    let page = PdfImagePage {
+                        width_pt: page_w,
+                        height_pt: page_h,
+                        pixel_width: w,
+                        pixel_height: h,
+                        jpeg_bytes: raw_bytes.as_slice(),
+                        draw_rect: None,
+                    };
+                    writer.push_page(&page);
+                    continue;
+                }
+            }
             let Ok(img) = image::load_from_memory(&raw_bytes) else {
                 continue;
             };
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
-            let margin = 28.0f32;
-            let page_w = 595.28f32;
-            let avail_w = page_w - margin * 2.0;
             let scale = avail_w / (w.max(1) as f32);
             let draw_h = (h.max(1) as f32) * scale;
             let page_h = (draw_h + margin * 2.0).max(220.0);
             if let Ok(p) = PdfImagePage::from_rgba(rgba.as_raw(), w, h, page_w, page_h, 90) {
-                pdf_pages.push(p);
+                writer.push_page(&p);
             }
         }
-        if pdf_pages.is_empty() {
+        let exported_count = writer.page_count();
+        if exported_count == 0 {
             toast.error("No question crops available to build PDF.");
             return;
         }
-        let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+        let pdf_bytes = writer.finish(&[]);
         let fname = if is_sub {
-            format!("questions_selected_{}_combined.pdf", pdf_pages.len())
+            format!("questions_selected_{exported_count}_combined.pdf")
         } else {
             "questions_extracted_combined.pdf".to_string()
         };
         match download_bytes(&pdf_bytes, "application/pdf", &fname) {
             Ok(()) => toast.success(format!(
-                "Exported {} question(s) as a combined PDF.",
-                pdf_pages.len()
+                "Exported {exported_count} question(s) as a combined PDF."
             )),
             Err(e) => toast.error(format!("PDF export failed: {e}")),
         }

@@ -57,7 +57,8 @@ impl PdfImagePage {
             }
         }
 
-        let mut jpeg_bytes = Vec::new();
+        let est_jpeg = ((pixel_width as usize) * (pixel_height as usize) / 6).max(4096);
+        let mut jpeg_bytes = Vec::with_capacity(est_jpeg);
         let mut enc = JpegEncoder::new_with_quality(&mut jpeg_bytes, jpeg_quality.clamp(10, 100));
         enc.encode(&rgb, pixel_width, pixel_height, ColorType::Rgb8.into())
             .map_err(|e| format!("JPEG encode error: {e}"))?;
@@ -129,6 +130,205 @@ fn escape_pdf_string(s: &str) -> String {
         }
     }
     out
+}
+
+/// Reads `(width, height)` from a JPEG byte stream header (SOF0..SOF15) without decoding pixels.
+pub fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 3 < data.len() {
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        // Standalone markers without length
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        // SOF markers (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+            let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}
+
+/// Streams JPEG pages directly into a `%PDF-1.4` output buffer one page at a time so
+/// callers can release each page's RGBA/JPEG buffer immediately after pushing it.
+pub struct IncrementalPdfWriter {
+    out: Vec<u8>,
+    page_offsets: Vec<[usize; 3]>,
+}
+
+impl IncrementalPdfWriter {
+    pub fn with_capacity(expected_pages: usize, estimated_bytes: usize) -> Self {
+        let mut out = Vec::with_capacity(estimated_bytes.saturating_add(expected_pages * 512 + 2048));
+        out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        Self {
+            out,
+            page_offsets: Vec::with_capacity(expected_pages),
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_offsets.len()
+    }
+
+    pub fn push_page<Jpeg: AsRef<[u8]>>(&mut self, page: &PdfImagePage<Jpeg>) {
+        let i = self.page_offsets.len();
+        let jpeg = page.jpeg_bytes.as_ref();
+        let page_id = 3 + i * 3;
+        let content_id = 4 + i * 3;
+        let img_id = 5 + i * 3;
+
+        let [dx, dy, dw, dh] = page
+            .draw_rect
+            .unwrap_or([0.0, 0.0, page.width_pt, page.height_pt]);
+        let content_stream = format!(
+            "q\n{:.3} 0 0 {:.3} {:.3} {:.3} cm\n/Im0 Do\nQ\n",
+            dw, dh, dx, dy
+        );
+
+        let page_off = self.out.len();
+        let _ = writeln!(
+            self.out,
+            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.3} {:.3}] /Resources << /XObject << /Im0 {img_id} 0 R >> >> /Contents {content_id} 0 R >>\nendobj",
+            page.width_pt, page.height_pt
+        );
+
+        let content_off = self.out.len();
+        let _ = write!(
+            self.out,
+            "{content_id} 0 obj\n<< /Length {} >>\nstream\n",
+            content_stream.len()
+        );
+        self.out.extend_from_slice(content_stream.as_bytes());
+        self.out.extend_from_slice(b"endstream\nendobj\n");
+
+        let img_off = self.out.len();
+        let _ = write!(
+            self.out,
+            "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            page.pixel_width,
+            page.pixel_height,
+            jpeg.len()
+        );
+        self.out.extend_from_slice(jpeg);
+        self.out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        self.page_offsets.push([page_off, content_off, img_off]);
+    }
+
+    pub fn finish(mut self, bookmarks: &[PdfBookmark]) -> Vec<u8> {
+        let n_pages = self.page_offsets.len();
+        let valid_bookmarks: Vec<&PdfBookmark> = bookmarks
+            .iter()
+            .filter(|b| b.page_index < n_pages && !b.title.trim().is_empty())
+            .collect();
+        let has_outlines = !valid_bookmarks.is_empty();
+        let outlines_root_id = 3 + n_pages * 3;
+        let total_objects =
+            2 + n_pages * 3 + if has_outlines { 1 + valid_bookmarks.len() } else { 0 };
+
+        let mut offsets = vec![0usize; total_objects + 1];
+        for (i, &[p, c, img]) in self.page_offsets.iter().enumerate() {
+            offsets[3 + i * 3] = p;
+            offsets[4 + i * 3] = c;
+            offsets[5 + i * 3] = img;
+        }
+
+        offsets[1] = self.out.len();
+        if has_outlines {
+            let _ = writeln!(
+                self.out,
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_root_id} 0 R /PageMode /UseOutlines >>\nendobj"
+            );
+        } else {
+            let _ = writeln!(self.out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj");
+        }
+
+        offsets[2] = self.out.len();
+        let _ = write!(self.out, "2 0 obj\n<< /Type /Pages /Kids [");
+        for i in 0..n_pages {
+            if i > 0 {
+                self.out.push(b' ');
+            }
+            let _ = write!(self.out, "{} 0 R", 3 + i * 3);
+        }
+        let _ = writeln!(self.out, "] /Count {n_pages} >>\nendobj");
+
+        if has_outlines {
+            let first_item_id = outlines_root_id + 1;
+            let last_item_id = outlines_root_id + valid_bookmarks.len();
+            offsets[outlines_root_id] = self.out.len();
+            let _ = writeln!(
+                self.out,
+                "{outlines_root_id} 0 obj\n<< /Type /Outlines /First {first_item_id} 0 R /Last {last_item_id} 0 R /Count {} >>\nendobj",
+                valid_bookmarks.len()
+            );
+
+            for (idx, bm) in valid_bookmarks.iter().enumerate() {
+                let item_id = first_item_id + idx;
+                let target_page_id = 3 + bm.page_index * 3;
+                let prev_part = if idx > 0 {
+                    format!(" /Prev {} 0 R", item_id - 1)
+                } else {
+                    String::new()
+                };
+                let next_part = if idx + 1 < valid_bookmarks.len() {
+                    format!(" /Next {} 0 R", item_id + 1)
+                } else {
+                    String::new()
+                };
+                offsets[item_id] = self.out.len();
+                let _ = writeln!(
+                    self.out,
+                    "{item_id} 0 obj\n<< /Title ({}) /Parent {outlines_root_id} 0 R{prev_part}{next_part} /Dest [{target_page_id} 0 R /Fit] >>\nendobj",
+                    escape_pdf_string(&bm.title)
+                );
+            }
+        }
+
+        let xref_offset = self.out.len();
+        let _ = writeln!(self.out, "xref\n0 {}", total_objects + 1);
+        let _ = writeln!(self.out, "0000000000 65535 f ");
+        for offset in offsets.iter().skip(1) {
+            let _ = writeln!(self.out, "{offset:010} 00000 n ");
+        }
+        let _ = writeln!(
+            self.out,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF",
+            total_objects + 1,
+            xref_offset
+        );
+
+        self.out
+    }
 }
 
 /// Generates a standards-compliant `%PDF-1.4` binary document containing embedded JPEG
