@@ -9,7 +9,7 @@ use crate::components::modal::Modal;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
-    close_pdf_document, detect_rgba_orientation_smart, download_bytes,
+    cleanup_pdf_document, close_pdf_document, detect_rgba_orientation_smart, download_bytes,
     encode_data_url, open_raster_pdf_document, open_raster_pdf_file_document,
     preload_orient_model, render_pdf_page_for_import, try_neural_orientation,
 };
@@ -30,9 +30,7 @@ use pdf_studio_cv::edge_detector::{detect_camera_crop_rgba, detect_scanner_crop_
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
-use pdf_studio_export::pdf_writer::{
-    build_pdf_from_owned_pages, IncrementalPdfWriter, PdfImagePage,
-};
+use pdf_studio_export::pdf_writer::{IncrementalPdfWriter, PdfImagePage};
 use pdf_studio_export::zip_writer::StoredZipWriter;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -696,13 +694,13 @@ async fn yield_browser_paint() {
 }
 
 /// Yields to the browser via `MessageChannel` (not throttled to 1000ms in background tabs):
-/// every ~28ms while visible for smooth 30–60fps UI updates, and every ~80ms when hidden
+/// every ~16ms while visible for smooth 60fps UI interaction, and every ~80ms when hidden
 /// so large multi-page imports/exports finish quickly in the background.
 async fn maybe_yield_browser_paint(last_yield_ms: &mut u64) {
     let hidden = web_sys::window()
         .and_then(|w| w.document())
         .is_some_and(|d| d.hidden());
-    let interval_ms = if hidden { 80 } else { 28 };
+    let interval_ms = if hidden { 80 } else { 16 };
     let now = now_ms();
     if now.saturating_sub(*last_yield_ms) >= interval_ms {
         yield_browser_paint().await;
@@ -2279,10 +2277,13 @@ pub fn CamScanner(
 
         is_importing.set(true);
         wasm_bindgen_futures::spawn_local(async move {
-            let generation = progress_generation.get_untracked().wrapping_add(1);
-            progress_generation.set(generation);
+            let generation = progress_generation
+                .try_get_untracked()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            let _ = progress_generation.try_set(generation);
             let total_files = files.len();
-            progress.set(Some(ProgressBubbleState {
+            let _ = progress.try_set(Some(ProgressBubbleState {
                 kind_import: true,
                 format_label: "Document".to_string(),
                 message: format!(
@@ -2299,33 +2300,53 @@ pub fn CamScanner(
                 .first()
                 .map(|f| f.name())
                 .unwrap_or_else(|| format!("{total_files} files"));
-            let bg_job = crate::storage::BgJobGuard::start(
-                "cam_imp",
-                crate::storage::BackgroundJobKind::Import,
-                "Cam Scanner",
-                import_label,
-                total_files,
-            );
+            let single_pdf_upload = total_files == 1
+                && files.first().is_some_and(|f| {
+                    f.name().to_ascii_lowercase().ends_with(".pdf")
+                        || f.type_().eq_ignore_ascii_case("application/pdf")
+                });
+            let bg_job = (!single_pdf_upload).then(|| {
+                crate::storage::BgJobGuard::start(
+                    "cam_imp",
+                    crate::storage::BackgroundJobKind::Import,
+                    "Cam Scanner",
+                    import_label,
+                    total_files,
+                )
+            });
 
             let mut added_count = 0usize;
-            let mut pending_batch: Vec<ScanPageItem> = Vec::with_capacity(6);
-            let flush_batch = |batch: &mut Vec<ScanPageItem>| {
+            let mut pending_batch: Vec<ScanPageItem> = Vec::with_capacity(10);
+            let flush_batch = |batch: &mut Vec<ScanPageItem>| -> bool {
                 if batch.is_empty() {
-                    return;
+                    return true;
                 }
                 let drained: Vec<ScanPageItem> = batch.drain(..).collect();
-                pages.update(|list| {
+                let updated = pages.try_update(|list| {
                     if list.is_empty() {
                         if let Some(first) = drained.first() {
-                            active_id.set(Some(first.id.clone()));
+                            let _ = active_id.try_set(Some(first.id.clone()));
                         }
                     }
-                    list.extend(drained);
+                    list.extend(drained.clone());
                 });
+                if updated.is_none() {
+                    for orphan in &drained {
+                        remove_page_jpeg(&orphan.id);
+                        revoke_object_url_if_blob(&orphan.thumb_url);
+                    }
+                    return false;
+                }
+                true
             };
 
+            let mut aborted_unmounted = false;
             for (fi, file) in files.into_iter().enumerate() {
+                if aborted_unmounted {
+                    break;
+                }
                 let fname = file.name();
+                let fsize_bytes = file.size();
                 let lower = fname.to_ascii_lowercase();
                 let ftype = file.type_().to_ascii_lowercase();
                 let is_pdf = lower.ends_with(".pdf") || ftype == "application/pdf";
@@ -2338,14 +2359,21 @@ pub fn CamScanner(
                     // allocate and duplicate a full ArrayBuffer on the main thread.
                     if let Ok((handle, num_pages)) = open_raster_pdf_file_document(&file).await {
                         let num = num_pages.max(1);
-                        let (eff_edge, eff_q) = if num > 40 {
+                        let is_very_large = num >= 50 || fsize_bytes >= 35.0 * 1024.0 * 1024.0;
+                        let (eff_edge, eff_q) = if is_very_large {
+                            (
+                                pdf_max_edge.min(if high_q { 1280 } else { 1120 }),
+                                pdf_jpeg_q.min(0.74),
+                            )
+                        } else if num > 40 {
                             (pdf_max_edge.min(if high_q { 1440 } else { 1280 }), pdf_jpeg_q.min(0.78))
                         } else if num > 20 {
                             (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
                         } else {
                             (pdf_max_edge, pdf_jpeg_q)
                         };
-                        let page_auto_orient = auto_orient && num <= 40;
+                        let batch_size = if is_very_large { 10 } else { 6 };
+                        let page_auto_orient = auto_orient && num <= 40 && !is_very_large;
                         let page_bg_job = crate::storage::BgJobGuard::start(
                             "cam_imp_pdf",
                             crate::storage::BackgroundJobKind::Import,
@@ -2356,10 +2384,10 @@ pub fn CamScanner(
                         for p in 1..=num {
                             let pct = 10 + (((p as usize) * 84) / (num as usize).max(1)) as u8;
                             let now = now_ms();
-                            if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 80 {
+                            if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 100 {
                                 last_ui_update = now;
                                 page_bg_job.update(p as usize);
-                                progress.set(Some(ProgressBubbleState {
+                                let _ = progress.try_set(Some(ProgressBubbleState {
                                     kind_import: true,
                                     format_label: "PDF".to_string(),
                                     message: format!("Importing PDF page {p} of {num}…"),
@@ -2389,15 +2417,25 @@ pub fn CamScanner(
                                 {
                                     pending_batch.push(item);
                                     added_count += 1;
-                                    if added_count == 1 || pending_batch.len() >= 6 {
-                                        flush_batch(&mut pending_batch);
+                                    if added_count == 1 || pending_batch.len() >= batch_size {
+                                        if !flush_batch(&mut pending_batch) {
+                                            aborted_unmounted = true;
+                                            break;
+                                        }
+                                        yield_browser_paint().await;
+                                        last_yield = now_ms();
                                     }
                                 }
+                            }
+                            if num > 16 && p % 8 == 0 && p < num {
+                                cleanup_pdf_document(handle).await;
                             }
                         }
                         close_pdf_document(handle);
                     }
-                    bg_job.update(fi + 1);
+                    if let Some(ref job) = bg_job {
+                        job.update(fi + 1);
+                    }
                     continue;
                 }
 
@@ -2420,6 +2458,9 @@ pub fn CamScanner(
                         entries.sort_by(|a, b| a.name.cmp(&b.name));
                         let total_z = entries.len().max(1);
                         for (zi, entry) in entries.into_iter().enumerate() {
+                            if aborted_unmounted {
+                                break;
+                            }
                             maybe_yield_browser_paint(&mut last_yield).await;
                             let Some(entry_bytes) = entry.read() else {
                                 continue;
@@ -2427,23 +2468,31 @@ pub fn CamScanner(
                             let short = entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string();
                             let pct = 10 + (((zi + 1) * 85) / total_z) as u8;
                             if short.to_ascii_lowercase().ends_with(".pdf") {
+                                let entry_len = entry_bytes.len();
                                 let data = js_sys::Uint8Array::from(entry_bytes.as_slice());
                                 drop(entry_bytes);
                                 if let Ok((handle, num_pages)) = open_raster_pdf_document(data).await {
                                     let num = num_pages.max(1);
-                                    let (eff_edge, eff_q) = if num > 40 {
+                                    let is_very_large = num >= 50 || entry_len >= 35 * 1024 * 1024;
+                                    let (eff_edge, eff_q) = if is_very_large {
+                                        (
+                                            pdf_max_edge.min(if high_q { 1280 } else { 1120 }),
+                                            pdf_jpeg_q.min(0.74),
+                                        )
+                                    } else if num > 40 {
                                         (pdf_max_edge.min(if high_q { 1440 } else { 1280 }), pdf_jpeg_q.min(0.78))
                                     } else if num > 20 {
                                         (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
                                     } else {
                                         (pdf_max_edge, pdf_jpeg_q)
                                     };
-                                    let page_auto_orient = auto_orient && num <= 40;
+                                    let batch_size = if is_very_large { 10 } else { 6 };
+                                    let page_auto_orient = auto_orient && num <= 40 && !is_very_large;
                                     for p in 1..=num {
                                         let now = now_ms();
-                                        if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 80 {
+                                        if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 100 {
                                             last_ui_update = now;
-                                            progress.set(Some(ProgressBubbleState {
+                                            let _ = progress.try_set(Some(ProgressBubbleState {
                                                 kind_import: true,
                                                 format_label: "ZIP".to_string(),
                                                 message: format!("Importing {short} · page {p}/{num}…"),
@@ -2474,16 +2523,24 @@ pub fn CamScanner(
                                             {
                                                 pending_batch.push(item);
                                                 added_count += 1;
-                                                if added_count == 1 || pending_batch.len() >= 6 {
-                                                    flush_batch(&mut pending_batch);
+                                                if added_count == 1 || pending_batch.len() >= batch_size {
+                                                    if !flush_batch(&mut pending_batch) {
+                                                        aborted_unmounted = true;
+                                                        break;
+                                                    }
+                                                    yield_browser_paint().await;
+                                                    last_yield = now_ms();
                                                 }
                                             }
+                                        }
+                                        if num > 16 && p % 8 == 0 && p < num {
+                                            cleanup_pdf_document(handle).await;
                                         }
                                     }
                                     close_pdf_document(handle);
                                 }
                             } else {
-                                progress.set(Some(ProgressBubbleState {
+                                let _ = progress.try_set(Some(ProgressBubbleState {
                                     kind_import: true,
                                     format_label: "ZIP".to_string(),
                                     message: format!("Importing {short} ({}/{total_z})…", zi + 1),
@@ -2503,18 +2560,25 @@ pub fn CamScanner(
                                     pending_batch.push(item);
                                     added_count += 1;
                                     if added_count == 1 || pending_batch.len() >= 8 {
-                                        flush_batch(&mut pending_batch);
+                                        if !flush_batch(&mut pending_batch) {
+                                            aborted_unmounted = true;
+                                            break;
+                                        }
+                                        yield_browser_paint().await;
+                                        last_yield = now_ms();
                                     }
                                 }
                             }
                         }
                     }
-                    bg_job.update(fi + 1);
+                    if let Some(ref job) = bg_job {
+                        job.update(fi + 1);
+                    }
                 } else {
                     let raw_bytes = bytes.to_vec();
                     drop(bytes);
                     let pct = 12 + (((fi + 1) * 82) / total_files.max(1)) as u8;
-                    progress.set(Some(ProgressBubbleState {
+                    let _ = progress.try_set(Some(ProgressBubbleState {
                         kind_import: true,
                         format_label: "Image".to_string(),
                         message: format!("Analyzing picture {} of {total_files}…", fi + 1),
@@ -2532,17 +2596,24 @@ pub fn CamScanner(
                         pending_batch.push(item);
                         added_count += 1;
                         if added_count == 1 || pending_batch.len() >= 8 {
-                            flush_batch(&mut pending_batch);
+                            if !flush_batch(&mut pending_batch) {
+                                aborted_unmounted = true;
+                                break;
+                            }
+                            yield_browser_paint().await;
+                            last_yield = now_ms();
                         }
                     }
-                    bg_job.update(fi + 1);
+                    if let Some(ref job) = bg_job {
+                        job.update(fi + 1);
+                    }
                 }
             }
 
-            flush_batch(&mut pending_batch);
-            is_importing.set(false);
-            camera_active.set(false);
-            progress.set(Some(ProgressBubbleState {
+            let _ = flush_batch(&mut pending_batch);
+            let _ = is_importing.try_set(false);
+            let _ = camera_active.try_set(false);
+            let _ = progress.try_set(Some(ProgressBubbleState {
                 kind_import: true,
                 format_label: "Document".to_string(),
                 message: format!(
@@ -2552,18 +2623,20 @@ pub fn CamScanner(
                 percent: 100,
                 done: true,
             }));
-            if added_count > 0 {
-                toast.success(format!(
-                    "Added {added_count} page{}.",
-                    if added_count == 1 { "" } else { "s" }
-                ));
-            } else {
-                toast.error("Please choose valid image files or a PDF.");
+            if !aborted_unmounted {
+                if added_count > 0 {
+                    toast.success(format!(
+                        "Added {added_count} page{}.",
+                        if added_count == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    toast.error("Please choose valid image files or a PDF.");
+                }
             }
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once_into_js(move || {
                     if progress_generation.try_get_untracked() == Some(generation) {
-                        progress.set(None);
+                        let _ = progress.try_set(None);
                     }
                 });
                 let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -4956,10 +5029,10 @@ pub fn CamScanner(
             let finish_export = |(bytes, mime, filename): &ScanExportOutput| {
                 if let Err(error) = download_bytes(bytes, mime, filename) {
                     toast.error(format!("Export failed: {error}"));
-                    progress.set(None);
+                    let _ = progress.try_set(None);
                     return;
                 }
-                progress.set(Some(ProgressBubbleState {
+                let _ = progress.try_set(Some(ProgressBubbleState {
                     kind_import: false,
                     format_label: label.clone(),
                     message: format!("Downloading {filename}"),
@@ -4986,7 +5059,7 @@ pub fn CamScanner(
                 if let Some(win) = web_sys::window() {
                     let cb = Closure::once_into_js(move || {
                         if progress_generation.try_get_untracked() == Some(generation) {
-                            progress.set(None);
+                            let _ = progress.try_set(None);
                         }
                     });
                     let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -4997,11 +5070,11 @@ pub fn CamScanner(
             };
             if let Some(output) = cached {
                 finish_export(&output);
-                busy.set(None);
+                let _ = busy.try_set(None);
                 return;
             }
-            last_export.set(None);
-            progress.set(Some(ProgressBubbleState {
+            let _ = last_export.try_set(None);
+            let _ = progress.try_set(Some(ProgressBubbleState {
                 kind_import: false,
                 format_label: label.clone(),
                 message: format!("Preparing {label} export…"),
@@ -5017,12 +5090,100 @@ pub fn CamScanner(
                 n,
             );
             let mut last_yield = now_ms();
+            let mut last_ui_update = last_yield;
 
-            let mut raw_pdf_pages: Vec<PdfImagePage<Cow<'_, [u8]>>> = if fmt == ScanExportFormat::Pdf {
-                Vec::with_capacity(n)
-            } else {
-                Vec::new()
+            let median_of = |mut vals: Vec<f32>| -> f32 {
+                if vals.is_empty() {
+                    return 0.0;
+                }
+                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let mid = vals.len() / 2;
+                if vals.len() % 2 == 1 {
+                    vals[mid]
+                } else {
+                    (vals[mid - 1] + vals[mid]) * 0.5
+                }
             };
+            let (land_med, port_med) = if fmt == ScanExportFormat::Pdf && page_size == ScanPageSize::Fit {
+                let mut land = Vec::new();
+                let mut port = Vec::new();
+                for pg in &snapshot {
+                    let (rw, rh) = if pg.rotation % 180 == 90 {
+                        (pg.height, pg.width)
+                    } else {
+                        (pg.width, pg.height)
+                    };
+                    let target_edge = export_target_max_edge(pg, comp);
+                    let long = rw.max(rh).max(1);
+                    let (ew, eh) = if target_edge > 0 && long > target_edge {
+                        let sc = (target_edge as f32) / (long as f32);
+                        (((rw as f32) * sc).max(1.0), ((rh as f32) * sc).max(1.0))
+                    } else {
+                        (rw as f32, rh as f32)
+                    };
+                    if ew > eh {
+                        land.push(ew * 0.75);
+                    } else {
+                        port.push(ew * 0.75);
+                    }
+                }
+                (median_of(land), median_of(port))
+            } else {
+                (0.0, 0.0)
+            };
+
+            let make_pdf_page = |w: u32, h: u32, jpeg_bytes: Cow<'_, [u8]>| -> PdfImagePage<Cow<'_, [u8]>> {
+                let img_w_pt = ((w as f32) * 0.75).max(20.0);
+                let img_h_pt = ((h as f32) * 0.75).max(20.0);
+                let (page_w, page_h) = match page_size {
+                    ScanPageSize::Fit => {
+                        let target_w = if w > h { land_med } else { port_med };
+                        let scale = if target_w > 0.0 {
+                            target_w / img_w_pt
+                        } else {
+                            1.0
+                        };
+                        (
+                            img_w_pt * scale + margin_pt * 2.0,
+                            img_h_pt * scale + margin_pt * 2.0,
+                        )
+                    }
+                    ScanPageSize::A4 | ScanPageSize::Letter => {
+                        let (bw, bh) = if page_size == ScanPageSize::A4 {
+                            (595.28f32, 841.89f32)
+                        } else {
+                            (612.0f32, 792.0f32)
+                        };
+                        if img_w_pt > img_h_pt {
+                            (bh, bw)
+                        } else {
+                            (bw, bh)
+                        }
+                    }
+                };
+                let mut page = PdfImagePage {
+                    width_pt: page_w,
+                    height_pt: page_h,
+                    pixel_width: w,
+                    pixel_height: h,
+                    jpeg_bytes,
+                    draw_rect: None,
+                };
+                page.fit_placement(margin_pt);
+                page
+            };
+
+            let estimated_pdf_bytes: usize = if fmt == ScanExportFormat::Pdf {
+                snapshot
+                    .iter()
+                    .map(|p| p.jpeg_byte_len.max(48_000))
+                    .sum::<usize>()
+                    .saturating_add(n.saturating_mul(1024))
+            } else {
+                0
+            };
+            let mut pdf_writer = (fmt == ScanExportFormat::Pdf)
+                .then(|| IncrementalPdfWriter::with_capacity(n, estimated_pdf_bytes));
             let mut single_image = None;
             let mut image_archive = (fmt != ScanExportFormat::Pdf && n > 1)
                 .then(|| StoredZipWriter::with_capacity(n.saturating_mul(240_000), n));
@@ -5035,26 +5196,26 @@ pub fn CamScanner(
                 }
             };
 
-            let snapshot_jpegs: Vec<Arc<[u8]>> = snapshot.iter().map(|p| p.jpeg_bytes()).collect();
-
             for (i, p) in snapshot.iter().enumerate() {
-                let p_jpeg = &snapshot_jpegs[i];
-                let pct = 5 + (((i + 1) * 70) / n.max(1)) as u8;
-                if i == 0 || i + 1 == n || now_ms().saturating_sub(last_yield) >= 40 {
+                let p_jpeg = p.jpeg_bytes();
+                let pct = 5 + (((i + 1) * 86) / n.max(1)) as u8;
+                let now = now_ms();
+                if i == 0 || i + 1 == n || now.saturating_sub(last_ui_update) >= 90 {
+                    last_ui_update = now;
                     bg_job.update(i + 1);
-                    busy.set(Some(format!("Processing page {} of {n}…", i + 1)));
-                    progress.set(Some(ProgressBubbleState {
+                    let _ = busy.try_set(Some(format!("Processing page {} of {n}…", i + 1)));
+                    let _ = progress.try_set(Some(ProgressBubbleState {
                         kind_import: false,
                         format_label: label.clone(),
-                        message: format!("Rendering page {} of {n}…", i + 1),
-                        percent: pct,
+                        message: format!("Exporting page {} of {n}…", i + 1),
+                        percent: pct.min(94),
                         done: false,
                     }));
-                    maybe_yield_browser_paint(&mut last_yield).await;
                 }
+                maybe_yield_browser_paint(&mut last_yield).await;
 
                 let untouched_jpeg = if allow_jpeg_passthrough && is_untouched_original_page(p) {
-                    inspect_upright_jpeg_stream(p_jpeg)
+                    inspect_upright_jpeg_stream(&p_jpeg)
                 } else {
                     None
                 };
@@ -5064,14 +5225,14 @@ pub fn CamScanner(
                         if let Some(info) =
                             untouched_jpeg.filter(|inf| inf.pdf_device_rgb_compatible)
                         {
-                            raw_pdf_pages.push(PdfImagePage {
-                                width_pt: 1.0,
-                                height_pt: 1.0,
-                                pixel_width: info.width,
-                                pixel_height: info.height,
-                                jpeg_bytes: Cow::Borrowed(&p_jpeg[..info.trimmed_len]),
-                                draw_rect: None,
-                            });
+                            let pdf_page = make_pdf_page(
+                                info.width,
+                                info.height,
+                                Cow::Borrowed(&p_jpeg[..info.trimmed_len]),
+                            );
+                            if let Some(writer) = pdf_writer.as_mut() {
+                                writer.push_page(&pdf_page);
+                            }
                             continue;
                         }
 
@@ -5087,26 +5248,26 @@ pub fn CamScanner(
                             }
                             Err(e) => {
                                 toast.error(format!("Page {} render failed: {e}", i + 1));
-                                busy.set(None);
-                                progress.set(None);
+                                let _ = busy.try_set(None);
+                                let _ = progress.try_set(None);
                                 return;
                             }
                         };
+                        drop(p_jpeg);
 
                         maybe_yield_browser_paint(&mut last_yield).await;
                         match encode_rgba_jpeg_white_bg(&out_rgba, ow, oh, jpeg_q) {
-                            Ok(jpeg_bytes) => raw_pdf_pages.push(PdfImagePage {
-                                width_pt: 1.0,
-                                height_pt: 1.0,
-                                pixel_width: ow,
-                                pixel_height: oh,
-                                jpeg_bytes: Cow::Owned(jpeg_bytes),
-                                draw_rect: None,
-                            }),
+                            Ok(jpeg_bytes) => {
+                                drop(out_rgba);
+                                let pdf_page = make_pdf_page(ow, oh, Cow::Owned(jpeg_bytes));
+                                if let Some(writer) = pdf_writer.as_mut() {
+                                    writer.push_page(&pdf_page);
+                                }
+                            }
                             Err(e) => {
                                 toast.error(format!("Page {} encode failed: {e}", i + 1));
-                                busy.set(None);
-                                progress.set(None);
+                                let _ = busy.try_set(None);
+                                let _ = progress.try_set(None);
                                 return;
                             }
                         }
@@ -5132,11 +5293,12 @@ pub fn CamScanner(
                             }
                             Err(e) => {
                                 toast.error(format!("Page {} render failed: {e}", i + 1));
-                                busy.set(None);
-                                progress.set(None);
+                                let _ = busy.try_set(None);
+                                let _ = progress.try_set(None);
                                 return;
                             }
                         };
+                        drop(p_jpeg);
 
                         maybe_yield_browser_paint(&mut last_yield).await;
                         let encoded_res = if is_png {
@@ -5144,12 +5306,13 @@ pub fn CamScanner(
                         } else {
                             encode_rgba_jpeg_white_bg(&out_rgba, ow, oh, jpeg_q)
                         };
+                        drop(out_rgba);
                         match encoded_res {
                             Ok(bytes) => store_image(i, Cow::Owned(bytes)),
                             Err(e) => {
                                 toast.error(format!("Page {} encode failed: {e}", i + 1));
-                                busy.set(None);
-                                progress.set(None);
+                                let _ = busy.try_set(None);
+                                let _ = progress.try_set(None);
                                 return;
                             }
                         }
@@ -5157,118 +5320,53 @@ pub fn CamScanner(
                 }
             }
 
-            progress.set(Some(ProgressBubbleState {
+            let _ = progress.try_set(Some(ProgressBubbleState {
                 kind_import: false,
                 format_label: label.clone(),
-                message: format!("Packaging {label} output…"),
-                percent: 84,
+                message: format!("Finalizing {label}…"),
+                percent: 96,
                 done: false,
             }));
             yield_browser_paint().await;
 
-            let export_result: Result<(Vec<u8>, &'static str, String), String> =
-                (|| -> Result<(Vec<u8>, &'static str, String), String> {
-                    match fmt {
-                        ScanExportFormat::Pdf => {
-                            let median_of = |mut vals: Vec<f32>| -> f32 {
-                                if vals.is_empty() {
-                                    return 0.0;
-                                }
-                                vals.sort_by(|a, b| {
-                                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                                });
-                                let mid = vals.len() / 2;
-                                if vals.len() % 2 == 1 {
-                                    vals[mid]
-                                } else {
-                                    (vals[mid - 1] + vals[mid]) * 0.5
-                                }
-                            };
-                            let land_med = median_of(
-                                raw_pdf_pages
-                                    .iter()
-                                    .filter(|pg| pg.pixel_width > pg.pixel_height)
-                                    .map(|pg| (pg.pixel_width as f32) * 0.75)
-                                    .collect(),
-                            );
-                            let port_med = median_of(
-                                raw_pdf_pages
-                                    .iter()
-                                    .filter(|pg| pg.pixel_width <= pg.pixel_height)
-                                    .map(|pg| (pg.pixel_width as f32) * 0.75)
-                                    .collect(),
-                            );
-
-                            for pdf_page in &mut raw_pdf_pages {
-                                let w = pdf_page.pixel_width;
-                                let h = pdf_page.pixel_height;
-                                let img_w_pt = ((w as f32) * 0.75).max(20.0);
-                                let img_h_pt = ((h as f32) * 0.75).max(20.0);
-                                let (page_w, page_h) = match page_size {
-                                    ScanPageSize::Fit => {
-                                        let target_w = if w > h { land_med } else { port_med };
-                                        let scale = if target_w > 0.0 {
-                                            target_w / img_w_pt
-                                        } else {
-                                            1.0
-                                        };
-                                        (
-                                            img_w_pt * scale + margin_pt * 2.0,
-                                            img_h_pt * scale + margin_pt * 2.0,
-                                        )
-                                    }
-                                    ScanPageSize::A4 | ScanPageSize::Letter => {
-                                        let (bw, bh) = if page_size == ScanPageSize::A4 {
-                                            (595.28f32, 841.89f32)
-                                        } else {
-                                            (612.0f32, 792.0f32)
-                                        };
-                                        if img_w_pt > img_h_pt {
-                                            (bh, bw)
-                                        } else {
-                                            (bw, bh)
-                                        }
-                                    }
-                                };
-                                pdf_page.width_pt = page_w;
-                                pdf_page.height_pt = page_h;
-                                pdf_page.fit_placement(margin_pt);
-                            }
-                            let pdf_bytes = build_pdf_from_owned_pages(raw_pdf_pages, &[]);
-                            Ok((pdf_bytes, "application/pdf", format!("{stem}.pdf")))
-                        }
-                        ScanExportFormat::Jpg | ScanExportFormat::Png => {
-                            let ext = fmt.ext();
-                            if let Some(zip) = image_archive {
-                                Ok((zip.finish(), "application/zip", format!("{stem}_{ext}.zip")))
-                            } else {
-                                let bytes = single_image
-                                    .ok_or_else(|| "Missing encoded page".to_string())?;
-                                let mime = if fmt == ScanExportFormat::Png {
-                                    "image/png"
-                                } else {
-                                    "image/jpeg"
-                                };
-                                Ok((bytes, mime, format!("{stem}_page_001.{ext}")))
-                            }
-                        }
+            let export_result: Result<(Vec<u8>, &'static str, String), String> = match fmt {
+                ScanExportFormat::Pdf => {
+                    let pdf_bytes = pdf_writer
+                        .map(|w| w.finish(&[]))
+                        .unwrap_or_default();
+                    Ok((pdf_bytes, "application/pdf", format!("{stem}.pdf")))
+                }
+                ScanExportFormat::Jpg | ScanExportFormat::Png => {
+                    let ext = fmt.ext();
+                    if let Some(zip) = image_archive {
+                        Ok((zip.finish(), "application/zip", format!("{stem}_{ext}.zip")))
+                    } else if let Some(bytes) = single_image {
+                        let mime = if fmt == ScanExportFormat::Png {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        };
+                        Ok((bytes, mime, format!("{stem}_page_001.{ext}")))
+                    } else {
+                        Err("Missing encoded page".to_string())
                     }
-                })();
+                }
+            };
 
             match export_result {
                 Ok(output) => {
                     let output = Arc::new(output);
                     if output.0.len() <= MAX_CACHED_EXPORT_BYTES {
-                        last_export.set(Some((cache_key, Arc::clone(&output))));
+                        let _ = last_export.try_set(Some((cache_key, Arc::clone(&output))));
                     }
                     finish_export(&output);
                 }
                 Err(e) => {
                     toast.error(format!("Export failed: {e}"));
-                    progress.set(None);
+                    let _ = progress.try_set(None);
                 }
             }
-            busy.set(None);
+            let _ = busy.try_set(None);
         });
     };
 
