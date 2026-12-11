@@ -5132,7 +5132,7 @@ pub fn CamScanner(
                 (0.0, 0.0)
             };
 
-            let make_pdf_page = |w: u32, h: u32, jpeg_bytes: Cow<'_, [u8]>| -> PdfImagePage<Cow<'_, [u8]>> {
+            let push_pdf_page = |writer: &mut IncrementalPdfWriter, w: u32, h: u32, jpeg_bytes: &[u8]| {
                 let img_w_pt = ((w as f32) * 0.75).max(20.0);
                 let img_h_pt = ((h as f32) * 0.75).max(20.0);
                 let (page_w, page_h) = match page_size {
@@ -5170,7 +5170,7 @@ pub fn CamScanner(
                     draw_rect: None,
                 };
                 page.fit_placement(margin_pt);
-                page
+                writer.push_page(&page);
             };
 
             let estimated_pdf_bytes: usize = if fmt == ScanExportFormat::Pdf {
@@ -5225,13 +5225,13 @@ pub fn CamScanner(
                         if let Some(info) =
                             untouched_jpeg.filter(|inf| inf.pdf_device_rgb_compatible)
                         {
-                            let pdf_page = make_pdf_page(
-                                info.width,
-                                info.height,
-                                Cow::Borrowed(&p_jpeg[..info.trimmed_len]),
-                            );
                             if let Some(writer) = pdf_writer.as_mut() {
-                                writer.push_page(&pdf_page);
+                                push_pdf_page(
+                                    writer,
+                                    info.width,
+                                    info.height,
+                                    &p_jpeg[..info.trimmed_len],
+                                );
                             }
                             continue;
                         }
@@ -5259,9 +5259,8 @@ pub fn CamScanner(
                         match encode_rgba_jpeg_white_bg(&out_rgba, ow, oh, jpeg_q) {
                             Ok(jpeg_bytes) => {
                                 drop(out_rgba);
-                                let pdf_page = make_pdf_page(ow, oh, Cow::Owned(jpeg_bytes));
                                 if let Some(writer) = pdf_writer.as_mut() {
-                                    writer.push_page(&pdf_page);
+                                    push_pdf_page(writer, ow, oh, &jpeg_bytes);
                                 }
                             }
                             Err(e) => {
