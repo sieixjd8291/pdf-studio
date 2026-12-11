@@ -16,6 +16,6 @@
 - [ ] **Task 7 — Verify & push**: Run `cargo check --locked --target wasm32-unknown-unknown` with `RUSTFLAGS='-D warnings'`, commit, push to `feat/whiteboard-notebook`, and clean up `TODO_CONTINUATION.md`.
 
 ## Changes & Status
-- Created `TODO_CONTINUATION.md`.
-- Verified `app.rs` mounts `<WhiteboardView />` for `AppMode::Whiteboard`; `whiteboard/mod.rs` uses Tailwind utility classes (`relative flex-1 w-full ...`) whereas `app.rs` uses custom CSS (`app-main`), so CSS/styling and mount behavior are the first things to check in Task 1.
-- Next files: root `index.html`, `crates/pdf-studio-web/src/styles/` (or CSS files), `crates/pdf-studio-web/src/tools/whiteboard/storage.rs`, `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`.
+- **Root cause of blank Whiteboard screen CONFIRMED**: `vercel-build.sh` runs `pdf-studio-xtask build-web` without `--rebuild-css`, so Vercel serves the frozen `crates/pdf-studio-xtask/src/resources/tailwind.rs` snapshot. `whiteboard/mod.rs` used Tailwind classes missing from that snapshot (`top-3`, `bottom-3`, `w-56`, `bg-white/95`, etc.), while `w-full h-full` existed on `<canvas>` — causing `<canvas>` to fill 100% of `.app-main` and push all toolbars below the fold where `.app-main { overflow: hidden }` clipped them completely out of view.
+- **Fix strategy**: Style Notebook + Whiteboard with dedicated semantic CSS classes in `crates/pdf-studio-xtask/src/resources/ui.rs` (matching `latex_studio.rs` and every other tool in the app, always emitted on Vercel builds) and remove reliance on uncompiled Tailwind classes.
+- Next files: `crates/pdf-studio-xtask/src/resources/ui.rs`, `crates/pdf-studio-core/src/whiteboard.rs`, `crates/pdf-studio-core/src/workspace.rs`, and `github.com/excalidraw/excalidraw` reference.
