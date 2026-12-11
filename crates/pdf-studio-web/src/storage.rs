@@ -20,6 +20,7 @@ pub const LATEX_AUTOCOMPILE_EVENT: &str = "pdf-studio-latex-autocompile-change";
 pub const LATEX_SYNC_MODE_KEY: &str = "pdf-studio-latex-sync";
 
 pub const WORKSPACE_KEY: &str = "pdf-studio-latex-projects-v2";
+pub const WHITEBOARD_STORAGE_KEY: &str = "pdf-studio-whiteboard-notebook-v1";
 pub const LEGACY_V1_KEY: &str = "pdf-studio-latex-projects-v1";
 pub const LEGACY_DRAFT_KEY: &str = "pdf-studio-latex-draft";
 pub const ACTIVITY_KEY: &str = "pdf-studio-activity-v1";
@@ -361,6 +362,23 @@ pub fn load_local_workspace() -> LatexWorkspaceState {
 pub fn save_local_workspace(state: &LatexWorkspaceState) {
     if let Ok(json) = serde_json::to_string(state) {
         let _ = storage_set(WORKSPACE_KEY, &json);
+    }
+}
+
+pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
+    let now = now_ms();
+    let Some(raw) = storage_get(WHITEBOARD_STORAGE_KEY) else {
+        return pdf_studio_core::whiteboard::NotebookWorkspace::fresh(now);
+    };
+    match serde_json::from_str::<pdf_studio_core::whiteboard::NotebookWorkspace>(&raw) {
+        Ok(ws) if !ws.pages.is_empty() => ws,
+        _ => pdf_studio_core::whiteboard::NotebookWorkspace::fresh(now),
+    }
+}
+
+pub fn save_local_notebook(state: &pdf_studio_core::whiteboard::NotebookWorkspace) {
+    if let Ok(json) = serde_json::to_string(state) {
+        let _ = storage_set(WHITEBOARD_STORAGE_KEY, &json);
     }
 }
 

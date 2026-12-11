@@ -54,6 +54,9 @@ fn mode_offline_hint(mode: AppMode) -> &'static str {
         AppMode::QuestionExtractor => {
             "Question extraction runs entirely on this device, so you can keep working."
         }
+        AppMode::Whiteboard => {
+            "Drawing, multi-page notebooks, and PNG/SVG/PDF export all run on this device. Cloud sync resumes when you reconnect."
+        }
     }
 }
 

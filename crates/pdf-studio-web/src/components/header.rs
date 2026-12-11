@@ -75,7 +75,10 @@ pub fn Header(
                 <div class="header-actions">
                     <OfflineIndicator />
                     {move || {
-                        if app_mode.get() != AppMode::LatexStudio || auth.user.get().is_some() {
+                        let mode = app_mode.get();
+                        if (mode != AppMode::LatexStudio && mode != AppMode::Whiteboard)
+                            || auth.user.get().is_some()
+                        {
                             return None;
                         }
                         Some(view! {

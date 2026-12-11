@@ -34,6 +34,7 @@ use crate::tools::cam_scanner::CamScanner;
 use crate::tools::latex_studio::LaTeXStudio;
 use crate::tools::question_extractor::QuestionExtractorView;
 use crate::tools::upload_dropzone::{ProcessingProgress, UploadDropzone};
+use crate::tools::whiteboard::WhiteboardView;
 use leptos::prelude::*;
 use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, BookMappingResult, PageData, PageStatus,
@@ -551,6 +552,10 @@ pub fn App() -> impl IntoView {
                     } else if mode == AppMode::AssignmentMaker {
                         view! {
                             <AssignmentMaker />
+                        }.into_any()
+                    } else if mode == AppMode::Whiteboard {
+                        view! {
+                            <WhiteboardView />
                         }.into_any()
                     } else if is_processing.get() {
                         view! {

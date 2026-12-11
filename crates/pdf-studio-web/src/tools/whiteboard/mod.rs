@@ -1,0 +1,3017 @@
+//! Pure-Rust Notebook-first Infinite Whiteboard with Excalidraw-parity tools,
+//! tooltips, settings, and ultra-smooth cross-device (mouse/touch/stylus) drawing.
+
+pub mod export;
+pub mod geometry;
+pub mod history;
+pub mod renderer;
+pub mod sidebar;
+
+use crate::components::toast::use_toast;
+use crate::icons::{Icon, IconKind};
+use crate::storage::{load_local_notebook, next_uid, now_ms, save_local_notebook};
+use crate::supabase::{enqueue_cloud_notebook_save, load_cloud_notebook, use_auth};
+use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
+use export::{
+    export_notebook_to_pdf_bytes, export_page_png_data_url, export_page_to_svg,
+    trigger_download_bytes, trigger_download_data_url,
+};
+use geometry::{
+    apply_resize_to_element, elements_in_marquee, fit_camera_to_page, hit_test_handle,
+    hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds, snap_coord,
+    world_to_screen, ResizeHandle,
+};
+use history::HistoryStack;
+use leptos::prelude::*;
+use pdf_studio_core::whiteboard::{
+    export_page_to_excalidraw_json, import_notebook_or_excalidraw_json, merge_notebooks,
+    ArrowRouting, Arrowhead, ElementKind, ElementStyle, FillStyle, FontFamily, NotebookWorkspace,
+    StrokeStyle, TextAlign, WhiteboardElement, WhiteboardPage, WhiteboardTool,
+};
+use renderer::{preload_whiteboard_image, render_page_to_canvas, RenderOverlay};
+use sidebar::NotebookSidebar;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{HtmlCanvasElement, HtmlElement, HtmlInputElement};
+
+#[derive(Clone)]
+enum DragAction {
+    None,
+    Pan {
+        start_sx: f64,
+        start_sy: f64,
+        orig_cx: f64,
+        orig_cy: f64,
+    },
+    Pinch {
+        start_dist: f64,
+        start_mid_x: f64,
+        start_mid_y: f64,
+        orig_cx: f64,
+        orig_cy: f64,
+        orig_zoom: f64,
+    },
+    Create {
+        element_id: String,
+        start_wx: f64,
+        start_wy: f64,
+        started_at: u64,
+    },
+    Move {
+        start_wx: f64,
+        start_wy: f64,
+        originals: Vec<(String, f64, f64)>,
+    },
+    Resize {
+        handle: ResizeHandle,
+        start_wx: f64,
+        start_wy: f64,
+        originals: Vec<WhiteboardElement>,
+    },
+    Rotate {
+        cx: f64,
+        cy: f64,
+        start_angle: f64,
+        originals: Vec<(String, f64)>,
+    },
+    Marquee {
+        start_wx: f64,
+        start_wy: f64,
+        curr_wx: f64,
+        curr_wy: f64,
+    },
+    Erase,
+}
+
+#[derive(Clone)]
+struct TextEditState {
+    element_id: String,
+    text: String,
+    screen_x: f64,
+    screen_y: f64,
+    width: f64,
+    height: f64,
+    font_size: f64,
+    font_family: FontFamily,
+    align: TextAlign,
+    color: String,
+}
+
+#[derive(Clone, Default)]
+struct TouchTracker {
+    pointers: HashMap<i32, (f64, f64, String)>,
+    last_pen_ms: u64,
+}
+
+const STROKE_SWATCHES: [&str; 7] = [
+    "#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00", "#7048e8", "#0c8599",
+];
+
+const FILL_SWATCHES: [&str; 7] = [
+    "transparent",
+    "#ffc9c9",
+    "#b2f2bb",
+    "#a5d8ff",
+    "#ffec99",
+    "#d0bfff",
+    "#e9ecef",
+];
+
+const CANVAS_BG_SWATCHES: [(&str, Option<&str>); 6] = [
+    ("Theme default", None),
+    ("Pure white", Some("#ffffff")),
+    ("Cool gray", Some("#f8f9fa")),
+    ("Soft blue", Some("#f5faff")),
+    ("Warm paper", Some("#fffce8")),
+    ("Blush", Some("#fdf8f6")),
+];
+
+fn is_input_focused() -> bool {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    let Some(active) = doc.active_element() else {
+        return false;
+    };
+    let tag = active.tag_name().to_ascii_uppercase();
+    if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+        return true;
+    }
+    active
+        .dyn_ref::<HtmlElement>()
+        .map(|el| el.is_content_editable())
+        .unwrap_or(false)
+}
+
+fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
+    let mut group_set: HashSet<String> = HashSet::new();
+    for el in &page.elements {
+        if ids.contains(&el.id) {
+            for g in &el.group_ids {
+                group_set.insert(g.clone());
+            }
+        }
+    }
+    if group_set.is_empty() {
+        return;
+    }
+    for el in &page.elements {
+        if el.group_ids.iter().any(|g| group_set.contains(g)) {
+            ids.insert(el.id.clone());
+        }
+    }
+}
+
+/// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
+/// using `PointerEvent.getCoalescedEvents()` when supported by the browser.
+fn extract_coalesced_samples(ev: &web_sys::PointerEvent, rect_left: f64, rect_top: f64) -> Vec<(f64, f64, f64)> {
+    let mut out = Vec::new();
+    if let Ok(func_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getCoalescedEvents")) {
+        if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
+            if let Ok(list) = func.call0(ev.as_ref()) {
+                if let Ok(arr) = list.dyn_into::<js_sys::Array>() {
+                    for i in 0..arr.length() {
+                        if let Ok(pe) = arr.get(i).dyn_into::<web_sys::PointerEvent>() {
+                            out.push((
+                                pe.client_x() as f64 - rect_left,
+                                pe.client_y() as f64 - rect_top,
+                                pe.pressure() as f64,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push((
+            ev.client_x() as f64 - rect_left,
+            ev.client_y() as f64 - rect_top,
+            ev.pressure() as f64,
+        ));
+    }
+    out
+}
+
+/// Synthesizes smooth natural pressure from velocity when hardware reports constant mouse pressure.
+fn resolve_brush_pressure(raw_pressure: f64, dist_world: f64, is_pen: bool) -> f64 {
+    if is_pen && raw_pressure > 0.01 {
+        return raw_pressure.clamp(0.15, 1.0);
+    }
+    if raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
+        return raw_pressure.clamp(0.15, 1.0);
+    }
+    // Faster strokes slightly thinner, slower strokes slightly fuller (Excalidraw feel)
+    (0.76 - (dist_world / 42.0).min(0.42)).clamp(0.28, 0.85)
+}
+
+#[component]
+pub fn WhiteboardView() -> impl IntoView {
+    let toast = use_toast();
+    let auth = use_auth();
+
+    let initial_nb = load_local_notebook();
+    let notebook = RwSignal::new(initial_nb);
+    let sidebar_open = RwSignal::new(true);
+    let active_tool = RwSignal::new(WhiteboardTool::Select);
+    let tool_locked = RwSignal::new(false);
+    let selected_ids = RwSignal::new(HashSet::<String>::new());
+    let default_style = RwSignal::new(ElementStyle::default());
+    let default_routing = RwSignal::new(ArrowRouting::Straight);
+    let default_start_head = RwSignal::new(Arrowhead::None);
+    let default_end_head = RwSignal::new(Arrowhead::Arrow);
+    let default_font_size = RwSignal::new(22.0f64);
+    let default_font_family = RwSignal::new(FontFamily::Hand);
+    let default_text_align = RwSignal::new(TextAlign::Left);
+    let is_dark = RwSignal::new(resolve_theme(get_stored_theme()) == "dark");
+    let space_down = RwSignal::new(false);
+    let show_menu = RwSignal::new(false);
+    let editing_text = RwSignal::new(Option::<TextEditState>::None);
+    let render_tick = RwSignal::new(0u64);
+    let history_version = RwSignal::new(0u64);
+
+    let history_map = StoredValue::new(HashMap::<String, HistoryStack>::new());
+    let clipboard: Rc<RefCell<Vec<WhiteboardElement>>> = Rc::new(RefCell::new(Vec::new()));
+    let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
+    let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
+    let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
+
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let stage_ref = NodeRef::<leptos::html::Div>::new();
+    let image_input_ref = NodeRef::<leptos::html::Input>::new();
+    let json_input_ref = NodeRef::<leptos::html::Input>::new();
+    let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
+
+    // Persist locally and enqueue cloud sync when signed in
+    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
+        Arc::new(move |nb: &NotebookWorkspace| {
+        save_local_notebook(nb);
+        if let Some(u) = auth.user.try_get_untracked().flatten() {
+            let tombs = page_tombstones.get_value();
+            enqueue_cloud_notebook_save(u.uid, nb.clone(), tombs);
+        }
+    });
+
+    // Cloud notebook load when authenticated
+    {
+        Effect::new(move |_| {
+            let Some(u) = auth.user.get() else {
+                return;
+            };
+            let uid = u.uid.clone();
+            let tombs = page_tombstones.get_value();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some((cloud_nb, mut cloud_tombs)) = load_cloud_notebook(&uid).await {
+                    for (k, v) in tombs {
+                        cloud_tombs
+                            .entry(k)
+                            .and_modify(|e| {
+                                if v > *e {
+                                    *e = v;
+                                }
+                            })
+                            .or_insert(v);
+                    }
+                    let _ = notebook.try_update(|local| {
+                        let merged = merge_notebooks(local, &cloud_nb, &cloud_tombs);
+                        save_local_notebook(&merged);
+                        *local = merged;
+                    });
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                }
+            });
+        });
+    }
+
+    // Schedule dirty-redraw on requestAnimationFrame
+    let schedule_redraw = {
+        let raf_flag = raf_pending.clone();
+        let drag_rc = drag_state.clone();
+        move || {
+            if *raf_flag.borrow() {
+                return;
+            }
+            *raf_flag.borrow_mut() = true;
+            let flag_inner = raf_flag.clone();
+            let drag_inner = drag_rc.clone();
+            if let Some(win) = web_sys::window() {
+                let cb = Closure::once(move || {
+                    *flag_inner.borrow_mut() = false;
+                    let Some(canvas) = canvas_ref.get_untracked() else {
+                        return;
+                    };
+                    let Some(stage) = stage_ref.get_untracked() else {
+                        return;
+                    };
+                    let rect = stage.get_bounding_client_rect();
+                    let css_w = rect.width().max(1.0);
+                    let css_h = rect.height().max(1.0);
+                    let dpr = web_sys::window()
+                        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                        .unwrap_or(1.0);
+
+                    let Some(nb) = notebook.try_get_untracked() else {
+                        return;
+                    };
+                    let Some(page) = nb.active_page() else {
+                        return;
+                    };
+                    let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                    let edit_id = editing_text
+                        .try_get_untracked()
+                        .flatten()
+                        .map(|e| e.element_id);
+                    let marquee = match &*drag_inner.borrow() {
+                        DragAction::Marquee {
+                            start_wx,
+                            start_wy,
+                            curr_wx,
+                            curr_wy,
+                        } => Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
+                        _ => None,
+                    };
+
+                    let canvas_el: &HtmlCanvasElement = &canvas;
+                    let overlay = RenderOverlay {
+                        selected_ids: &sel,
+                        marquee,
+                        editing_text_id: edit_id.as_deref(),
+                        is_dark: dark,
+                        on_image_loaded: None,
+                    };
+                    render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                });
+                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
+        }
+    };
+
+    // Reactive redraw trigger whenever signals change (including sidebar open/close)
+    {
+        let redraw = schedule_redraw.clone();
+        Effect::new(move |_| {
+            let _ = notebook.get();
+            let _ = selected_ids.get();
+            let _ = is_dark.get();
+            let _ = editing_text.get();
+            let _ = sidebar_open.get();
+            let _ = render_tick.get();
+            redraw();
+        });
+    }
+
+    let push_history = move || {
+        if let Some(nb) = notebook.try_get_untracked() {
+            if let Some(page) = nb.active_page() {
+                history_map.update_value(|map| {
+                    map.entry(page.id.clone())
+                        .or_default()
+                        .push(page.elements.clone());
+                });
+                let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
+            }
+        }
+    };
+
+    let do_undo = {
+        let persist = persist_notebook.clone();
+        move || {
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    let prev = history_map
+                        .try_update_value(|map| {
+                            map.entry(page.id.clone())
+                                .or_default()
+                                .undo(page.elements.clone())
+                        })
+                        .flatten();
+                    if let Some(prev) = prev {
+                        page.elements = prev;
+                        page.updated_at = now_ms();
+                        nb.updated_at = page.updated_at;
+                        updated_nb = Some(nb.clone());
+                    }
+                }
+            });
+            if let Some(nb) = updated_nb {
+                let _ = selected_ids.try_set(HashSet::new());
+                let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
+                persist(&nb);
+            }
+        }
+    };
+
+    let do_redo = {
+        let persist = persist_notebook.clone();
+        move || {
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    let next = history_map
+                        .try_update_value(|map| {
+                            map.entry(page.id.clone())
+                                .or_default()
+                                .redo(page.elements.clone())
+                        })
+                        .flatten();
+                    if let Some(next) = next {
+                        page.elements = next;
+                        page.updated_at = now_ms();
+                        nb.updated_at = page.updated_at;
+                        updated_nb = Some(nb.clone());
+                    }
+                }
+            });
+            if let Some(nb) = updated_nb {
+                let _ = selected_ids.try_set(HashSet::new());
+                let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
+                persist(&nb);
+            }
+        }
+    };
+
+    let delete_selected = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move || {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.is_empty() {
+                return;
+            }
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    page.elements.retain(|el| el.locked || !sel.contains(&el.id));
+                    page.updated_at = now_ms();
+                    nb.updated_at = page.updated_at;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            let _ = selected_ids.try_set(HashSet::new());
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    let duplicate_selected = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move || {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.is_empty() {
+                return;
+            }
+            push();
+            let mut new_sel = HashSet::new();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    let mut max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                    let mut clones = Vec::new();
+                    let ts = now_ms();
+                    for el in &page.elements {
+                        if sel.contains(&el.id) {
+                            max_z += 1;
+                            let mut c = el.clone();
+                            c.id = next_uid("el");
+                            c.x += 20.0;
+                            c.y += 20.0;
+                            c.z_index = max_z;
+                            c.locked = false;
+                            c.updated_at = ts;
+                            new_sel.insert(c.id.clone());
+                            clones.push(c);
+                        }
+                    }
+                    page.elements.extend(clones);
+                    page.updated_at = ts;
+                    nb.updated_at = ts;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            let _ = selected_ids.try_set(new_sel);
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    let toggle_group = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move || {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.len() < 2 {
+                return;
+            }
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(p) = nb.active_page_mut() {
+                    let all_grouped = p
+                        .elements
+                        .iter()
+                        .filter(|e| sel.contains(&e.id))
+                        .all(|e| !e.group_ids.is_empty());
+                    if all_grouped {
+                        for el in &mut p.elements {
+                            if sel.contains(&el.id) {
+                                el.group_ids.pop();
+                            }
+                        }
+                    } else {
+                        let gid = next_uid("grp");
+                        for el in &mut p.elements {
+                            if sel.contains(&el.id) {
+                                el.group_ids.push(gid.clone());
+                            }
+                        }
+                    }
+                    p.updated_at = now_ms();
+                    nb.updated_at = p.updated_at;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    let toggle_lock = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move || {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.is_empty() {
+                return;
+            }
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(p) = nb.active_page_mut() {
+                    let any_unlocked = p
+                        .elements
+                        .iter()
+                        .filter(|e| sel.contains(&e.id))
+                        .any(|e| !e.locked);
+                    for el in &mut p.elements {
+                        if sel.contains(&el.id) {
+                            el.locked = any_unlocked;
+                        }
+                    }
+                    p.updated_at = now_ms();
+                    nb.updated_at = p.updated_at;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    let align_selected = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move |mode: &'static str| {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.len() < 2 {
+                return;
+            }
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(p) = nb.active_page_mut() {
+                    let Some((bx1, by1, bx2, by2)) = selection_bounds(&p.elements, &sel) else {
+                        return;
+                    };
+                    let b_cx = (bx1 + bx2) * 0.5;
+                    let b_cy = (by1 + by2) * 0.5;
+                    let ts = now_ms();
+                    for el in &mut p.elements {
+                        if sel.contains(&el.id) && !el.locked {
+                            let (x1, y1, x2, y2) = el.bounds();
+                            let dx = match mode {
+                                "left" => bx1 - x1,
+                                "center-x" => b_cx - (x1 + x2) * 0.5,
+                                "right" => bx2 - x2,
+                                _ => 0.0,
+                            };
+                            let dy = match mode {
+                                "top" => by1 - y1,
+                                "middle-y" => b_cy - (y1 + y2) * 0.5,
+                                "bottom" => by2 - y2,
+                                _ => 0.0,
+                            };
+                            el.x += dx;
+                            el.y += dy;
+                            el.updated_at = ts;
+                        }
+                    }
+                    p.updated_at = ts;
+                    nb.updated_at = ts;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    let commit_text_edit = {
+        let persist = persist_notebook.clone();
+        move || {
+            let Some(ed) = editing_text.try_get_untracked().flatten() else {
+                return;
+            };
+            let trimmed = ed.text.trim_end().to_string();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    if trimmed.is_empty() {
+                        page.elements.retain(|e| e.id != ed.element_id);
+                    } else if let Some(el) =
+                        page.elements.iter_mut().find(|e| e.id == ed.element_id)
+                    {
+                        let lines: Vec<&str> = trimmed.split('\n').collect();
+                        let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
+                        el.width = ((max_chars as f64) * ed.font_size * 0.62).max(60.0);
+                        el.height = ((lines.len() as f64) * ed.font_size * 1.35).max(28.0);
+                        if let ElementKind::Text { text, .. } = &mut el.kind {
+                            *text = trimmed;
+                        }
+                        el.updated_at = now_ms();
+                    }
+                    page.updated_at = now_ms();
+                    nb.updated_at = page.updated_at;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            let _ = editing_text.try_set(None);
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    // Window listeners: theme sync, resize redraw, full Excalidraw keyboard shortcuts
+    {
+        let redraw_res = schedule_redraw.clone();
+        let undo_kb = do_undo.clone();
+        let redo_kb = do_redo.clone();
+        let del_kb = delete_selected.clone();
+        let dup_kb = duplicate_selected.clone();
+        let grp_kb = toggle_group.clone();
+        let lck_kb = toggle_lock.clone();
+        let push_kb = push_history;
+        let persist_kb = persist_notebook.clone();
+        let clip_kb = clipboard.clone();
+
+        if let Some(win) = web_sys::window() {
+            let on_theme = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                let _ = is_dark.try_set(resolve_theme(get_stored_theme()) == "dark");
+            });
+            let _ = win.add_event_listener_with_callback(
+                THEME_EVENT,
+                on_theme.as_ref().unchecked_ref(),
+            );
+
+            let on_resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                redraw_res();
+            });
+            let _ = win.add_event_listener_with_callback(
+                "resize",
+                on_resize.as_ref().unchecked_ref(),
+            );
+
+            let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+                move |ev: web_sys::KeyboardEvent| {
+                    if is_input_focused() {
+                        return;
+                    }
+                    let key = ev.key();
+                    let lower = key.to_ascii_lowercase();
+                    let ctrl = ev.ctrl_key() || ev.meta_key();
+                    let shift = ev.shift_key();
+                    let alt = ev.alt_key();
+
+                    if key == " " {
+                        ev.prevent_default();
+                        let _ = space_down.try_set(true);
+                        return;
+                    }
+                    if key == "Escape" {
+                        let _ = selected_ids.try_set(HashSet::new());
+                        let _ = active_tool.try_set(WhiteboardTool::Select);
+                        let _ = show_menu.try_set(false);
+                        return;
+                    }
+
+                    // Alt+Z: Zen mode, Alt+R: View mode (Excalidraw shortcuts)
+                    if alt && !ctrl {
+                        match lower.as_str() {
+                            "z" => {
+                                ev.prevent_default();
+                                let mut out = None;
+                                let _ = notebook.try_update(|nb| {
+                                    nb.zen_mode = !nb.zen_mode;
+                                    out = Some(nb.clone());
+                                });
+                                if let Some(nb) = out {
+                                    persist_kb(&nb);
+                                }
+                                return;
+                            }
+                            "r" => {
+                                ev.prevent_default();
+                                let mut out = None;
+                                let _ = notebook.try_update(|nb| {
+                                    nb.view_mode = !nb.view_mode;
+                                    out = Some(nb.clone());
+                                });
+                                if let Some(nb) = out {
+                                    persist_kb(&nb);
+                                }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if ctrl {
+                        match lower.as_str() {
+                            "b" | "\\" => {
+                                ev.prevent_default();
+                                let _ = sidebar_open.try_update(|v| *v = !*v);
+                            }
+                            "'" => {
+                                ev.prevent_default();
+                                let mut out = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.grid_enabled = !p.grid_enabled;
+                                        out = Some(nb.clone());
+                                    }
+                                });
+                                if let Some(nb) = out {
+                                    persist_kb(&nb);
+                                }
+                            }
+                            "g" => {
+                                ev.prevent_default();
+                                grp_kb();
+                            }
+                            "l" if shift => {
+                                ev.prevent_default();
+                                lck_kb();
+                            }
+                            "z" if shift => {
+                                ev.prevent_default();
+                                redo_kb();
+                            }
+                            "z" => {
+                                ev.prevent_default();
+                                undo_kb();
+                            }
+                            "y" => {
+                                ev.prevent_default();
+                                redo_kb();
+                            }
+                            "d" => {
+                                ev.prevent_default();
+                                dup_kb();
+                            }
+                            "c" => {
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if !sel.is_empty() {
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(page) = nb.active_page() {
+                                            let copied: Vec<WhiteboardElement> = page
+                                                .elements
+                                                .iter()
+                                                .filter(|e| sel.contains(&e.id))
+                                                .cloned()
+                                                .collect();
+                                            *clip_kb.borrow_mut() = copied;
+                                        }
+                                    }
+                                }
+                            }
+                            "v" => {
+                                let items = clip_kb.borrow().clone();
+                                if !items.is_empty() {
+                                    ev.prevent_default();
+                                    push_kb();
+                                    let mut new_sel = HashSet::new();
+                                    let mut updated_nb = None;
+                                    let _ = notebook.try_update(|nb| {
+                                        if let Some(page) = nb.active_page_mut() {
+                                            let mut max_z = page
+                                                .elements
+                                                .iter()
+                                                .map(|e| e.z_index)
+                                                .max()
+                                                .unwrap_or(0);
+                                            let ts = now_ms();
+                                            for mut item in items {
+                                                max_z += 1;
+                                                item.id = next_uid("el");
+                                                item.x += 24.0;
+                                                item.y += 24.0;
+                                                item.z_index = max_z;
+                                                item.locked = false;
+                                                item.updated_at = ts;
+                                                new_sel.insert(item.id.clone());
+                                                page.elements.push(item);
+                                            }
+                                            page.updated_at = ts;
+                                            nb.updated_at = ts;
+                                            updated_nb = Some(nb.clone());
+                                        }
+                                    });
+                                    let _ = selected_ids.try_set(new_sel);
+                                    if let Some(nb) = updated_nb {
+                                        persist_kb(&nb);
+                                    }
+                                }
+                            }
+                            "a" => {
+                                ev.prevent_default();
+                                if let Some(nb) = notebook.try_get_untracked() {
+                                    if let Some(page) = nb.active_page() {
+                                        let all: HashSet<String> =
+                                            page.elements.iter().map(|e| e.id.clone()).collect();
+                                        let _ = selected_ids.try_set(all);
+                                    }
+                                }
+                            }
+                            "0" => {
+                                ev.prevent_default();
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(page) = nb.active_page_mut() {
+                                        page.camera.zoom = 1.0;
+                                        page.camera.x = 0.0;
+                                        page.camera.y = 0.0;
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+
+                    // Excalidraw single-key tool & action shortcuts
+                    match lower.as_str() {
+                        "q" => {
+                            let _ = tool_locked.try_update(|v| *v = !*v);
+                        }
+                        "h" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Hand);
+                        }
+                        "v" | "1" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Select);
+                        }
+                        "r" | "2" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Rectangle);
+                        }
+                        "d" | "3" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Diamond);
+                        }
+                        "o" | "4" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Ellipse);
+                        }
+                        "a" | "5" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Arrow);
+                        }
+                        "l" | "6" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Line);
+                        }
+                        "p" | "7" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Pencil);
+                        }
+                        "t" | "8" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Text);
+                        }
+                        "9" => {
+                            if let Some(inp) = image_input_ref.get_untracked() {
+                                inp.click();
+                            }
+                        }
+                        "e" | "0" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Eraser);
+                        }
+                        "backspace" | "delete" => {
+                            ev.prevent_default();
+                            del_kb();
+                        }
+                        "arrowup" | "arrowdown" | "arrowleft" | "arrowright" => {
+                            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                            if !sel.is_empty() {
+                                ev.prevent_default();
+                                let step = if shift { 10.0 } else { 1.0 };
+                                let (dx, dy) = match lower.as_str() {
+                                    "arrowup" => (0.0, -step),
+                                    "arrowdown" => (0.0, step),
+                                    "arrowleft" => (-step, 0.0),
+                                    _ => (step, 0.0),
+                                };
+                                push_kb();
+                                let mut updated_nb = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(page) = nb.active_page_mut() {
+                                        let ts = now_ms();
+                                        for el in &mut page.elements {
+                                            if sel.contains(&el.id) && !el.locked {
+                                                el.x += dx;
+                                                el.y += dy;
+                                                el.updated_at = ts;
+                                            }
+                                        }
+                                        page.updated_at = ts;
+                                        nb.updated_at = ts;
+                                        updated_nb = Some(nb.clone());
+                                    }
+                                });
+                                if let Some(nb) = updated_nb {
+                                    persist_kb(&nb);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            );
+            let _ = win.add_event_listener_with_callback(
+                "keydown",
+                on_keydown.as_ref().unchecked_ref(),
+            );
+
+            let on_keyup = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+                move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == " " {
+                        let _ = space_down.try_set(false);
+                    }
+                },
+            );
+            let _ = win.add_event_listener_with_callback(
+                "keyup",
+                on_keyup.as_ref().unchecked_ref(),
+            );
+
+            let listeners = StoredValue::new_local((on_theme, on_resize, on_keydown, on_keyup));
+            on_cleanup(move || {
+                if let Some(w) = web_sys::window() {
+                    listeners.with_value(|(on_theme, on_resize, on_keydown, on_keyup)| {
+                        let _ = w.remove_event_listener_with_callback(
+                            THEME_EVENT,
+                            on_theme.as_ref().unchecked_ref(),
+                        );
+                        let _ = w.remove_event_listener_with_callback(
+                            "resize",
+                            on_resize.as_ref().unchecked_ref(),
+                        );
+                        let _ = w.remove_event_listener_with_callback(
+                            "keydown",
+                            on_keydown.as_ref().unchecked_ref(),
+                        );
+                        let _ = w.remove_event_listener_with_callback(
+                            "keyup",
+                            on_keyup.as_ref().unchecked_ref(),
+                        );
+                    });
+                }
+            });
+        }
+    }
+
+    let update_selected_elements = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move |mutator: Rc<dyn Fn(&mut WhiteboardElement)>| {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.is_empty() {
+                return;
+            }
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    let ts = now_ms();
+                    for el in &mut page.elements {
+                        if sel.contains(&el.id) && !el.locked {
+                            mutator(el);
+                            el.updated_at = ts;
+                        }
+                    }
+                    page.updated_at = ts;
+                    nb.updated_at = ts;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    // Canvas pointer down (mouse, stylus, multi-touch pinch/pan, palm rejection)
+    let on_pointer_down = {
+        let drag_rc = drag_state.clone();
+        let tracker_rc = touch_tracker.clone();
+        let push = push_history;
+        let commit_txt = commit_text_edit.clone();
+        move |ev: web_sys::PointerEvent| {
+            let _ = show_menu.try_set(false);
+            if editing_text.try_get_untracked().flatten().is_some() {
+                commit_txt();
+            }
+            let Some(canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let _ = canvas.set_pointer_capture(ev.pointer_id());
+            let rect = canvas.get_bounding_client_rect();
+            let sx = ev.client_x() as f64 - rect.left();
+            let sy = ev.client_y() as f64 - rect.top();
+            let ptype = ev.pointer_type();
+            let ts = now_ms();
+
+            {
+                let mut tr = tracker_rc.borrow_mut();
+                if ptype == "pen" {
+                    tr.last_pen_ms = ts;
+                }
+                tr.pointers.insert(ev.pointer_id(), (sx, sy, ptype.clone()));
+
+                // Two-finger pinch-zoom + pan on touch devices
+                let touch_pts: Vec<(f64, f64)> = tr
+                    .pointers
+                    .values()
+                    .filter(|(_, _, t)| t == "touch")
+                    .map(|(x, y, _)| (*x, *y))
+                    .collect();
+                if touch_pts.len() >= 2 {
+                    // Cancel any accidental 1-finger stroke started within last 180ms
+                    let prev_action = drag_rc.borrow().clone();
+                    if let DragAction::Create {
+                        element_id,
+                        started_at,
+                        ..
+                    } = prev_action
+                    {
+                        if ts.saturating_sub(started_at) < 180 {
+                            let _ = notebook.try_update(|nb_m| {
+                                if let Some(p) = nb_m.active_page_mut() {
+                                    p.elements.retain(|e| e.id != element_id);
+                                }
+                            });
+                        }
+                    }
+                    let dist = (touch_pts[1].0 - touch_pts[0].0)
+                        .hypot(touch_pts[1].1 - touch_pts[0].1)
+                        .max(10.0);
+                    let mid_x = (touch_pts[0].0 + touch_pts[1].0) * 0.5;
+                    let mid_y = (touch_pts[0].1 + touch_pts[1].1) * 0.5;
+                    if let Some(nb) = notebook.try_get_untracked() {
+                        if let Some(page) = nb.active_page() {
+                            *drag_rc.borrow_mut() = DragAction::Pinch {
+                                start_dist: dist,
+                                start_mid_x: mid_x,
+                                start_mid_y: mid_y,
+                                orig_cx: page.camera.x,
+                                orig_cy: page.camera.y,
+                                orig_zoom: page.camera.zoom,
+                            };
+                        }
+                    }
+                    return;
+                }
+
+                // Stylus palm rejection: ignore single-touch drawing if a pen was used recently
+                if ptype == "touch" && ts.saturating_sub(tr.last_pen_ms) < 550 {
+                    return;
+                }
+            }
+
+            let Some(nb) = notebook.try_get_untracked() else {
+                return;
+            };
+            let Some(page) = nb.active_page() else {
+                return;
+            };
+            let (raw_wx, raw_wy) = screen_to_world(&page.camera, sx, sy);
+            let wx = snap_coord(raw_wx, page.snap_to_grid, page.grid_size);
+            let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
+
+            let tool = active_tool.try_get_untracked().unwrap_or_default();
+            let is_pan = nb.view_mode
+                || tool == WhiteboardTool::Hand
+                || ev.button() == 1
+                || space_down.try_get_untracked().unwrap_or(false);
+
+            if is_pan {
+                *drag_rc.borrow_mut() = DragAction::Pan {
+                    start_sx: sx,
+                    start_sy: sy,
+                    orig_cx: page.camera.x,
+                    orig_cy: page.camera.y,
+                };
+                return;
+            }
+
+            if tool == WhiteboardTool::Eraser {
+                push();
+                *drag_rc.borrow_mut() = DragAction::Erase;
+                if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
+                    if !hit.locked {
+                        let hid = hit.id.clone();
+                        let _ = notebook.try_update(|nb_mut| {
+                            if let Some(p) = nb_mut.active_page_mut() {
+                                p.elements.retain(|e| e.id != hid);
+                            }
+                        });
+                    }
+                }
+                return;
+            }
+
+            if tool == WhiteboardTool::Text {
+                push();
+                let id = next_uid("txt");
+                let fs = default_font_size.try_get_untracked().unwrap_or(22.0);
+                let ff = default_font_family.try_get_untracked().unwrap_or_default();
+                let align = default_text_align.try_get_untracked().unwrap_or_default();
+                let style = default_style.try_get_untracked().unwrap_or_default();
+                let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                let el = WhiteboardElement {
+                    id: id.clone(),
+                    x: wx,
+                    y: wy,
+                    width: 180.0,
+                    height: fs * 1.4,
+                    angle: 0.0,
+                    seed: (ts as u32) ^ 0x5A17,
+                    style: style.clone(),
+                    kind: ElementKind::Text {
+                        text: String::new(),
+                        font_size: fs,
+                        font_family: ff,
+                        align,
+                    },
+                    group_ids: Vec::new(),
+                    locked: false,
+                    z_index: max_z + 1,
+                    updated_at: ts,
+                };
+                let _ = notebook.try_update(|nb_mut| {
+                    if let Some(p) = nb_mut.active_page_mut() {
+                        p.elements.push(el);
+                    }
+                });
+                let (esx, esy) = world_to_screen(&page.camera, wx, wy);
+                let _ = editing_text.try_set(Some(TextEditState {
+                    element_id: id,
+                    text: String::new(),
+                    screen_x: esx,
+                    screen_y: esy,
+                    width: 220.0,
+                    height: fs * 1.8 * page.camera.zoom,
+                    font_size: fs * page.camera.zoom,
+                    font_family: ff,
+                    align,
+                    color: renderer::resolve_theme_stroke(
+                        &style.stroke_color,
+                        is_dark.try_get_untracked().unwrap_or(false),
+                    ),
+                }));
+                if !tool_locked.try_get_untracked().unwrap_or(false) {
+                    let _ = active_tool.try_set(WhiteboardTool::Select);
+                }
+                return;
+            }
+
+            if tool == WhiteboardTool::Select {
+                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                if !sel.is_empty() {
+                    if let Some(b) = selection_bounds(&page.elements, &sel) {
+                        let inv = 1.0 / page.camera.zoom.max(0.2);
+                        let pad = 6.0 * inv;
+                        let padded = (b.0 - pad, b.1 - pad, b.2 + pad, b.3 + pad);
+                        let single_angle = if sel.len() == 1 {
+                            page.elements
+                                .iter()
+                                .find(|e| sel.contains(&e.id))
+                                .map(|e| e.angle)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        if let Some(handle) =
+                            hit_test_handle(padded, single_angle, raw_wx, raw_wy, page.camera.zoom)
+                        {
+                            let originals: Vec<WhiteboardElement> = page
+                                .elements
+                                .iter()
+                                .filter(|e| sel.contains(&e.id) && !e.locked)
+                                .cloned()
+                                .collect();
+                            if !originals.is_empty() {
+                                push();
+                                if handle == ResizeHandle::Rotate {
+                                    let cx = (b.0 + b.2) * 0.5;
+                                    let cy = (b.1 + b.3) * 0.5;
+                                    let start_angle = (raw_wy - cy).atan2(raw_wx - cx);
+                                    *drag_rc.borrow_mut() = DragAction::Rotate {
+                                        cx,
+                                        cy,
+                                        start_angle,
+                                        originals: originals
+                                            .into_iter()
+                                            .map(|e| (e.id, e.angle))
+                                            .collect(),
+                                    };
+                                } else {
+                                    *drag_rc.borrow_mut() = DragAction::Resize {
+                                        handle,
+                                        start_wx: raw_wx,
+                                        start_wy: raw_wy,
+                                        originals,
+                                    };
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
+                    let mut next_sel = if ev.shift_key() {
+                        sel
+                    } else if sel.contains(&hit.id) {
+                        sel
+                    } else {
+                        HashSet::new()
+                    };
+                    if ev.shift_key() && next_sel.contains(&hit.id) {
+                        next_sel.remove(&hit.id);
+                    } else {
+                        next_sel.insert(hit.id.clone());
+                        expand_group_selection(page, &mut next_sel);
+                    }
+                    let _ = selected_ids.try_set(next_sel.clone());
+
+                    let originals: Vec<(String, f64, f64)> = page
+                        .elements
+                        .iter()
+                        .filter(|e| next_sel.contains(&e.id) && !e.locked)
+                        .map(|e| (e.id.clone(), e.x, e.y))
+                        .collect();
+                    if !originals.is_empty() {
+                        push();
+                        *drag_rc.borrow_mut() = DragAction::Move {
+                            start_wx: raw_wx,
+                            start_wy: raw_wy,
+                            originals,
+                        };
+                    }
+                } else {
+                    if !ev.shift_key() {
+                        let _ = selected_ids.try_set(HashSet::new());
+                    }
+                    *drag_rc.borrow_mut() = DragAction::Marquee {
+                        start_wx: raw_wx,
+                        start_wy: raw_wy,
+                        curr_wx: raw_wx,
+                        curr_wy: raw_wy,
+                    };
+                }
+                return;
+            }
+
+            // Drawing tools: Rectangle, Diamond, Ellipse, Arrow, Line, Pencil
+            push();
+            let id = next_uid("el");
+            let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+            let style = default_style.try_get_untracked().unwrap_or_default();
+            let is_pen = ptype == "pen";
+            let init_p = resolve_brush_pressure(ev.pressure() as f64, 0.0, is_pen);
+            let kind = match tool {
+                WhiteboardTool::Rectangle => ElementKind::Rectangle,
+                WhiteboardTool::Diamond => ElementKind::Diamond,
+                WhiteboardTool::Ellipse => ElementKind::Ellipse,
+                WhiteboardTool::Line => ElementKind::Line {
+                    points: vec![[0.0, 0.0], [1.0, 1.0]],
+                },
+                WhiteboardTool::Arrow => ElementKind::Arrow {
+                    points: vec![[0.0, 0.0], [1.0, 1.0]],
+                    routing: default_routing.try_get_untracked().unwrap_or_default(),
+                    start_head: default_start_head.try_get_untracked().unwrap_or(Arrowhead::None),
+                    end_head: default_end_head.try_get_untracked().unwrap_or_default(),
+                },
+                WhiteboardTool::Pencil => ElementKind::Freehand {
+                    points: vec![[0.0, 0.0]],
+                    pressures: vec![init_p],
+                },
+                _ => return,
+            };
+
+            let start_x = if matches!(tool, WhiteboardTool::Pencil) {
+                raw_wx
+            } else {
+                wx
+            };
+            let start_y = if matches!(tool, WhiteboardTool::Pencil) {
+                raw_wy
+            } else {
+                wy
+            };
+
+            let el = WhiteboardElement {
+                id: id.clone(),
+                x: start_x,
+                y: start_y,
+                width: 1.0,
+                height: 1.0,
+                angle: 0.0,
+                seed: ((ts & 0xFFFF_FFFF) as u32).wrapping_mul(2654435761).max(1),
+                style,
+                kind,
+                group_ids: Vec::new(),
+                locked: false,
+                z_index: max_z + 1,
+                updated_at: ts,
+            };
+
+            let _ = notebook.try_update(|nb_mut| {
+                if let Some(p) = nb_mut.active_page_mut() {
+                    p.elements.push(el);
+                }
+            });
+            let mut sel = HashSet::new();
+            sel.insert(id.clone());
+            let _ = selected_ids.try_set(sel);
+            *drag_rc.borrow_mut() = DragAction::Create {
+                element_id: id,
+                start_wx: start_x,
+                start_wy: start_y,
+                started_at: ts,
+            };
+        }
+    };
+
+    // Canvas pointer move (coalesced high-frequency strokes + pinch-zoom + pan)
+    let on_pointer_move = {
+        let drag_rc = drag_state.clone();
+        let tracker_rc = touch_tracker.clone();
+        let redraw = schedule_redraw.clone();
+        move |ev: web_sys::PointerEvent| {
+            let Some(canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = canvas.get_bounding_client_rect();
+            let sx = ev.client_x() as f64 - rect.left();
+            let sy = ev.client_y() as f64 - rect.top();
+            let ptype = ev.pointer_type();
+
+            // Update tracked pointer coordinates for pinch-zoom
+            let pinch_pts: Option<Vec<(f64, f64)>> = {
+                let mut tr = tracker_rc.borrow_mut();
+                if let Some(slot) = tr.pointers.get_mut(&ev.pointer_id()) {
+                    slot.0 = sx;
+                    slot.1 = sy;
+                }
+                if tr.pointers.values().filter(|(_, _, t)| t == "touch").count() >= 2 {
+                    Some(
+                        tr.pointers
+                            .values()
+                            .filter(|(_, _, t)| t == "touch")
+                            .map(|(x, y, _)| (*x, *y))
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            };
+
+            let action = drag_rc.borrow().clone();
+            if matches!(action, DragAction::None) {
+                return;
+            }
+
+            match action {
+                DragAction::Pinch {
+                    start_dist,
+                    start_mid_x,
+                    start_mid_y,
+                    orig_cx,
+                    orig_cy,
+                    orig_zoom,
+                } => {
+                    if let Some(pts) = pinch_pts {
+                        if pts.len() >= 2 {
+                            let curr_dist = (pts[1].0 - pts[0].0)
+                                .hypot(pts[1].1 - pts[0].1)
+                                .max(10.0);
+                            let mid_x = (pts[0].0 + pts[1].0) * 0.5;
+                            let mid_y = (pts[0].1 + pts[1].1) * 0.5;
+                            let new_z = (orig_zoom * (curr_dist / start_dist)).clamp(0.1, 6.0);
+                            let ratio = new_z / orig_zoom;
+                            let _ = notebook.try_update(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    p.camera.zoom = new_z;
+                                    p.camera.x = mid_x - (start_mid_x - orig_cx) * ratio;
+                                    p.camera.y = mid_y - (start_mid_y - orig_cy) * ratio;
+                                }
+                            });
+                        }
+                    }
+                }
+                DragAction::Pan {
+                    start_sx,
+                    start_sy,
+                    orig_cx,
+                    orig_cy,
+                } => {
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            p.camera.x = orig_cx + (sx - start_sx);
+                            p.camera.y = orig_cy + (sy - start_sy);
+                        }
+                    });
+                }
+                DragAction::Create {
+                    element_id,
+                    start_wx,
+                    start_wy,
+                    ..
+                } => {
+                    let shift = ev.shift_key();
+                    let is_pen = ptype == "pen";
+                    let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            let cam = p.camera.clone();
+                            let snap = p.snap_to_grid;
+                            let gsize = p.grid_size;
+                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
+                                match &mut el.kind {
+                                    ElementKind::Freehand { points, pressures } => {
+                                        let min_dist = (1.3 / cam.zoom.max(0.25)).clamp(0.5, 2.5);
+                                        let mut changed = false;
+                                        for (sample_sx, sample_sy, raw_p) in samples {
+                                            let (rw_x, rw_y) =
+                                                screen_to_world(&cam, sample_sx, sample_sy);
+                                            let rx = rw_x - el.x;
+                                            let ry = rw_y - el.y;
+                                            if let Some(last) = points.last() {
+                                                let d = (rx - last[0]).hypot(ry - last[1]);
+                                                if d >= min_dist {
+                                                    let p_val =
+                                                        resolve_brush_pressure(raw_p, d, is_pen);
+                                                    points.push([rx, ry]);
+                                                    pressures.push(p_val);
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                        if changed {
+                                            let mut min_x = 0.0f64;
+                                            let mut min_y = 0.0f64;
+                                            let mut max_x = 0.0f64;
+                                            let mut max_y = 0.0f64;
+                                            for pt in points.iter() {
+                                                min_x = min_x.min(pt[0]);
+                                                min_y = min_y.min(pt[1]);
+                                                max_x = max_x.max(pt[0]);
+                                                max_y = max_y.max(pt[1]);
+                                            }
+                                            el.width = (max_x - min_x).max(2.0);
+                                            el.height = (max_y - min_y).max(2.0);
+                                        }
+                                    }
+                                    ElementKind::Line { points }
+                                    | ElementKind::Arrow { points, .. } => {
+                                        let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                        let wx = snap_coord(raw_wx, snap, gsize);
+                                        let wy = snap_coord(raw_wy, snap, gsize);
+                                        let mut dx = wx - start_wx;
+                                        let mut dy = wy - start_wy;
+                                        if shift {
+                                            // Snap angle to 15-degree increments like Excalidraw
+                                            let dist = dx.hypot(dy);
+                                            let step = std::f64::consts::PI / 12.0;
+                                            let ang = (dy.atan2(dx) / step).round() * step;
+                                            dx = dist * ang.cos();
+                                            dy = dist * ang.sin();
+                                        }
+                                        if points.len() >= 2 {
+                                            points[1] = [dx, dy];
+                                        }
+                                        el.width = dx;
+                                        el.height = dy;
+                                    }
+                                    _ => {
+                                        let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                        let wx = snap_coord(raw_wx, snap, gsize);
+                                        let wy = snap_coord(raw_wy, snap, gsize);
+                                        let mut dx = wx - start_wx;
+                                        let mut dy = wy - start_wy;
+                                        if shift {
+                                            let m = dx.abs().max(dy.abs());
+                                            dx = m * dx.signum();
+                                            dy = m * dy.signum();
+                                        }
+                                        el.width = dx;
+                                        el.height = dy;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                DragAction::Move {
+                    start_wx,
+                    start_wy,
+                    originals,
+                } => {
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
+                            let dx = raw_wx - start_wx;
+                            let dy = raw_wy - start_wy;
+                            for (id, ox, oy) in &originals {
+                                if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
+                                    el.x = snap_coord(ox + dx, p.snap_to_grid, p.grid_size);
+                                    el.y = snap_coord(oy + dy, p.snap_to_grid, p.grid_size);
+                                }
+                            }
+                        }
+                    });
+                }
+                DragAction::Resize {
+                    handle,
+                    start_wx,
+                    start_wy,
+                    originals,
+                } => {
+                    let keep_aspect = ev.shift_key();
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
+                            let dx = raw_wx - start_wx;
+                            let dy = raw_wy - start_wy;
+                            for orig in &originals {
+                                if let Some(el) = p.elements.iter_mut().find(|e| e.id == orig.id) {
+                                    *el = apply_resize_to_element(orig, handle, dx, dy, keep_aspect);
+                                }
+                            }
+                        }
+                    });
+                }
+                DragAction::Rotate {
+                    cx,
+                    cy,
+                    start_angle,
+                    originals,
+                } => {
+                    let snap_15 = ev.shift_key();
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
+                            let mut delta = (raw_wy - cy).atan2(raw_wx - cx) - start_angle;
+                            if snap_15 {
+                                let step = std::f64::consts::PI / 12.0;
+                                delta = (delta / step).round() * step;
+                            }
+                            for (id, orig_a) in &originals {
+                                if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
+                                    el.angle = orig_a + delta;
+                                }
+                            }
+                        }
+                    });
+                }
+                DragAction::Marquee {
+                    start_wx, start_wy, ..
+                } => {
+                    if let Some(nb) = notebook.try_get_untracked() {
+                        if let Some(p) = nb.active_page() {
+                            let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
+                            *drag_rc.borrow_mut() = DragAction::Marquee {
+                                start_wx,
+                                start_wy,
+                                curr_wx: raw_wx,
+                                curr_wy: raw_wy,
+                            };
+                            let ids = elements_in_marquee(p, start_wx, start_wy, raw_wx, raw_wy);
+                            let _ = selected_ids.try_set(ids);
+                            redraw();
+                        }
+                    }
+                }
+                DragAction::Erase => {
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
+                            let hit_id = hit_test_page(p, raw_wx, raw_wy)
+                                .filter(|e| !e.locked)
+                                .map(|e| e.id.clone());
+                            if let Some(hid) = hit_id {
+                                p.elements.retain(|e| e.id != hid);
+                            }
+                        }
+                    });
+                }
+                DragAction::None => {}
+            }
+        }
+    };
+
+    // Canvas pointer up / cancel
+    let finish_pointer = {
+        let drag_rc = drag_state.clone();
+        let tracker_rc = touch_tracker.clone();
+        let persist = persist_notebook.clone();
+        let redraw = schedule_redraw.clone();
+        move |ev: web_sys::PointerEvent| {
+            tracker_rc.borrow_mut().pointers.remove(&ev.pointer_id());
+            let action = drag_rc.borrow().clone();
+            *drag_rc.borrow_mut() = DragAction::None;
+            if let Some(canvas) = canvas_ref.get_untracked() {
+                let _ = canvas.release_pointer_capture(ev.pointer_id());
+            }
+            match action {
+                DragAction::Create { element_id, .. } => {
+                    let mut updated_nb = None;
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
+                                normalize_element_bounds(el);
+                                if el.width.abs() < 4.0 && el.height.abs() < 4.0 {
+                                    if !matches!(el.kind, ElementKind::Freehand { .. }) {
+                                        el.width = 120.0;
+                                        el.height = 80.0;
+                                    }
+                                }
+                                el.updated_at = now_ms();
+                            }
+                            p.updated_at = now_ms();
+                            nb.updated_at = p.updated_at;
+                            updated_nb = Some(nb.clone());
+                        }
+                    });
+                    if let Some(nb) = updated_nb {
+                        persist(&nb);
+                    }
+                    let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
+                    let locked = tool_locked.try_get_untracked().unwrap_or(false);
+                    if !locked && curr_tool != WhiteboardTool::Pencil {
+                        let _ = active_tool.try_set(WhiteboardTool::Select);
+                    }
+                }
+                DragAction::Move { .. }
+                | DragAction::Resize { .. }
+                | DragAction::Rotate { .. }
+                | DragAction::Erase => {
+                    let mut updated_nb = None;
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            p.updated_at = now_ms();
+                            nb.updated_at = p.updated_at;
+                            updated_nb = Some(nb.clone());
+                        }
+                    });
+                    if let Some(nb) = updated_nb {
+                        persist(&nb);
+                    }
+                }
+                DragAction::Marquee { .. } => {
+                    redraw();
+                }
+                _ => {}
+            }
+        }
+    };
+    let on_pointer_up = finish_pointer.clone();
+    let on_pointer_cancel = finish_pointer;
+
+    // Double-click to edit existing text element (or create text on blank canvas)
+    let on_dblclick = move |ev: web_sys::MouseEvent| {
+        let Some(nb) = notebook.try_get_untracked() else {
+            return;
+        };
+        if nb.view_mode {
+            return;
+        }
+        let Some(canvas) = canvas_ref.get_untracked() else {
+            return;
+        };
+        let rect = canvas.get_bounding_client_rect();
+        let sx = ev.client_x() as f64 - rect.left();
+        let sy = ev.client_y() as f64 - rect.top();
+        let Some(page) = nb.active_page() else {
+            return;
+        };
+        let (wx, wy) = screen_to_world(&page.camera, sx, sy);
+        if let Some(hit) = hit_test_page(page, wx, wy) {
+            if !hit.locked {
+                if let ElementKind::Text {
+                    text,
+                    font_size,
+                    font_family,
+                    align,
+                } = &hit.kind
+                {
+                    let (esx, esy) = world_to_screen(&page.camera, hit.x, hit.y);
+                    let _ = editing_text.try_set(Some(TextEditState {
+                        element_id: hit.id.clone(),
+                        text: text.clone(),
+                        screen_x: esx,
+                        screen_y: esy,
+                        width: (hit.width * page.camera.zoom).max(200.0),
+                        height: (hit.height * page.camera.zoom).max(40.0),
+                        font_size: font_size * page.camera.zoom,
+                        font_family: *font_family,
+                        align: *align,
+                        color: renderer::resolve_theme_stroke(
+                            &hit.style.stroke_color,
+                            is_dark.try_get_untracked().unwrap_or(false),
+                        ),
+                    }));
+                }
+            }
+        }
+    };
+
+    // Smooth cursor-centered wheel zoom & trackpad two-finger pan
+    let on_wheel = move |ev: web_sys::WheelEvent| {
+        ev.prevent_default();
+        let Some(canvas) = canvas_ref.get_untracked() else {
+            return;
+        };
+        let rect = canvas.get_bounding_client_rect();
+        let sx = ev.client_x() as f64 - rect.left();
+        let sy = ev.client_y() as f64 - rect.top();
+        let dx = ev.delta_x();
+        let dy = ev.delta_y();
+        let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
+
+        let _ = notebook.try_update(|nb| {
+            if let Some(page) = nb.active_page_mut() {
+                if zoom_gesture {
+                    let step = (-dy * 0.0022).clamp(-0.22, 0.22);
+                    let factor = step.exp();
+                    let old_z = page.camera.zoom;
+                    let new_z = (old_z * factor).clamp(0.1, 6.0);
+                    let ratio = new_z / old_z;
+                    page.camera.x = sx - (sx - page.camera.x) * ratio;
+                    page.camera.y = sy - (sy - page.camera.y) * ratio;
+                    page.camera.zoom = new_z;
+                } else {
+                    page.camera.x -= dx;
+                    page.camera.y -= dy;
+                }
+            }
+        });
+    };
+
+    // Image insertion
+    let on_image_selected = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move |ev: web_sys::Event| {
+            let Some(input) = ev
+                .target()
+                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            else {
+                return;
+            };
+            let Some(files) = input.files() else {
+                return;
+            };
+            let Some(file) = files.get(0) else {
+                return;
+            };
+            input.set_value("");
+            let persist_inner = persist.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
+                    return;
+                };
+                let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                let mime = {
+                    let t = file.type_();
+                    if t.is_empty() {
+                        "image/png".to_string()
+                    } else {
+                        t
+                    }
+                };
+                let b64 =
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+                let data_url = format!("data:{mime};base64,{b64}");
+
+                push();
+                let id = next_uid("img");
+                let ts = now_ms();
+                let mut updated_nb = None;
+                let _ = notebook.try_update(|nb| {
+                    if let Some(p) = nb.active_page_mut() {
+                        let (wx, wy) = screen_to_world(&p.camera, 280.0, 180.0);
+                        let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                        p.elements.push(WhiteboardElement {
+                            id: id.clone(),
+                            x: wx,
+                            y: wy,
+                            width: 320.0,
+                            height: 220.0,
+                            angle: 0.0,
+                            seed: (ts as u32).max(1),
+                            style: ElementStyle::default(),
+                            kind: ElementKind::Image {
+                                data_url: data_url.clone(),
+                                natural_width: 320,
+                                natural_height: 220,
+                            },
+                            group_ids: Vec::new(),
+                            locked: false,
+                            z_index: max_z + 1,
+                            updated_at: ts,
+                        });
+                        p.updated_at = ts;
+                        nb.updated_at = ts;
+                        updated_nb = Some(nb.clone());
+                    }
+                });
+                preload_whiteboard_image(&data_url, move || {
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                });
+                let mut sel = HashSet::new();
+                sel.insert(id);
+                let _ = selected_ids.try_set(sel);
+                let _ = active_tool.try_set(WhiteboardTool::Select);
+                if let Some(nb) = updated_nb {
+                    persist_inner(&nb);
+                }
+            });
+        }
+    };
+
+    // Scene JSON (.excalidraw or native notebook) import
+    let on_json_import = {
+        let persist = persist_notebook.clone();
+        move |ev: web_sys::Event| {
+            let Some(input) = ev
+                .target()
+                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            else {
+                return;
+            };
+            let Some(files) = input.files() else {
+                return;
+            };
+            let Some(file) = files.get(0) else {
+                return;
+            };
+            input.set_value("");
+            let persist_inner = persist.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Ok(txt_val) = JsFuture::from(file.text()).await else {
+                    return;
+                };
+                let Some(raw) = txt_val.as_string() else {
+                    return;
+                };
+                match import_notebook_or_excalidraw_json(&raw, now_ms()) {
+                    Ok(imported) => {
+                        let _ = notebook.try_set(imported.clone());
+                        let _ = selected_ids.try_set(HashSet::new());
+                        persist_inner(&imported);
+                        toast.success("Imported whiteboard scene.");
+                    }
+                    Err(e) => {
+                        toast.error(format!("Import failed: {e}"));
+                    }
+                }
+            });
+        }
+    };
+
+    // Derived UI helpers
+    let zoom_pct = Signal::derive(move || {
+        notebook
+            .get()
+            .active_page()
+            .map(|p| (p.camera.zoom * 100.0).round() as i32)
+            .unwrap_or(100)
+    });
+
+    let can_undo = Signal::derive(move || {
+        let _ = history_version.get();
+        let nb = notebook.get();
+        nb.active_page()
+            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_undo)))
+            .unwrap_or(false)
+    });
+
+    let can_redo = Signal::derive(move || {
+        let _ = history_version.get();
+        let nb = notebook.get();
+        nb.active_page()
+            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_redo)))
+            .unwrap_or(false)
+    });
+
+    let cursor_style = Signal::derive(move || {
+        if notebook.get().view_mode || space_down.get() || active_tool.get() == WhiteboardTool::Hand
+        {
+            "grab"
+        } else if active_tool.get() == WhiteboardTool::Select {
+            "default"
+        } else if active_tool.get() == WhiteboardTool::Text {
+            "text"
+        } else {
+            "crosshair"
+        }
+    });
+
+    let adjust_z_order = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move |mode: &'static str| {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.is_empty() {
+                return;
+            }
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(p) = nb.active_page_mut() {
+                    let min_z = p.elements.iter().map(|e| e.z_index).min().unwrap_or(0);
+                    let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                    for el in &mut p.elements {
+                        if sel.contains(&el.id) {
+                            match mode {
+                                "front" => el.z_index = max_z + 1,
+                                "forward" => el.z_index += 1,
+                                "backward" => el.z_index -= 1,
+                                "back" => el.z_index = min_z - 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    p.updated_at = now_ms();
+                    nb.updated_at = p.updated_at;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+            }
+        }
+    };
+
+    let clear_canvas = {
+        let push = push_history;
+        let persist = persist_notebook.clone();
+        move || {
+            push();
+            let mut updated_nb = None;
+            let _ = notebook.try_update(|nb| {
+                if let Some(p) = nb.active_page_mut() {
+                    p.elements.clear();
+                    p.updated_at = now_ms();
+                    nb.updated_at = p.updated_at;
+                    updated_nb = Some(nb.clone());
+                }
+            });
+            let _ = selected_ids.try_set(HashSet::new());
+            if let Some(nb) = updated_nb {
+                persist(&nb);
+                toast.info("Canvas cleared (Ctrl+Z to undo).");
+            }
+        }
+    };
+
+    let tool_buttons: Vec<(WhiteboardTool, &'static str, &'static str, &'static str, IconKind)> = vec![
+        (WhiteboardTool::Hand, "Hand (panning tool)", "H", "H", IconKind::Move),
+        (WhiteboardTool::Select, "Selection", "1", "V or 1", IconKind::Compass),
+        (WhiteboardTool::Rectangle, "Rectangle", "2", "R or 2", IconKind::SquareDashed),
+        (WhiteboardTool::Diamond, "Diamond", "3", "D or 3", IconKind::Layers),
+        (WhiteboardTool::Ellipse, "Ellipse", "4", "O or 4", IconKind::CheckCircle2),
+        (WhiteboardTool::Arrow, "Arrow", "5", "A or 5", IconKind::ArrowRight),
+        (WhiteboardTool::Line, "Line", "6", "L or 6", IconKind::Minus),
+        (WhiteboardTool::Pencil, "Draw (Freehand)", "7", "P or 7", IconKind::Pencil),
+        (WhiteboardTool::Text, "Text", "8", "T or 8", IconKind::Type),
+        (WhiteboardTool::Image, "Insert image", "9", "9", IconKind::ImagePlus),
+        (WhiteboardTool::Eraser, "Eraser", "0", "E or 0", IconKind::Eraser),
+    ];
+
+    let show_properties = Signal::derive(move || {
+        let nb = notebook.get();
+        if nb.zen_mode || nb.view_mode {
+            return false;
+        }
+        !selected_ids.get().is_empty()
+            || !matches!(
+                active_tool.get(),
+                WhiteboardTool::Select | WhiteboardTool::Hand | WhiteboardTool::Eraser
+            )
+    });
+
+    let persist_for_sidebar = persist_notebook.clone();
+    let persist_for_mode_banners = persist_notebook.clone();
+
+    view! {
+        <div class="wb-shell">
+            // Notebook-first collapsible Explorer Sidebar
+            {move || {
+                let zen = notebook.get().zen_mode;
+                (sidebar_open.get() && !zen).then(|| {
+                    let p_sb = persist_for_sidebar.clone();
+                    view! {
+                        <NotebookSidebar
+                            notebook=notebook
+                            selected_ids=selected_ids
+                            sidebar_open=sidebar_open
+                            page_tombstones=page_tombstones
+                            persist_notebook=p_sb
+                        />
+                    }
+                })
+            }}
+
+            // Infinite Whiteboard Canvas Stage
+            <div class="wb-stage" node_ref=stage_ref>
+                <input
+                    type="file"
+                    accept="image/*"
+                    class="wb-hidden-input"
+                    node_ref=image_input_ref
+                    on:change=on_image_selected
+                />
+                <input
+                    type="file"
+                    accept=".json,.excalidraw,application/json"
+                    class="wb-hidden-input"
+                    node_ref=json_input_ref
+                    on:change=on_json_import
+                />
+
+                <canvas
+                    node_ref=canvas_ref
+                    class="wb-canvas"
+                    style:cursor=move || cursor_style.get()
+                    on:pointerdown=on_pointer_down
+                    on:pointermove=on_pointer_move
+                    on:pointerup=on_pointer_up
+                    on:pointercancel=on_pointer_cancel
+                    on:dblclick=on_dblclick
+                    on:wheel=on_wheel
+                />
+
+                // Inline Canvas Text Editor Overlay
+                {move || {
+                    let ed = editing_text.get()?;
+                    let commit_blur = commit_text_edit.clone();
+                    let commit_key = commit_text_edit.clone();
+                    Some(view! {
+                        <textarea
+                            node_ref=text_editor_ref
+                            autofocus=true
+                            class="wb-text-editor"
+                            style:left=format!("{}px", ed.screen_x)
+                            style:top=format!("{}px", ed.screen_y)
+                            style:min-width=format!("{}px", ed.width)
+                            style:min-height=format!("{}px", ed.height)
+                            style:font-size=format!("{}px", ed.font_size)
+                            style:font-family=ed.font_family.css_stack()
+                            style:color=ed.color
+                            style:text-align=match ed.align {
+                                TextAlign::Left => "left",
+                                TextAlign::Center => "center",
+                                TextAlign::Right => "right",
+                            }
+                            prop:value=ed.text
+                            on:input=move |ev| {
+                                let val = event_target_value(&ev);
+                                let _ = editing_text.try_update(|slot| {
+                                    if let Some(s) = slot {
+                                        s.text = val;
+                                    }
+                                });
+                            }
+                            on:blur=move |_| commit_blur()
+                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if ev.key() == "Escape" || (ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key())) {
+                                    ev.prevent_default();
+                                    commit_key();
+                                }
+                            }
+                        />
+                    })
+                }}
+
+                // Top-Left Sidebar Toggle (when collapsed) + Active File Indicator
+                {move || {
+                    let nb = notebook.get();
+                    (!nb.zen_mode && !sidebar_open.get()).then(|| {
+                        let active_name = nb
+                            .active_page()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Notebook".to_string());
+                        view! {
+                            <div class="wb-top-left">
+                                <button
+                                    type="button"
+                                    class="wb-pill-btn"
+                                    title="Open Notebook Sidebar (Ctrl+B)"
+                                    on:click=move |_| {
+                                        let _ = sidebar_open.try_set(true);
+                                    }
+                                >
+                                    <Icon kind=IconKind::PanelLeft size=15 />
+                                    <span class="wb-pill-label">{active_name}</span>
+                                </button>
+                            </div>
+                        }
+                    })
+                }}
+
+                // Top Floating Excalidraw-Parity Tool Dock
+                {move || {
+                    let nb = notebook.get();
+                    (!nb.view_mode).then(|| {
+                        let tools = tool_buttons.clone();
+                        view! {
+                            <div class="wb-dock" role="toolbar" aria-label="Whiteboard tools">
+                                <button
+                                    type="button"
+                                    class=move || if tool_locked.get() { "wb-dock-btn locked-on" } else { "wb-dock-btn" }
+                                    title="Keep selected tool active after drawing (Q)"
+                                    aria-label="Lock tool (Q)"
+                                    on:click=move |_| {
+                                        let _ = tool_locked.try_update(|v| *v = !*v);
+                                    }
+                                >
+                                    <Icon kind=IconKind::LockKeyhole size=15 />
+                                    <span class="wb-dock-kbd">"Q"</span>
+                                    <span class="wb-tooltip">"Keep tool active — Q"</span>
+                                </button>
+                                <div class="wb-dock-sep" />
+                                {tools.into_iter().map(|(tool, label, badge, shortcut_hint, icon)| {
+                                    let t_check = tool.clone();
+                                    let t_click = tool.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || if active_tool.get() == t_check { "wb-dock-btn active" } else { "wb-dock-btn" }
+                                            title=format!("{label} ({shortcut_hint})")
+                                            aria-label=format!("{label} ({shortcut_hint})")
+                                            on:click=move |_| {
+                                                if t_click == WhiteboardTool::Image {
+                                                    if let Some(inp) = image_input_ref.get_untracked() {
+                                                        inp.click();
+                                                    }
+                                                } else {
+                                                    let _ = active_tool.try_set(t_click.clone());
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=icon size=16 />
+                                            <span class="wb-dock-kbd">{badge}</span>
+                                            <span class="wb-tooltip">{format!("{label} — {shortcut_hint}")}</span>
+                                        </button>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        }
+                    })
+                }}
+
+                // Top-Right Quick Controls (Grid, Snap, Canvas Settings & Export Menu)
+                {move || {
+                    let nb = notebook.get();
+                    let persist_grid = persist_notebook.clone();
+                    let persist_snap = persist_notebook.clone();
+                    let persist_bg = persist_notebook.clone();
+                    let persist_zen = persist_notebook.clone();
+                    let persist_view = persist_notebook.clone();
+                    let clr = clear_canvas.clone();
+
+                    (!nb.zen_mode).then(|| view! {
+                        <div class="wb-top-right">
+                            <button
+                                type="button"
+                                class=move || {
+                                    let on = notebook.get().active_page().map(|p| p.grid_enabled).unwrap_or(true);
+                                    if on { "wb-pill-btn active" } else { "wb-pill-btn" }
+                                }
+                                title="Toggle grid (Ctrl+')"
+                                on:click=move |_| {
+                                    let mut out = None;
+                                    let _ = notebook.try_update(|nb_m| {
+                                        if let Some(p) = nb_m.active_page_mut() {
+                                            p.grid_enabled = !p.grid_enabled;
+                                            out = Some(nb_m.clone());
+                                        }
+                                    });
+                                    if let Some(saved) = out {
+                                        persist_grid(&saved);
+                                    }
+                                }
+                            >
+                                <Icon kind=IconKind::Grid size=14 />
+                                <span class="wb-pill-label">"Grid"</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                class=move || {
+                                    let on = notebook.get().active_page().map(|p| p.snap_to_grid).unwrap_or(false);
+                                    if on { "wb-pill-btn active" } else { "wb-pill-btn" }
+                                }
+                                title="Snap objects to grid"
+                                on:click=move |_| {
+                                    let mut out = None;
+                                    let _ = notebook.try_update(|nb_m| {
+                                        if let Some(p) = nb_m.active_page_mut() {
+                                            p.snap_to_grid = !p.snap_to_grid;
+                                            out = Some(nb_m.clone());
+                                        }
+                                    });
+                                    if let Some(saved) = out {
+                                        persist_snap(&saved);
+                                    }
+                                }
+                            >
+                                <Icon kind=IconKind::Magnet size=14 />
+                                <span class="wb-pill-label">"Snap"</span>
+                            </button>
+
+                            <div class="wb-menu-wrap">
+                                <button
+                                    type="button"
+                                    class="wb-pill-btn primary"
+                                    title="Canvas settings & Export"
+                                    on:click=move |_| {
+                                        let _ = show_menu.try_update(|v| *v = !*v);
+                                    }
+                                >
+                                    <Icon kind=IconKind::Settings2 size=14 />
+                                    <span class="wb-pill-label">"Menu"</span>
+                                </button>
+
+                                {move || show_menu.get().then(|| {
+                                    let p_bg = persist_bg.clone();
+                                    let p_zen = persist_zen.clone();
+                                    let p_view = persist_view.clone();
+                                    let clr_fn = clr.clone();
+                                    let curr_bg = notebook.get().active_page().and_then(|p| p.background_color.clone());
+                                    let is_view = notebook.get().view_mode;
+
+                                    view! {
+                                        <div class="wb-menu">
+                                            <div class="wb-menu-section-label">"Canvas background"</div>
+                                            <div class="wb-bg-swatches">
+                                                {CANVAS_BG_SWATCHES.into_iter().map(|(label, bg_opt)| {
+                                                    let p_b = p_bg.clone();
+                                                    let active = curr_bg.as_deref() == bg_opt;
+                                                    let bg_css = bg_opt.unwrap_or("#fafaf9");
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class=if active { "wb-swatch active" } else { "wb-swatch" }
+                                                            style:background-color=bg_css
+                                                            title=label
+                                                            on:click=move |_| {
+                                                                let mut out = None;
+                                                                let _ = notebook.try_update(|nb_m| {
+                                                                    if let Some(p) = nb_m.active_page_mut() {
+                                                                        p.background_color = bg_opt.map(|s| s.to_string());
+                                                                        p.updated_at = now_ms();
+                                                                        nb_m.updated_at = p.updated_at;
+                                                                        out = Some(nb_m.clone());
+                                                                    }
+                                                                });
+                                                                if let Some(saved) = out {
+                                                                    p_b(&saved);
+                                                                }
+                                                            }
+                                                        />
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+
+                                            <div class="wb-menu-sep" />
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    let mut out = None;
+                                                    let _ = notebook.try_update(|nb_m| {
+                                                        nb_m.zen_mode = !nb_m.zen_mode;
+                                                        out = Some(nb_m.clone());
+                                                    });
+                                                    if let Some(saved) = out {
+                                                        p_zen(&saved);
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Maximize2 size=14 />
+                                                <span>"Zen mode"</span>
+                                                <span class="wb-menu-kbd">"Alt+Z"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    let mut out = None;
+                                                    let _ = notebook.try_update(|nb_m| {
+                                                        nb_m.view_mode = !nb_m.view_mode;
+                                                        out = Some(nb_m.clone());
+                                                    });
+                                                    if let Some(saved) = out {
+                                                        p_view(&saved);
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=if is_view { IconKind::EyeOff } else { IconKind::Eye } size=14 />
+                                                <span>{if is_view { "Exit view mode" } else { "View mode (read-only)" }}</span>
+                                                <span class="wb-menu-kbd">"Alt+R"</span>
+                                            </button>
+
+                                            <div class="wb-menu-sep" />
+                                            <div class="wb-menu-section-label">"Export & Import"</div>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    if let Some(nb_u) = notebook.try_get_untracked() {
+                                                        if let Some(p) = nb_u.active_page() {
+                                                            match export_page_png_data_url(p, is_dark.try_get_untracked().unwrap_or(false)) {
+                                                                Ok(url) => {
+                                                                    trigger_download_data_url(&url, &format!("{}.png", p.name.replace(' ', "_")));
+                                                                    toast.success("Exported PNG.");
+                                                                }
+                                                                Err(e) => toast.error(e),
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Image size=14 />
+                                                <span>"Export canvas as PNG"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    if let Some(nb_u) = notebook.try_get_untracked() {
+                                                        if let Some(p) = nb_u.active_page() {
+                                                            let svg = export_page_to_svg(p, is_dark.try_get_untracked().unwrap_or(false));
+                                                            trigger_download_bytes(svg.as_bytes(), "image/svg+xml", &format!("{}.svg", p.name.replace(' ', "_")));
+                                                            toast.success("Exported SVG.");
+                                                        }
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Code2 size=14 />
+                                                <span>"Export canvas as SVG"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    if let Some(nb_u) = notebook.try_get_untracked() {
+                                                        match export_notebook_to_pdf_bytes(&nb_u, is_dark.try_get_untracked().unwrap_or(false)) {
+                                                            Ok(bytes) => {
+                                                                trigger_download_bytes(&bytes, "application/pdf", "whiteboard-notebook.pdf");
+                                                                toast.success("Exported Notebook PDF.");
+                                                            }
+                                                            Err(e) => toast.error(e),
+                                                        }
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::FileText size=14 />
+                                                <span>"Export Notebook as PDF"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    if let Some(nb_u) = notebook.try_get_untracked() {
+                                                        if let Some(p) = nb_u.active_page() {
+                                                            let json = export_page_to_excalidraw_json(p);
+                                                            trigger_download_bytes(json.as_bytes(), "application/json", &format!("{}.excalidraw", p.name.replace(' ', "_")));
+                                                            toast.success("Saved .excalidraw scene.");
+                                                        }
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::FileJson size=14 />
+                                                <span>"Save .excalidraw scene"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    if let Some(nb_u) = notebook.try_get_untracked() {
+                                                        if let Ok(json) = serde_json::to_string_pretty(&nb_u) {
+                                                            trigger_download_bytes(json.as_bytes(), "application/json", "notebook.pdfstudio.json");
+                                                            toast.success("Saved full notebook JSON.");
+                                                        }
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Save size=14 />
+                                                <span>"Save Notebook JSON"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    if let Some(inp) = json_input_ref.get_untracked() {
+                                                        inp.click();
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Upload size=14 />
+                                                <span>"Load .excalidraw / JSON"</span>
+                                            </button>
+
+                                            <div class="wb-menu-sep" />
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item danger"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    clr_fn();
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Trash2 size=14 />
+                                                <span>"Reset active canvas"</span>
+                                            </button>
+                                        </div>
+                                    }
+                                })}
+                            </div>
+                        </div>
+                    })
+                }}
+
+                // Left Floating Excalidraw-Parity Properties Panel
+                {move || show_properties.get().then(|| {
+                    let upd_stroke = update_selected_elements.clone();
+                    let upd_stroke_pick = update_selected_elements.clone();
+                    let upd_fill = update_selected_elements.clone();
+                    let upd_fill_pick = update_selected_elements.clone();
+                    let upd_fill_style = update_selected_elements.clone();
+                    let upd_sw = update_selected_elements.clone();
+                    let upd_ss = update_selected_elements.clone();
+                    let upd_rough = update_selected_elements.clone();
+                    let upd_round = update_selected_elements.clone();
+                    let upd_op = update_selected_elements.clone();
+                    let upd_route = update_selected_elements.clone();
+                    let upd_sh = update_selected_elements.clone();
+                    let upd_eh = update_selected_elements.clone();
+                    let upd_fs = update_selected_elements.clone();
+                    let upd_ff = update_selected_elements.clone();
+                    let upd_align = update_selected_elements.clone();
+                    let z_ord = adjust_z_order.clone();
+                    let al_sel = align_selected.clone();
+                    let grp = toggle_group.clone();
+                    let lck = toggle_lock.clone();
+                    let dup = duplicate_selected.clone();
+                    let del = delete_selected.clone();
+
+                    view! {
+                        <aside class="wb-props" aria-label="Element properties">
+                            // Stroke Color
+                            <div class="wb-prop-group">
+                                <span class="wb-prop-label">"Stroke"</span>
+                                <div class="wb-swatches">
+                                    {STROKE_SWATCHES.into_iter().map(|c| {
+                                        let u = upd_stroke.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_style.get().stroke_color == c { "wb-swatch active" } else { "wb-swatch" }
+                                                style:background-color=c
+                                                title=c
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
+                                                    u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
+                                                }
+                                            />
+                                        }
+                                    }).collect_view()}
+                                    <input
+                                        type="color"
+                                        class="wb-color-picker"
+                                        title="Custom stroke color"
+                                        prop:value=move || default_style.get().stroke_color
+                                        on:input=move |ev| {
+                                            let c = event_target_value(&ev);
+                                            let c2 = c.clone();
+                                            let _ = default_style.try_update(|s| s.stroke_color = c.clone());
+                                            upd_stroke_pick(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                                        }
+                                    />
+                                </div>
+                            </div>
+
+                            // Background Fill + Fill Style
+                            <div class="wb-prop-group">
+                                <span class="wb-prop-label">"Background"</span>
+                                <div class="wb-swatches">
+                                    {FILL_SWATCHES.into_iter().map(|c| {
+                                        let u = upd_fill.clone();
+                                        let is_tr = c == "transparent";
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || {
+                                                    let active = default_style.get().fill_color == c;
+                                                    match (active, is_tr) {
+                                                        (true, true) => "wb-swatch transparent active",
+                                                        (true, false) => "wb-swatch active",
+                                                        (false, true) => "wb-swatch transparent",
+                                                        (false, false) => "wb-swatch",
+                                                    }
+                                                }
+                                                style:background-color=if is_tr { "" } else { c }
+                                                title=c
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.fill_color = c.to_string());
+                                                    u(Rc::new(move |el| el.style.fill_color = c.to_string()));
+                                                }
+                                            />
+                                        }
+                                    }).collect_view()}
+                                    <input
+                                        type="color"
+                                        class="wb-color-picker"
+                                        title="Custom fill color"
+                                        prop:value=move || {
+                                            let fc = default_style.get().fill_color;
+                                            if fc == "transparent" { "#ffffff".to_string() } else { fc }
+                                        }
+                                        on:input=move |ev| {
+                                            let c = event_target_value(&ev);
+                                            let c2 = c.clone();
+                                            let _ = default_style.try_update(|s| s.fill_color = c.clone());
+                                            upd_fill_pick(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                        }
+                                    />
+                                </div>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(FillStyle::Hachure, "Hachure"), (FillStyle::CrossHatch, "Cross"), (FillStyle::Solid, "Solid")].into_iter().map(|(fs, lbl)| {
+                                        let u = upd_fill_style.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_style.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.fill_style = fs);
+                                                    u(Rc::new(move |el| el.style.fill_style = fs));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+
+                            // Stroke Width & Style
+                            <div class="wb-prop-group">
+                                <span class="wb-prop-label">"Stroke width & style"</span>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(1.5, "Thin"), (2.5, "Bold"), (4.5, "Extra")].into_iter().map(|(w, lbl)| {
+                                        let u = upd_sw.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if (default_style.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                    u(Rc::new(move |el| el.style.stroke_width = w));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(StrokeStyle::Solid, "Solid"), (StrokeStyle::Dashed, "Dashed"), (StrokeStyle::Dotted, "Dotted")].into_iter().map(|(ss, lbl)| {
+                                        let u = upd_ss.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_style.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.stroke_style = ss);
+                                                    u(Rc::new(move |el| el.style.stroke_style = ss));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+
+                            // Sloppiness & Edges
+                            <div class="wb-prop-group">
+                                <span class="wb-prop-label">"Sloppiness & Edges"</span>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(0u8, "Architect"), (1u8, "Artist"), (2u8, "Cartoon")].into_iter().map(|(r, lbl)| {
+                                        let u = upd_rough.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_style.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.roughness = r);
+                                                    u(Rc::new(move |el| el.style.roughness = r));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="wb-seg wb-seg-2">
+                                    {[(0.0, "Sharp"), (10.0, "Round")].into_iter().map(|(rd, lbl)| {
+                                        let u = upd_round.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if (default_style.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_style.try_update(|s| s.roundness = rd);
+                                                    u(Rc::new(move |el| el.style.roundness = rd));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+
+                            // Arrow Routing & Start/End Arrowheads
+                            <div class="wb-prop-group">
+                                <span class="wb-prop-label">"Arrow routing & heads"</span>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(ArrowRouting::Straight, "Straight"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
+                                        let u = upd_route.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_routing.get() == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_routing.try_set(rt);
+                                                    u(Rc::new(move |el| {
+                                                        if let ElementKind::Arrow { routing, .. } = &mut el.kind {
+                                                            *routing = rt;
+                                                        }
+                                                    }));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="wb-seg wb-seg-5" title="Start arrowhead">
+                                    {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "←"), (Arrowhead::Triangle, "◀"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
+                                        let u = upd_sh.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_start_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                title=format!("Start head: {ah:?}")
+                                                on:click=move |_| {
+                                                    let _ = default_start_head.try_set(ah);
+                                                    u(Rc::new(move |el| {
+                                                        if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
+                                                            *start_head = ah;
+                                                        }
+                                                    }));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="wb-seg wb-seg-5" title="End arrowhead">
+                                    {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "→"), (Arrowhead::Triangle, "▶"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
+                                        let u = upd_eh.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_end_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                title=format!("End head: {ah:?}")
+                                                on:click=move |_| {
+                                                    let _ = default_end_head.try_set(ah);
+                                                    u(Rc::new(move |el| {
+                                                        if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
+                                                            *end_head = ah;
+                                                        }
+                                                    }));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+
+                            // Typography
+                            <div class="wb-prop-group">
+                                <span class="wb-prop-label">"Typography"</span>
+                                <div class="wb-seg wb-seg-4">
+                                    {[(16.0, "S"), (22.0, "M"), (30.0, "L"), (42.0, "XL")].into_iter().map(|(fs, lbl)| {
+                                        let u = upd_fs.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if (default_font_size.get() - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_font_size.try_set(fs);
+                                                    u(Rc::new(move |el| {
+                                                        if let ElementKind::Text { font_size, .. } = &mut el.kind {
+                                                            *font_size = fs;
+                                                        }
+                                                    }));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(FontFamily::Hand, "Hand"), (FontFamily::Sans, "Sans"), (FontFamily::Mono, "Mono")].into_iter().map(|(ff, lbl)| {
+                                        let u = upd_ff.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_font_family.get() == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_font_family.try_set(ff);
+                                                    u(Rc::new(move |el| {
+                                                        if let ElementKind::Text { font_family, .. } = &mut el.kind {
+                                                            *font_family = ff;
+                                                        }
+                                                    }));
+                                                }
+                                            >{lbl}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="wb-seg wb-seg-3">
+                                    {[(TextAlign::Left, IconKind::AlignLeft), (TextAlign::Center, IconKind::AlignCenter), (TextAlign::Right, IconKind::AlignRight)].into_iter().map(|(al, ic)| {
+                                        let u = upd_align.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if default_text_align.get() == al { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                on:click=move |_| {
+                                                    let _ = default_text_align.try_set(al);
+                                                    u(Rc::new(move |el| {
+                                                        if let ElementKind::Text { align, .. } = &mut el.kind {
+                                                            *align = al;
+                                                        }
+                                                    }));
+                                                }
+                                            ><Icon kind=ic size=13 /></button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+
+                            // Opacity
+                            <div class="wb-prop-group">
+                                <div class="wb-prop-label">
+                                    <span>"Opacity"</span>
+                                    <span>{move || format!("{}%", (default_style.get().opacity * 100.0).round() as i32)}</span>
+                                </div>
+                                <input
+                                    type="range"
+                                    class="wb-range"
+                                    min="10"
+                                    max="100"
+                                    prop:value=move || format!("{}", (default_style.get().opacity * 100.0).round() as i32)
+                                    on:input=move |ev| {
+                                        if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                            let op = (v / 100.0).clamp(0.1, 1.0);
+                                            let _ = default_style.try_update(|s| s.opacity = op);
+                                            upd_op(Rc::new(move |el| el.style.opacity = op));
+                                        }
+                                    }
+                                />
+                            </div>
+
+                            // Selection Actions (Layers, Align, Group, Lock, Duplicate, Delete)
+                            {move || {
+                                let sel_count = selected_ids.get().len();
+                                (sel_count > 0).then(|| {
+                                    let z1 = z_ord.clone();
+                                    let z2 = z_ord.clone();
+                                    let z3 = z_ord.clone();
+                                    let z4 = z_ord.clone();
+                                    let a1 = al_sel.clone();
+                                    let a2 = al_sel.clone();
+                                    let a3 = al_sel.clone();
+                                    let a4 = al_sel.clone();
+                                    let a5 = al_sel.clone();
+                                    let a6 = al_sel.clone();
+                                    let g = grp.clone();
+                                    let l = lck.clone();
+                                    let d1 = dup.clone();
+                                    let d2 = del.clone();
+                                    view! {
+                                        <div class="wb-prop-divider" />
+                                        <div class="wb-prop-group">
+                                            <span class="wb-prop-label">"Layers"</span>
+                                            <div class="wb-seg wb-seg-4">
+                                                <button type="button" class="wb-seg-btn" title="Send to back" on:click=move |_| z1("back")>"Back"</button>
+                                                <button type="button" class="wb-seg-btn" title="Send backward" on:click=move |_| z2("backward")>"-1"</button>
+                                                <button type="button" class="wb-seg-btn" title="Bring forward" on:click=move |_| z3("forward")>"+1"</button>
+                                                <button type="button" class="wb-seg-btn" title="Bring to front" on:click=move |_| z4("front")>"Front"</button>
+                                            </div>
+                                        </div>
+                                        {(sel_count >= 2).then(|| view! {
+                                            <div class="wb-prop-group">
+                                                <span class="wb-prop-label">"Align"</span>
+                                                <div class="wb-seg wb-seg-6">
+                                                    <button type="button" class="wb-seg-btn" title="Align left" on:click=move |_| a1("left")>"L"</button>
+                                                    <button type="button" class="wb-seg-btn" title="Align center X" on:click=move |_| a2("center-x")>"C"</button>
+                                                    <button type="button" class="wb-seg-btn" title="Align right" on:click=move |_| a3("right")>"R"</button>
+                                                    <button type="button" class="wb-seg-btn" title="Align top" on:click=move |_| a4("top")>"T"</button>
+                                                    <button type="button" class="wb-seg-btn" title="Align middle Y" on:click=move |_| a5("middle-y")>"M"</button>
+                                                    <button type="button" class="wb-seg-btn" title="Align bottom" on:click=move |_| a6("bottom")>"B"</button>
+                                                </div>
+                                            </div>
+                                        })}
+                                        <div class="wb-prop-group">
+                                            <span class="wb-prop-label">"Actions"</span>
+                                            <div class="wb-seg wb-seg-2">
+                                                <button type="button" class="wb-seg-btn" title="Group / Ungroup (Ctrl+G)" on:click=move |_| g()>"Group"</button>
+                                                <button type="button" class="wb-seg-btn" title="Lock / Unlock (Ctrl+Shift+L)" on:click=move |_| l()>"Lock"</button>
+                                                <button type="button" class="wb-seg-btn" title="Duplicate (Ctrl+D)" on:click=move |_| d1()>"Duplicate"</button>
+                                                <button type="button" class="wb-seg-btn danger" title="Delete (Del)" on:click=move |_| d2()>"Delete"</button>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }}
+                        </aside>
+                    }
+                })}
+
+                // Bottom-Left Zoom & Undo/Redo Controls
+                <div class="wb-bottom-left">
+                    <div class="wb-pill-group">
+                        <button
+                            type="button"
+                            class="wb-ctrl-btn"
+                            title="Zoom out"
+                            on:click=move |_| {
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.camera.zoom = (p.camera.zoom / 1.2).clamp(0.1, 6.0);
+                                    }
+                                });
+                            }
+                        ><Icon kind=IconKind::ZoomOut size=14 /></button>
+                        <button
+                            type="button"
+                            class="wb-ctrl-btn wb-zoom-val"
+                            title="Reset zoom (Ctrl+0)"
+                            on:click=move |_| {
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.camera.zoom = 1.0;
+                                        p.camera.x = 0.0;
+                                        p.camera.y = 0.0;
+                                    }
+                                });
+                            }
+                        >{move || format!("{}%", zoom_pct.get())}</button>
+                        <button
+                            type="button"
+                            class="wb-ctrl-btn"
+                            title="Zoom in"
+                            on:click=move |_| {
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.camera.zoom = (p.camera.zoom * 1.2).clamp(0.1, 6.0);
+                                    }
+                                });
+                            }
+                        ><Icon kind=IconKind::ZoomIn size=14 /></button>
+                        <button
+                            type="button"
+                            class="wb-ctrl-btn"
+                            title="Fit to content"
+                            on:click=move |_| {
+                                let Some(stage) = stage_ref.get_untracked() else {
+                                    return;
+                                };
+                                let r = stage.get_bounding_client_rect();
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.camera = fit_camera_to_page(p, r.width(), r.height());
+                                    }
+                                });
+                            }
+                        ><Icon kind=IconKind::Maximize2 size=14 /></button>
+                    </div>
+
+                    <div class="wb-pill-group">
+                        <button
+                            type="button"
+                            class="wb-ctrl-btn"
+                            title="Undo (Ctrl+Z)"
+                            disabled=move || !can_undo.get()
+                            on:click={
+                                let u = do_undo.clone();
+                                move |_| u()
+                            }
+                        ><Icon kind=IconKind::Undo2 size=14 /></button>
+                        <button
+                            type="button"
+                            class="wb-ctrl-btn"
+                            title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+                            disabled=move || !can_redo.get()
+                            on:click={
+                                let r = do_redo.clone();
+                                move |_| r()
+                            }
+                        ><Icon kind=IconKind::Redo2 size=14 /></button>
+                    </div>
+                </div>
+
+                // Bottom-Right Zen / View Mode Exit Pills
+                <div class="wb-bottom-right">
+                    {move || {
+                        let nb = notebook.get();
+                        let p_v = persist_for_mode_banners.clone();
+                        let p_z = persist_for_mode_banners.clone();
+                        view! {
+                            {nb.view_mode.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="wb-pill-btn active"
+                                    title="Exit read-only View Mode (Alt+R)"
+                                    on:click=move |_| {
+                                        let mut out = None;
+                                        let _ = notebook.try_update(|nb_m| {
+                                            nb_m.view_mode = false;
+                                            out = Some(nb_m.clone());
+                                        });
+                                        if let Some(saved) = out {
+                                            p_v(&saved);
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::Eye size=13 />
+                                    <span>"View mode (Exit)"</span>
+                                </button>
+                            })}
+                            {nb.zen_mode.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="wb-pill-btn active"
+                                    title="Exit Zen Mode (Alt+Z)"
+                                    on:click=move |_| {
+                                        let mut out = None;
+                                        let _ = notebook.try_update(|nb_m| {
+                                            nb_m.zen_mode = false;
+                                            out = Some(nb_m.clone());
+                                        });
+                                        if let Some(saved) = out {
+                                            p_z(&saved);
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::Minimize2 size=13 />
+                                    <span>"Exit Zen Mode"</span>
+                                </button>
+                            })}
+                        }
+                    }}
+                </div>
+            </div>
+        </div>
+    }
+}

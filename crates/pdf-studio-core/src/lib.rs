@@ -5,6 +5,7 @@ pub mod latex_repair;
 pub mod latex_rule_repair;
 pub mod question_detector;
 pub mod types;
+pub mod whiteboard;
 pub mod workspace;
 
 #[cfg(test)]

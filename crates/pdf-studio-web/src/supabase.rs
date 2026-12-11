@@ -1001,6 +1001,50 @@ pub async fn provision_cloud_workspace(
     save_cloud_workspace(uid, seed, email, &HashSet::new()).await
 }
 
+/* --------------------------------------------------------------------------
+   Isolated Cloud Notebook / Whiteboard Sync (gzipped JSON in workspace-files)
+   -------------------------------------------------------------------------- */
+
+const CLOUD_NOTEBOOK_FILE_ID: &str = "whiteboard_notebook_v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudNotebookPayload {
+    notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
+    #[serde(default)]
+    tombstones: HashMap<String, u64>,
+}
+
+pub async fn load_cloud_notebook(
+    uid: &str,
+) -> Option<(pdf_studio_core::whiteboard::NotebookWorkspace, HashMap<String, u64>)> {
+    if !is_online() || get_access_token().is_none() {
+        return None;
+    }
+    let raw = download_storage_file(uid, CLOUD_NOTEBOOK_FILE_ID).await?;
+    let payload = serde_json::from_str::<CloudNotebookPayload>(&raw).ok()?;
+    Some((payload.notebook, payload.tombstones))
+}
+
+pub fn enqueue_cloud_notebook_save(
+    uid: String,
+    notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
+    tombstones: HashMap<String, u64>,
+) {
+    if !is_online() || get_access_token().is_none() {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        let payload = CloudNotebookPayload {
+            notebook,
+            tombstones,
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = upload_storage_file(&uid, CLOUD_NOTEBOOK_FILE_ID, &json).await;
+        }
+    });
+}
+
 pub fn enqueue_cloud_save<F>(
     uid: String,
     email: Option<String>,

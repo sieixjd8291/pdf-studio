@@ -14,6 +14,8 @@ pub enum AppMode {
     CamScanner,
     #[serde(rename = "assignment-maker")]
     AssignmentMaker,
+    #[serde(rename = "whiteboard")]
+    Whiteboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
