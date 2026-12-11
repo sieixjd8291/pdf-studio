@@ -444,56 +444,11 @@ pub(in crate::pdf_interop) async fn render_jpeg_for_import(
             if max_edge > 0 && edge > f64::from(max_edge) {
                 vp = viewport(&page, scale * f64::from(max_edge) / edge)?;
             }
-            let canvas = render(&page, &vp).await?;
-            let w = canvas.0.width();
-            let h = canvas.0.height();
-
-            let long = w.max(h).max(1);
-            let thumb_scale = (160.0 / f64::from(long)).min(1.0);
-            let tw = (f64::from(w) * thumb_scale).round().max(1.0) as u32;
-            let th = (f64::from(h) * thumb_scale).round().max(1.0) as u32;
-            let thumb_canvas = ScratchCanvas::new(tw, th)?;
-            let thumb_ctx = canvas_context(&thumb_canvas.0, "alpha", false)?;
-            thumb_ctx.set_fill_style_str("#ffffff");
-            thumb_ctx.fill_rect(0.0, 0.0, f64::from(tw), f64::from(th));
-            thumb_ctx.draw_image_with_html_canvas_element_and_dw_and_dh(
-                &canvas.0,
-                0.0,
-                0.0,
-                f64::from(tw),
-                f64::from(th),
-            )?;
-
-            let main_promise = Promise::new(&mut |resolve, reject| {
-                if let Err(error) = canvas.0.to_blob_with_type_and_encoder_options(
-                    &resolve,
-                    "image/jpeg",
-                    &JsValue::from_f64(quality),
-                ) {
-                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
-                }
-            });
-            let thumb_promise = Promise::new(&mut |resolve, reject| {
-                if let Err(error) = thumb_canvas.0.to_blob_with_type_and_encoder_options(
-                    &resolve,
-                    "image/jpeg",
-                    &JsValue::from_f64(0.74),
-                ) {
-                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
-                }
-            });
-
-            let main_blob = JsFuture::from(main_promise).await?.dyn_into::<Blob>()?;
-            drop(canvas);
-            let thumb_blob = JsFuture::from(thumb_promise).await?.dyn_into::<Blob>()?;
-            drop(thumb_canvas);
-
-            let thumb_url = web_sys::Url::create_object_url_with_blob(&thumb_blob).unwrap_or_default();
-            drop(thumb_blob);
-            let data = JsFuture::from(main_blob.array_buffer()).await?;
-            drop(main_blob);
-            let bytes = Uint8Array::new(&data).to_vec();
-            drop(data);
+            let rendered = JsFuture::from(render_pdf_page_for_import_js(&page, &vp, quality)).await?;
+            let bytes = Uint8Array::new(&get(&rendered, "bytes")?).to_vec();
+            let w = (number(&rendered, "width")? as u32).max(1);
+            let h = (number(&rendered, "height")? as u32).max(1);
+            let thumb_url = get(&rendered, "thumbUrl")?.as_string().unwrap_or_default();
             Ok((bytes, w, h, thumb_url))
         }
         .await;
