@@ -1358,10 +1358,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     p.elements.push(el);
                 }
             });
-            let mut sel = HashSet::new();
-            sel.insert(id.clone());
-            let _ = selected_ids.try_set(sel);
-            *drag_rc.borrow_mut() = DragAction::Create {
+                    let _ = selected_ids.try_set(HashSet::new());
+                    *drag_rc.borrow_mut() = DragAction::Create {
                 element_id: id,
                 start_wx: start_x,
                 start_wy: start_y,
@@ -1676,8 +1674,15 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
                     let locked = tool_locked.try_get_untracked().unwrap_or(false);
-                    if !locked && curr_tool != WhiteboardTool::Pencil {
+                    if curr_tool == WhiteboardTool::Pencil {
+                        let _ = selected_ids.try_set(HashSet::new());
+                    } else if !locked {
+                        let mut sel = HashSet::new();
+                        sel.insert(element_id);
+                        let _ = selected_ids.try_set(sel);
                         let _ = active_tool.try_set(WhiteboardTool::Select);
+                    } else {
+                        let _ = selected_ids.try_set(HashSet::new());
                     }
                 }
                 DragAction::Move { .. }
