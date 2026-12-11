@@ -335,7 +335,14 @@ async fn render(page: &JsValue, vp: &JsValue) -> JsResult<ScratchCanvas> {
     let ctx = canvas_context(&canvas.0, "alpha", false)?;
     ctx.set_fill_style_str("#ffffff");
     ctx.fill_rect(0.0, 0.0, f64::from(canvas.0.width()), f64::from(canvas.0.height()));
-    let settings = options(&[("canvasContext", &ctx), ("viewport", vp)])?;
+    // Use `intent: "print"` so PDF.js schedules render chunks via microtasks instead of
+    // `requestAnimationFrame` (which browsers completely pause when the tab is in the background).
+    let intent = JsValue::from_str("print");
+    let settings = options(&[
+        ("canvasContext", &ctx),
+        ("viewport", vp),
+        ("intent", &intent),
+    ])?;
     let task = method(page, "render")?.call1(page, &settings)?;
     resolve(get(&task, "promise")?).await?;
     Ok(canvas)
@@ -356,7 +363,15 @@ pub(in crate::pdf_interop) async fn render_to_canvas(handle: u32, page_number: u
             let ctx = canvas_context(canvas, "alpha", false)?;
             ctx.set_fill_style_str("#ffffff");
             ctx.fill_rect(0.0, 0.0, f64::from(w), f64::from(h));
-            let settings = options(&[("canvasContext", &ctx), ("viewport", &vp)])?;
+            let hidden = web_sys::window()
+                .and_then(|w| w.document())
+                .is_some_and(|d| d.hidden());
+            let intent = JsValue::from_str(if hidden { "print" } else { "display" });
+            let settings = options(&[
+                ("canvasContext", &ctx),
+                ("viewport", &vp),
+                ("intent", &intent),
+            ])?;
             let task = method(&page, "render")?.call1(&page, &settings)?;
             resolve(get(&task, "promise")?).await?;
             Ok(())
