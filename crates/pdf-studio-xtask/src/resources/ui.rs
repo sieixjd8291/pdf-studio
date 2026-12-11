@@ -5869,33 +5869,45 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 
 /* Floating top-left sidebar opener & active file pill */
-.wb-top-left {
+/* Responsive non-overlapping top overlay bar */
+.wb-topbar {
   position: absolute;
-  top: 12px;
+  top: 10px;
   left: 12px;
-  z-index: 22;
+  right: 12px;
+  z-index: 24;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+.wb-top-left {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+  pointer-events: auto;
 }
 
 /* Floating Excalidraw-style top tool dock */
 .wb-dock {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 24;
   display: flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 4px 6px;
+  margin: 0 auto;
   border-radius: 12px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 96%, transparent);
   box-shadow: var(--shadow-md);
   backdrop-filter: blur(10px);
-  max-width: calc(100% - 24px);
+  max-width: 100%;
+  pointer-events: auto;
 }
 .wb-dock-sep {
   width: 1px;
@@ -5967,13 +5979,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 /* Top-right controls */
 .wb-top-right {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 24;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+  max-width: 100%;
+  pointer-events: auto;
 }
 .wb-pill-btn {
   display: inline-flex;
@@ -6080,12 +6094,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 /* Left floating Excalidraw properties panel */
 .wb-props {
   position: absolute;
-  top: 58px;
+  top: 62px;
   left: 12px;
   z-index: 22;
   width: 228px;
-  max-height: calc(100% - 122px);
+  max-height: min(calc(100% - 126px), calc(100dvh - 150px));
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   padding: 12px;
   border-radius: 12px;
   border: 1px solid var(--line);

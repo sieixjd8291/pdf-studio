@@ -2128,6 +2128,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     })
                 }}
 
+                // Responsive non-overlapping Top Overlay Bar (Sidebar toggle + Tool Dock + Quick Controls)
+                <div class="wb-topbar">
                 // Top-Left Sidebar Toggle (when collapsed) + Active File Indicator
                 {move || {
                     let nb = notebook.get();
@@ -2484,6 +2486,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         </div>
                     })
                 }}
+                </div>
 
                 // Left Floating Excalidraw-Parity Properties Panel
                 {move || show_properties.get().then(|| {
