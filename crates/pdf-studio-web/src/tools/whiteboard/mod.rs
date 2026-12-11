@@ -166,12 +166,11 @@ pub fn WhiteboardView() -> impl IntoView {
     let render_tick = RwSignal::new(0u64);
     let history_version = RwSignal::new(0u64);
 
-    let history_map: Rc<RefCell<HashMap<String, HistoryStack>>> =
-        Rc::new(RefCell::new(HashMap::new()));
+    let history_map = StoredValue::new(HashMap::<String, HistoryStack>::new());
     let clipboard: Rc<RefCell<Vec<WhiteboardElement>>> = Rc::new(RefCell::new(Vec::new()));
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
-    let page_tombstones: Rc<RefCell<HashMap<String, u64>>> = Rc::new(RefCell::new(HashMap::new()));
+    let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let container_ref = NodeRef::<leptos::html::Div>::new();
@@ -180,26 +179,22 @@ pub fn WhiteboardView() -> impl IntoView {
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
 
     // Persist locally and enqueue cloud sync when signed in
-    let persist_notebook = {
-        let tombstones_rc = page_tombstones.clone();
-        move |nb: &NotebookWorkspace| {
-            save_local_notebook(nb);
-            if let Some(u) = auth.user.try_get_untracked().flatten() {
-                let tombs = tombstones_rc.borrow().clone();
-                enqueue_cloud_notebook_save(u.uid, nb.clone(), tombs);
-            }
+    let persist_notebook = move |nb: &NotebookWorkspace| {
+        save_local_notebook(nb);
+        if let Some(u) = auth.user.try_get_untracked().flatten() {
+            let tombs = page_tombstones.get_value();
+            enqueue_cloud_notebook_save(u.uid, nb.clone(), tombs);
         }
     };
 
     // Cloud notebook load when authenticated
     {
-        let tombstones_rc = page_tombstones.clone();
         Effect::new(move |_| {
             let Some(u) = auth.user.get() else {
                 return;
             };
             let uid = u.uid.clone();
-            let tombs = tombstones_rc.borrow().clone();
+            let tombs = page_tombstones.get_value();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some((cloud_nb, mut cloud_tombs)) = load_cloud_notebook(&uid).await {
                     for (k, v) in tombs {
@@ -302,34 +297,33 @@ pub fn WhiteboardView() -> impl IntoView {
     }
 
     // Push undo snapshot for the active page
-    let push_history = {
-        let hist_rc = history_map.clone();
-        move || {
-            if let Some(nb) = notebook.try_get_untracked() {
-                if let Some(page) = nb.active_page() {
-                    let mut map = hist_rc.borrow_mut();
+    let push_history = move || {
+        if let Some(nb) = notebook.try_get_untracked() {
+            if let Some(page) = nb.active_page() {
+                history_map.update_value(|map| {
                     map.entry(page.id.clone())
                         .or_default()
                         .push(page.elements.clone());
-                    let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
-                }
+                });
+                let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
             }
         }
     };
 
     let do_undo = {
-        let hist_rc = history_map.clone();
-        let persist = persist_notebook.clone();
+        let persist = persist_notebook;
         move || {
             let mut updated_nb = None;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
-                    let mut map = hist_rc.borrow_mut();
-                    if let Some(prev) = map
-                        .entry(page.id.clone())
-                        .or_default()
-                        .undo(page.elements.clone())
-                    {
+                    let prev = history_map
+                        .try_update_value(|map| {
+                            map.entry(page.id.clone())
+                                .or_default()
+                                .undo(page.elements.clone())
+                        })
+                        .flatten();
+                    if let Some(prev) = prev {
                         page.elements = prev;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
@@ -346,18 +340,19 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let do_redo = {
-        let hist_rc = history_map.clone();
-        let persist = persist_notebook.clone();
+        let persist = persist_notebook;
         move || {
             let mut updated_nb = None;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
-                    let mut map = hist_rc.borrow_mut();
-                    if let Some(next) = map
-                        .entry(page.id.clone())
-                        .or_default()
-                        .redo(page.elements.clone())
-                    {
+                    let next = history_map
+                        .try_update_value(|map| {
+                            map.entry(page.id.clone())
+                                .or_default()
+                                .redo(page.elements.clone())
+                        })
+                        .flatten();
+                    if let Some(next) = next {
                         page.elements = next;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
@@ -719,24 +714,27 @@ pub fn WhiteboardView() -> impl IntoView {
                 on_keyup.as_ref().unchecked_ref(),
             );
 
+            let listeners = StoredValue::new_local((on_theme, on_resize, on_keydown, on_keyup));
             on_cleanup(move || {
                 if let Some(w) = web_sys::window() {
-                    let _ = w.remove_event_listener_with_callback(
-                        THEME_EVENT,
-                        on_theme.as_ref().unchecked_ref(),
-                    );
-                    let _ = w.remove_event_listener_with_callback(
-                        "resize",
-                        on_resize.as_ref().unchecked_ref(),
-                    );
-                    let _ = w.remove_event_listener_with_callback(
-                        "keydown",
-                        on_keydown.as_ref().unchecked_ref(),
-                    );
-                    let _ = w.remove_event_listener_with_callback(
-                        "keyup",
-                        on_keyup.as_ref().unchecked_ref(),
-                    );
+                    listeners.with_value(|(on_theme, on_resize, on_keydown, on_keyup)| {
+                        let _ = w.remove_event_listener_with_callback(
+                            THEME_EVENT,
+                            on_theme.as_ref().unchecked_ref(),
+                        );
+                        let _ = w.remove_event_listener_with_callback(
+                            "resize",
+                            on_resize.as_ref().unchecked_ref(),
+                        );
+                        let _ = w.remove_event_listener_with_callback(
+                            "keydown",
+                            on_keydown.as_ref().unchecked_ref(),
+                        );
+                        let _ = w.remove_event_listener_with_callback(
+                            "keyup",
+                            on_keyup.as_ref().unchecked_ref(),
+                        );
+                    });
                 }
             });
         }
@@ -1502,26 +1500,20 @@ pub fn WhiteboardView() -> impl IntoView {
             .unwrap_or(100)
     });
 
-    let can_undo = Signal::derive({
-        let hist_rc = history_map.clone();
-        move || {
-            let _ = history_version.get();
-            let nb = notebook.get();
-            nb.active_page()
-                .and_then(|p| hist_rc.borrow().get(&p.id).map(|h| h.can_undo()))
-                .unwrap_or(false)
-        }
+    let can_undo = Signal::derive(move || {
+        let _ = history_version.get();
+        let nb = notebook.get();
+        nb.active_page()
+            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_undo)))
+            .unwrap_or(false)
     });
 
-    let can_redo = Signal::derive({
-        let hist_rc = history_map.clone();
-        move || {
-            let _ = history_version.get();
-            let nb = notebook.get();
-            nb.active_page()
-                .and_then(|p| hist_rc.borrow().get(&p.id).map(|h| h.can_redo()))
-                .unwrap_or(false)
-        }
+    let can_redo = Signal::derive(move || {
+        let _ = history_version.get();
+        let nb = notebook.get();
+        nb.active_page()
+            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_redo)))
+            .unwrap_or(false)
     });
 
     let cursor_style = Signal::derive(move || {
@@ -1671,8 +1663,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let delete_page = {
-        let persist = persist_notebook.clone();
-        let tombs_rc = page_tombstones.clone();
+        let persist = persist_notebook;
         move |pid: String| {
             let mut updated_nb = None;
             let _ = notebook.try_update(|nb| {
@@ -1680,7 +1671,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
                 let ts = now_ms();
-                tombs_rc.borrow_mut().insert(pid.clone(), ts);
+                page_tombstones.update_value(|tombs| {
+                    tombs.insert(pid.clone(), ts);
+                });
                 nb.pages.retain(|p| p.id != pid);
                 if nb.active_page_id.as_deref() == Some(pid.as_str()) {
                     nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
