@@ -446,7 +446,7 @@ pub fn NotebookSidebar(
                                                     let _ = renaming_id.try_set(Some(pid_dbl.clone()));
                                                 }
                                             >
-                                                {pname}
+                                                {pname.clone()}
                                             </button>
                                             {(el_count > 0).then(|| view! {
                                                 <span class="wb-tree-count">{el_count}</span>
@@ -602,7 +602,7 @@ pub fn NotebookSidebar(
                                                 let _ = rename_draft.try_set(fname_dbl.clone());
                                                 let _ = renaming_id.try_set(Some(fid_dbl.clone()));
                                             }
-                                        >{fname}</button>
+                                        >{fname.clone()}</button>
                                         <span class="wb-tree-count">{child_pages.len()}</span>
                                         <div class="wb-tree-row-actions">
                                             <button

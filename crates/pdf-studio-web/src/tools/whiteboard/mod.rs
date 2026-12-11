@@ -2031,6 +2031,7 @@ pub fn WhiteboardView() -> impl IntoView {
     });
 
     let persist_for_sidebar = persist_notebook.clone();
+    let persist_for_mode_banners = persist_notebook.clone();
 
     view! {
         <div class="wb-shell">
@@ -2964,8 +2965,8 @@ pub fn WhiteboardView() -> impl IntoView {
                 <div class="wb-bottom-right">
                     {move || {
                         let nb = notebook.get();
-                        let p_v = persist_notebook.clone();
-                        let p_z = persist_notebook.clone();
+                        let p_v = persist_for_mode_banners.clone();
+                        let p_z = persist_for_mode_banners.clone();
                         view! {
                             {nb.view_mode.then(|| view! {
                                 <button
