@@ -108,6 +108,22 @@ pub enum IconKind {
     WandSparkles,
     Merge,
     Droplet,
+    Hand,
+    MousePointer,
+    Square,
+    Diamond,
+    Circle,
+    StrokeThin,
+    StrokeBold,
+    StrokeExtra,
+    LineSolid,
+    LineDashed,
+    LineDotted,
+    RoughArchitect,
+    RoughArtist,
+    RoughCartoon,
+    EdgeSharp,
+    EdgeRound,
 }
 
 #[component]
@@ -399,6 +415,34 @@ pub fn Icon(
         IconKind::Droplet => {
             r#"<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"/>"#
         }
+        IconKind::Hand => {
+            r#"<path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>"#
+        }
+        IconKind::MousePointer => {
+            r#"<path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/>"#
+        }
+        IconKind::Square => r#"<rect width="16" height="16" x="4" y="4" rx="2"/>"#,
+        IconKind::Diamond => r#"<path d="M12 3 21 12 12 21 3 12Z"/>"#,
+        IconKind::Circle => r#"<circle cx="12" cy="12" r="9"/>"#,
+        IconKind::StrokeThin => r#"<path d="M5 12h14" stroke-width="1.5"/>"#,
+        IconKind::StrokeBold => r#"<path d="M5 12h14" stroke-width="2.8"/>"#,
+        IconKind::StrokeExtra => r#"<path d="M5 12h14" stroke-width="4.4"/>"#,
+        IconKind::LineSolid => r#"<path d="M4 12h16" stroke-width="2"/>"#,
+        IconKind::LineDashed => {
+            r#"<path d="M4 12h4"/><path d="M10.5 12h3"/><path d="M16 12h4"/>"#
+        }
+        IconKind::LineDotted => {
+            r#"<path d="M4 12h.5"/><path d="M8 12h.5"/><path d="M12 12h.5"/><path d="M16 12h.5"/><path d="M20 12h.5"/>"#
+        }
+        IconKind::RoughArchitect => r#"<path d="M4 12h16"/>"#,
+        IconKind::RoughArtist => {
+            r#"<path d="M3 13c2.5-3 5-3 7.5 0s5 3 7.5 0c1-1.2 2-1.8 3-1.8"/>"#
+        }
+        IconKind::RoughCartoon => {
+            r#"<path d="M3 14c1.5-4 3-4 4.5 0s3 4 4.5 0 3-4 4.5 0 3 4 4.5 0"/>"#
+        }
+        IconKind::EdgeSharp => r#"<path d="M5 19V7h12"/>"#,
+        IconKind::EdgeRound => r#"<path d="M5 19v-7a5 5 0 0 1 5-5h7"/>"#,
     };
 
     view! {

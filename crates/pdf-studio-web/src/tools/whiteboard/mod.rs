@@ -2010,11 +2010,11 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let tool_buttons: Vec<(WhiteboardTool, &'static str, &'static str, &'static str, IconKind)> = vec![
-        (WhiteboardTool::Hand, "Hand (panning tool)", "H", "H", IconKind::Move),
-        (WhiteboardTool::Select, "Selection", "1", "V or 1", IconKind::Compass),
-        (WhiteboardTool::Rectangle, "Rectangle", "2", "R or 2", IconKind::SquareDashed),
-        (WhiteboardTool::Diamond, "Diamond", "3", "D or 3", IconKind::Layers),
-        (WhiteboardTool::Ellipse, "Ellipse", "4", "O or 4", IconKind::CheckCircle2),
+        (WhiteboardTool::Hand, "Hand (panning tool)", "H", "H", IconKind::Hand),
+        (WhiteboardTool::Select, "Selection", "1", "V or 1", IconKind::MousePointer),
+        (WhiteboardTool::Rectangle, "Rectangle", "2", "R or 2", IconKind::Square),
+        (WhiteboardTool::Diamond, "Diamond", "3", "D or 3", IconKind::Diamond),
+        (WhiteboardTool::Ellipse, "Ellipse", "4", "O or 4", IconKind::Circle),
         (WhiteboardTool::Arrow, "Arrow", "5", "A or 5", IconKind::ArrowRight),
         (WhiteboardTool::Line, "Line", "6", "L or 6", IconKind::Minus),
         (WhiteboardTool::Pencil, "Draw (Freehand)", "7", "P or 7", IconKind::Pencil),
@@ -2614,32 +2614,36 @@ pub fn WhiteboardView() -> impl IntoView {
                             <div class="wb-prop-group">
                                 <span class="wb-prop-label">"Stroke width & style"</span>
                                 <div class="wb-seg wb-seg-3">
-                                    {[(1.5, "Thin"), (2.5, "Bold"), (4.5, "Extra")].into_iter().map(|(w, lbl)| {
+                                    {[(1.5, "Thin", IconKind::StrokeThin), (2.5, "Bold", IconKind::StrokeBold), (4.5, "Extra bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
                                         let u = upd_sw.clone();
                                         view! {
                                             <button
                                                 type="button"
                                                 class=move || if (default_style.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                title=lbl
+                                                aria-label=lbl
                                                 on:click=move |_| {
                                                     let _ = default_style.try_update(|s| s.stroke_width = w);
                                                     u(Rc::new(move |el| el.style.stroke_width = w));
                                                 }
-                                            >{lbl}</button>
+                                            ><Icon kind=icon size=16 /></button>
                                         }
                                     }).collect_view()}
                                 </div>
                                 <div class="wb-seg wb-seg-3">
-                                    {[(StrokeStyle::Solid, "Solid"), (StrokeStyle::Dashed, "Dashed"), (StrokeStyle::Dotted, "Dotted")].into_iter().map(|(ss, lbl)| {
+                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
                                         let u = upd_ss.clone();
                                         view! {
                                             <button
                                                 type="button"
                                                 class=move || if default_style.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                title=lbl
+                                                aria-label=lbl
                                                 on:click=move |_| {
                                                     let _ = default_style.try_update(|s| s.stroke_style = ss);
                                                     u(Rc::new(move |el| el.style.stroke_style = ss));
                                                 }
-                                            >{lbl}</button>
+                                            ><Icon kind=icon size=16 /></button>
                                         }
                                     }).collect_view()}
                                 </div>
@@ -2649,32 +2653,36 @@ pub fn WhiteboardView() -> impl IntoView {
                             <div class="wb-prop-group">
                                 <span class="wb-prop-label">"Sloppiness & Edges"</span>
                                 <div class="wb-seg wb-seg-3">
-                                    {[(0u8, "Architect"), (1u8, "Artist"), (2u8, "Cartoon")].into_iter().map(|(r, lbl)| {
+                                    {[(0u8, "Architect", IconKind::RoughArchitect), (1u8, "Artist", IconKind::RoughArtist), (2u8, "Cartoonist", IconKind::RoughCartoon)].into_iter().map(|(r, lbl, icon)| {
                                         let u = upd_rough.clone();
                                         view! {
                                             <button
                                                 type="button"
                                                 class=move || if default_style.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                title=lbl
+                                                aria-label=lbl
                                                 on:click=move |_| {
                                                     let _ = default_style.try_update(|s| s.roughness = r);
                                                     u(Rc::new(move |el| el.style.roughness = r));
                                                 }
-                                            >{lbl}</button>
+                                            ><Icon kind=icon size=16 /></button>
                                         }
                                     }).collect_view()}
                                 </div>
                                 <div class="wb-seg wb-seg-2">
-                                    {[(0.0, "Sharp"), (10.0, "Round")].into_iter().map(|(rd, lbl)| {
+                                    {[(0.0, "Sharp corners", IconKind::EdgeSharp), (10.0, "Round corners", IconKind::EdgeRound)].into_iter().map(|(rd, lbl, icon)| {
                                         let u = upd_round.clone();
                                         view! {
                                             <button
                                                 type="button"
                                                 class=move || if (default_style.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                title=lbl
+                                                aria-label=lbl
                                                 on:click=move |_| {
                                                     let _ = default_style.try_update(|s| s.roundness = rd);
                                                     u(Rc::new(move |el| el.style.roundness = rd));
                                                 }
-                                            >{lbl}</button>
+                                            ><Icon kind=icon size=16 /></button>
                                         }
                                     }).collect_view()}
                                 </div>
