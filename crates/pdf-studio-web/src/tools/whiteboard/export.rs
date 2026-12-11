@@ -1,0 +1,293 @@
+//! Pure-Rust SVG, PNG, PDF, and JSON export/download helpers for the Whiteboard.
+
+use super::renderer::{render_page_for_export, resolve_theme_stroke};
+use pdf_studio_core::whiteboard::{
+    ArrowRouting, ElementKind, NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement,
+    WhiteboardPage,
+};
+use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
+use wasm_bindgen::JsCast;
+use web_sys::{
+    Blob, BlobPropertyBag, CanvasRenderingContext2d, HtmlAnchorElement, HtmlCanvasElement, Url,
+};
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
+    let pad = 40.0;
+    let (min_x, min_y, max_x, max_y) = if page.elements.is_empty() {
+        (0.0, 0.0, 800.0, 600.0)
+    } else {
+        let mut x1 = f64::INFINITY;
+        let mut y1 = f64::INFINITY;
+        let mut x2 = f64::NEG_INFINITY;
+        let mut y2 = f64::NEG_INFINITY;
+        for el in &page.elements {
+            let (a, b, c, d) = el.bounds();
+            x1 = x1.min(a);
+            y1 = y1.min(b);
+            x2 = x2.max(c);
+            y2 = y2.max(d);
+        }
+        (x1 - pad, y1 - pad, x2 + pad, y2 + pad)
+    };
+    let w = (max_x - min_x).max(200.0);
+    let h = (max_y - min_y).max(200.0);
+    let bg = if is_dark { "#121212" } else { "#ffffff" };
+
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{min_x:.1} {min_y:.1} {w:.1} {h:.1}\" width=\"{w:.0}\" height=\"{h:.0}\">\n<rect x=\"{min_x:.1}\" y=\"{min_y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"{bg}\"/>\n"
+    );
+
+    let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
+    ordered.sort_by_key(|e| e.z_index);
+
+    for el in ordered {
+        let stroke = resolve_theme_stroke(&el.style.stroke_color, is_dark);
+        let fill = if el.style.fill_color == "transparent" {
+            "none".to_string()
+        } else {
+            el.style.fill_color.clone()
+        };
+        let dash = match el.style.stroke_style {
+            StrokeStyle::Solid => "",
+            StrokeStyle::Dashed => " stroke-dasharray=\"8 6\"",
+            StrokeStyle::Dotted => " stroke-dasharray=\"2 5\"",
+        };
+        let (cx, cy) = el.center();
+        let rot = if el.angle.abs() > 1e-4 {
+            format!(
+                " transform=\"rotate({:.2} {cx:.1} {cy:.1})\"",
+                el.angle.to_degrees()
+            )
+        } else {
+            String::new()
+        };
+        let opacity = el.style.opacity.clamp(0.05, 1.0);
+        let sw = el.style.stroke_width.max(1.0);
+        let (x1, y1, x2, y2) = el.bounds();
+        let ew = (x2 - x1).max(1.0);
+        let eh = (y2 - y1).max(1.0);
+
+        match &el.kind {
+            ElementKind::Rectangle => {
+                let r = el.style.roundness.min(ew * 0.5).min(eh * 0.5).max(0.0);
+                out.push_str(&format!(
+                    "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"{r:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                ));
+            }
+            ElementKind::Diamond => {
+                let mx = (x1 + x2) * 0.5;
+                let my = (y1 + y2) * 0.5;
+                out.push_str(&format!(
+                    "<polygon points=\"{mx:.1},{y1:.1} {x2:.1},{my:.1} {mx:.1},{y2:.1} {x1:.1},{my:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                ));
+            }
+            ElementKind::Ellipse => {
+                let rx = ew * 0.5;
+                let ry = eh * 0.5;
+                out.push_str(&format!(
+                    "<ellipse cx=\"{cx:.1}\" cy=\"{cy:.1}\" rx=\"{rx:.1}\" ry=\"{ry:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                ));
+            }
+            ElementKind::Line { points } | ElementKind::Freehand { points, .. } => {
+                let pts: String = points
+                    .iter()
+                    .map(|p| format!("{:.1},{:.1}", el.x + p[0], el.y + p[1]))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!(
+                    "<polyline points=\"{pts}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                ));
+            }
+            ElementKind::Arrow {
+                points, routing, ..
+            } => {
+                if points.len() >= 2 {
+                    let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                    let pl = (
+                        el.x + points[points.len() - 1][0],
+                        el.y + points[points.len() - 1][1],
+                    );
+                    let d = match routing {
+                        ArrowRouting::Straight => points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                format!(
+                                    "{}{:.1} {:.1}",
+                                    if i == 0 { "M" } else { " L" },
+                                    el.x + p[0],
+                                    el.y + p[1]
+                                )
+                            })
+                            .collect::<String>(),
+                        ArrowRouting::Curved => {
+                            let mx = (p0.0 + pl.0) * 0.5 - (pl.1 - p0.1) * 0.22;
+                            let my = (p0.1 + pl.1) * 0.5 + (pl.0 - p0.0) * 0.22;
+                            format!("M{:.1} {:.1} Q{:.1} {:.1} {:.1} {:.1}", p0.0, p0.1, mx, my, pl.0, pl.1)
+                        }
+                        ArrowRouting::Elbow => {
+                            let mid_x = (p0.0 + pl.0) * 0.5;
+                            format!(
+                                "M{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1}",
+                                p0.0, p0.1, mid_x, p0.1, mid_x, pl.1, pl.0, pl.1
+                            )
+                        }
+                    };
+                    out.push_str(&format!(
+                        "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                    ));
+                }
+            }
+            ElementKind::Text {
+                text,
+                font_size,
+                font_family,
+                align,
+            } => {
+                let anchor = match align {
+                    TextAlign::Left => "start",
+                    TextAlign::Center => "middle",
+                    TextAlign::Right => "end",
+                };
+                let tx = match align {
+                    TextAlign::Left => el.x,
+                    TextAlign::Center => el.x + el.width * 0.5,
+                    TextAlign::Right => el.x + el.width,
+                };
+                let line_h = font_size * 1.32;
+                for (i, line) in text.split('\n').enumerate() {
+                    let ty = el.y + font_size + (i as f64) * line_h;
+                    out.push_str(&format!(
+                        "<text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"{stroke}\" font-size=\"{font_size:.1}\" font-family=\"{}\" text-anchor=\"{anchor}\" opacity=\"{opacity:.2}\"{rot}>{}</text>\n",
+                        escape_xml(font_family.css_stack()),
+                        escape_xml(line)
+                    ));
+                }
+            }
+            ElementKind::Image { data_url, .. } => {
+                out.push_str(&format!(
+                    "<image x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
+                    escape_xml(data_url)
+                ));
+            }
+            ElementKind::Custom(payload) => {
+                out.push_str(&format!(
+                    "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"8\" fill=\"rgba(99,102,241,0.08)\" stroke=\"#6366f1\" stroke-dasharray=\"6 4\" opacity=\"{opacity:.2}\"{rot}/>\n<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{stroke}\" font-size=\"13\">[{}] {}</text>\n",
+                    x1 + 10.0,
+                    y1 + 24.0,
+                    escape_xml(&payload.plugin_id),
+                    escape_xml(&payload.kind)
+                ));
+            }
+        }
+    }
+
+    out.push_str("</svg>\n");
+    out
+}
+
+pub fn export_page_png_data_url(page: &WhiteboardPage, is_dark: bool) -> Result<String, String> {
+    let doc = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or_else(|| "No document available".to_string())?;
+    let canvas: HtmlCanvasElement = doc
+        .create_element("canvas")
+        .map_err(|_| "Failed to create export canvas".to_string())?
+        .dyn_into()
+        .map_err(|_| "Invalid canvas element".to_string())?;
+    render_page_for_export(&canvas, page, is_dark, 2.0, 48.0);
+    canvas
+        .to_data_url_with_type("image/png")
+        .map_err(|_| "Failed to encode PNG".to_string())
+}
+
+pub fn export_notebook_to_pdf_bytes(
+    workspace: &NotebookWorkspace,
+    is_dark: bool,
+) -> Result<Vec<u8>, String> {
+    let doc = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or_else(|| "No document available".to_string())?;
+    let canvas: HtmlCanvasElement = doc
+        .create_element("canvas")
+        .map_err(|_| "Failed to create PDF export canvas".to_string())?
+        .dyn_into()
+        .map_err(|_| "Invalid canvas element".to_string())?;
+
+    let mut pdf_pages = Vec::new();
+    let mut bookmarks = Vec::new();
+
+    for (idx, page) in workspace.pages.iter().enumerate() {
+        let (w, h) = render_page_for_export(&canvas, page, is_dark, 1.5, 48.0);
+        let ctx: CanvasRenderingContext2d = canvas
+            .get_context("2d")
+            .ok()
+            .flatten()
+            .and_then(|c| c.dyn_into().ok())
+            .ok_or_else(|| "Failed to get 2d context".to_string())?;
+        let img_data = ctx
+            .get_image_data(0.0, 0.0, w as f64, h as f64)
+            .map_err(|_| "Failed to read canvas pixels".to_string())?;
+        let rgba = img_data.data().0;
+        let pt_w = (w as f32) * 0.5;
+        let pt_h = (h as f32) * 0.5;
+        let pdf_page = PdfImagePage::from_rgba(&rgba, w, h, pt_w, pt_h, 90)
+            .map_err(|e| format!("PDF page encode failed: {e}"))?;
+        pdf_pages.push(pdf_page);
+        bookmarks.push(PdfBookmark {
+            title: page.name.clone(),
+            page_index: idx,
+        });
+    }
+
+    if pdf_pages.is_empty() {
+        return Err("No pages to export".to_string());
+    }
+    Ok(build_pdf_from_pages(&pdf_pages, &bookmarks))
+}
+
+pub fn trigger_download_bytes(bytes: &[u8], mime: &str, filename: &str) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let u8_arr = js_sys::Uint8Array::from(bytes);
+    let parts = js_sys::Array::new();
+    parts.push(&u8_arr.buffer());
+    let opts = BlobPropertyBag::new();
+    opts.set_type(mime);
+    let Ok(blob) = Blob::new_with_buffer_source_sequence_and_options(&parts, &opts) else {
+        return;
+    };
+    let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+    if let Ok(el) = doc.create_element("a") {
+        if let Ok(a) = el.dyn_into::<HtmlAnchorElement>() {
+            a.set_href(&url);
+            a.set_download(filename);
+            a.click();
+        }
+    }
+    let _ = Url::revoke_object_url(&url);
+}
+
+pub fn trigger_download_data_url(data_url: &str, filename: &str) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if let Ok(el) = doc.create_element("a") {
+        if let Ok(a) = el.dyn_into::<HtmlAnchorElement>() {
+            a.set_href(data_url);
+            a.set_download(filename);
+            a.click();
+        }
+    }
+}

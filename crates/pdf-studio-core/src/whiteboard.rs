@@ -1,0 +1,845 @@
+//! Pure-Rust Notebook / Infinite Whiteboard domain models, LWW merge,
+//! Excalidraw-compatible JSON import/export, and custom add-on extension hooks.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const WHITEBOARD_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FillStyle {
+    #[default]
+    Solid,
+    Hachure,
+    CrossHatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowRouting {
+    #[default]
+    Straight,
+    Curved,
+    Elbow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Arrowhead {
+    None,
+    #[default]
+    Arrow,
+    Triangle,
+    Dot,
+    Bar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FontFamily {
+    #[default]
+    Hand,
+    Sans,
+    Mono,
+}
+
+impl FontFamily {
+    pub fn css_stack(self) -> &'static str {
+        match self {
+            FontFamily::Hand => "'Virgil', 'Segoe Print', 'Comic Sans MS', cursive",
+            FontFamily::Sans => "Inter, system-ui, -apple-system, sans-serif",
+            FontFamily::Mono => "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhiteboardTool {
+    #[default]
+    Select,
+    Hand,
+    Rectangle,
+    Diamond,
+    Ellipse,
+    Arrow,
+    Line,
+    Pencil,
+    Text,
+    Image,
+    Eraser,
+    /// Extension hook for future custom tools without altering core tool dispatch.
+    Custom(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraState {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementStyle {
+    pub stroke_color: String,
+    pub fill_color: String,
+    #[serde(default)]
+    pub fill_style: FillStyle,
+    pub stroke_width: f64,
+    #[serde(default)]
+    pub stroke_style: StrokeStyle,
+    /// 0 = clean geometry (architect), 1 = artist sketch, 2 = cartoonist rough
+    #[serde(default = "default_roughness")]
+    pub roughness: u8,
+    /// Corner roundness in pixels (0 = sharp)
+    #[serde(default)]
+    pub roundness: f64,
+    /// 0.0..=1.0
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+}
+
+fn default_roughness() -> u8 {
+    1
+}
+
+fn default_opacity() -> f64 {
+    1.0
+}
+
+impl Default for ElementStyle {
+    fn default() -> Self {
+        Self {
+            stroke_color: "#1e1e1e".to_string(),
+            fill_color: "transparent".to_string(),
+            fill_style: FillStyle::Hachure,
+            stroke_width: 2.0,
+            stroke_style: StrokeStyle::Solid,
+            roughness: 1,
+            roundness: 8.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+/// Extension payload for future custom element add-ons (e.g. LaTeX cards, PDF snippets, sticky notes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomElementPayload {
+    pub plugin_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ElementKind {
+    Rectangle,
+    Diamond,
+    Ellipse,
+    Line {
+        /// Points relative to `(element.x, element.y)`.
+        points: Vec<[f64; 2]>,
+    },
+    Arrow {
+        /// Points relative to `(element.x, element.y)`.
+        points: Vec<[f64; 2]>,
+        #[serde(default)]
+        routing: ArrowRouting,
+        #[serde(default = "default_start_head")]
+        start_head: Arrowhead,
+        #[serde(default)]
+        end_head: Arrowhead,
+    },
+    Freehand {
+        /// Points relative to `(element.x, element.y)`.
+        points: Vec<[f64; 2]>,
+        #[serde(default)]
+        pressures: Vec<f64>,
+    },
+    Text {
+        text: String,
+        #[serde(default = "default_font_size")]
+        font_size: f64,
+        #[serde(default)]
+        font_family: FontFamily,
+        #[serde(default)]
+        align: TextAlign,
+    },
+    Image {
+        data_url: String,
+        natural_width: u32,
+        natural_height: u32,
+    },
+    Custom(CustomElementPayload),
+}
+
+fn default_start_head() -> Arrowhead {
+    Arrowhead::None
+}
+
+fn default_font_size() -> f64 {
+    20.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhiteboardElement {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default = "default_seed")]
+    pub seed: u32,
+    #[serde(default)]
+    pub style: ElementStyle,
+    pub kind: ElementKind,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub z_index: i64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_seed() -> u32 {
+    42
+}
+
+impl WhiteboardElement {
+    pub fn bounds(&self) -> (f64, f64, f64, f64) {
+        let min_x = self.x.min(self.x + self.width);
+        let min_y = self.y.min(self.y + self.height);
+        let max_x = self.x.max(self.x + self.width);
+        let max_y = self.y.max(self.y + self.height);
+        (min_x, min_y, max_x, max_y)
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        let (x1, y1, x2, y2) = self.bounds();
+        ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhiteboardPage {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub camera: CameraState,
+    #[serde(default = "default_grid_enabled")]
+    pub grid_enabled: bool,
+    #[serde(default)]
+    pub snap_to_grid: bool,
+    #[serde(default = "default_grid_size")]
+    pub grid_size: f64,
+    #[serde(default)]
+    pub elements: Vec<WhiteboardElement>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_grid_enabled() -> bool {
+    true
+}
+
+fn default_grid_size() -> f64 {
+    20.0
+}
+
+impl WhiteboardPage {
+    pub fn new(id: String, name: String, now: u64) -> Self {
+        Self {
+            id,
+            name,
+            camera: CameraState::default(),
+            grid_enabled: true,
+            snap_to_grid: false,
+            grid_size: 20.0,
+            elements: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookWorkspace {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub pages: Vec<WhiteboardPage>,
+    #[serde(default)]
+    pub active_page_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+    /// Reserved bag for future custom add-on metadata without breaking schema compatibility.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_schema_version() -> u32 {
+    WHITEBOARD_SCHEMA_VERSION
+}
+
+impl NotebookWorkspace {
+    pub fn fresh(now: u64) -> Self {
+        let first = WhiteboardPage::new("page_1".to_string(), "Page 1".to_string(), now);
+        Self {
+            schema_version: WHITEBOARD_SCHEMA_VERSION,
+            active_page_id: Some(first.id.clone()),
+            pages: vec![first],
+            updated_at: now,
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    pub fn active_page(&self) -> Option<&WhiteboardPage> {
+        if let Some(id) = self.active_page_id.as_deref() {
+            if let Some(p) = self.pages.iter().find(|p| p.id == id) {
+                return Some(p);
+            }
+        }
+        self.pages.first()
+    }
+
+    pub fn active_page_mut(&mut self) -> Option<&mut WhiteboardPage> {
+        let idx = self
+            .active_page_id
+            .as_deref()
+            .and_then(|id| self.pages.iter().position(|p| p.id == id))
+            .unwrap_or(0);
+        self.pages.get_mut(idx)
+    }
+}
+
+/// Deterministic Last-Write-Wins merge for Notebook workspaces respecting page tombstones.
+pub fn merge_notebooks(
+    local: &NotebookWorkspace,
+    cloud: &NotebookWorkspace,
+    tombstones: &HashMap<String, u64>,
+) -> NotebookWorkspace {
+    let mut merged_map: HashMap<String, WhiteboardPage> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+
+    for page in &local.pages {
+        if tombstones.get(&page.id).copied().unwrap_or(0) > page.updated_at {
+            continue;
+        }
+        order.push(page.id.clone());
+        merged_map.insert(page.id.clone(), page.clone());
+    }
+
+    for page in &cloud.pages {
+        if tombstones.get(&page.id).copied().unwrap_or(0) > page.updated_at {
+            continue;
+        }
+        match merged_map.get(&page.id) {
+            Some(existing) if existing.updated_at >= page.updated_at => {}
+            Some(_) => {
+                merged_map.insert(page.id.clone(), page.clone());
+            }
+            None => {
+                order.push(page.id.clone());
+                merged_map.insert(page.id.clone(), page.clone());
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut pages = Vec::new();
+    for id in order {
+        if seen.insert(id.clone()) {
+            if let Some(p) = merged_map.remove(&id) {
+                pages.push(p);
+            }
+        }
+    }
+
+    if pages.is_empty() {
+        let now = local.updated_at.max(cloud.updated_at);
+        pages.push(WhiteboardPage::new(
+            "page_1".to_string(),
+            "Page 1".to_string(),
+            now,
+        ));
+    }
+
+    let active_page_id = local
+        .active_page_id
+        .as_ref()
+        .filter(|id| pages.iter().any(|p| &p.id == *id))
+        .cloned()
+        .or_else(|| {
+            cloud
+                .active_page_id
+                .as_ref()
+                .filter(|id| pages.iter().any(|p| &p.id == *id))
+                .cloned()
+        })
+        .or_else(|| pages.first().map(|p| p.id.clone()));
+
+    let mut extensions = cloud.extensions.clone();
+    for (k, v) in &local.extensions {
+        extensions.insert(k.clone(), v.clone());
+    }
+
+    NotebookWorkspace {
+        schema_version: WHITEBOARD_SCHEMA_VERSION,
+        pages,
+        active_page_id,
+        updated_at: local.updated_at.max(cloud.updated_at),
+        extensions,
+    }
+}
+
+/// Export a single whiteboard page into an Excalidraw-compatible JSON document (`.excalidraw`).
+pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
+    let elements: Vec<serde_json::Value> = page
+        .elements
+        .iter()
+        .map(|el| {
+            let fill_style = match el.style.fill_style {
+                FillStyle::Solid => "solid",
+                FillStyle::Hachure => "hachure",
+                FillStyle::CrossHatch => "cross-hatch",
+            };
+            let stroke_style = match el.style.stroke_style {
+                StrokeStyle::Solid => "solid",
+                StrokeStyle::Dashed => "dashed",
+                StrokeStyle::Dotted => "dotted",
+            };
+            let mut obj = serde_json::json!({
+                "id": el.id,
+                "x": el.x,
+                "y": el.y,
+                "width": el.width,
+                "height": el.height,
+                "angle": el.angle,
+                "strokeColor": el.style.stroke_color,
+                "backgroundColor": el.style.fill_color,
+                "fillStyle": fill_style,
+                "strokeWidth": el.style.stroke_width,
+                "strokeStyle": stroke_style,
+                "roughness": el.style.roughness,
+                "opacity": (el.style.opacity * 100.0).round() as i64,
+                "groupIds": el.group_ids,
+                "locked": el.locked,
+                "seed": el.seed,
+                "roundness": if el.style.roundness > 0.0 {
+                    serde_json::json!({ "type": 3, "value": el.style.roundness })
+                } else {
+                    serde_json::Value::Null
+                },
+                "isDeleted": false,
+            });
+            if let Some(map) = obj.as_object_mut() {
+                match &el.kind {
+                    ElementKind::Rectangle => {
+                        map.insert("type".into(), "rectangle".into());
+                    }
+                    ElementKind::Diamond => {
+                        map.insert("type".into(), "diamond".into());
+                    }
+                    ElementKind::Ellipse => {
+                        map.insert("type".into(), "ellipse".into());
+                    }
+                    ElementKind::Line { points } => {
+                        map.insert("type".into(), "line".into());
+                        map.insert("points".into(), serde_json::json!(points));
+                    }
+                    ElementKind::Arrow {
+                        points,
+                        routing,
+                        start_head,
+                        end_head,
+                    } => {
+                        map.insert("type".into(), "arrow".into());
+                        map.insert("points".into(), serde_json::json!(points));
+                        map.insert(
+                            "elbowed".into(),
+                            serde_json::json!(matches!(routing, ArrowRouting::Elbow)),
+                        );
+                        map.insert(
+                            "startArrowhead".into(),
+                            arrowhead_to_excalidraw(*start_head),
+                        );
+                        map.insert("endArrowhead".into(), arrowhead_to_excalidraw(*end_head));
+                    }
+                    ElementKind::Freehand { points, pressures } => {
+                        map.insert("type".into(), "freedraw".into());
+                        map.insert("points".into(), serde_json::json!(points));
+                        map.insert("pressures".into(), serde_json::json!(pressures));
+                    }
+                    ElementKind::Text {
+                        text,
+                        font_size,
+                        font_family,
+                        align,
+                    } => {
+                        map.insert("type".into(), "text".into());
+                        map.insert("text".into(), text.clone().into());
+                        map.insert("fontSize".into(), serde_json::json!(font_size));
+                        map.insert(
+                            "fontFamily".into(),
+                            serde_json::json!(match font_family {
+                                FontFamily::Hand => 1,
+                                FontFamily::Sans => 2,
+                                FontFamily::Mono => 3,
+                            }),
+                        );
+                        map.insert(
+                            "textAlign".into(),
+                            serde_json::json!(match align {
+                                TextAlign::Left => "left",
+                                TextAlign::Center => "center",
+                                TextAlign::Right => "right",
+                            }),
+                        );
+                    }
+                    ElementKind::Image {
+                        data_url,
+                        natural_width,
+                        natural_height,
+                    } => {
+                        map.insert("type".into(), "image".into());
+                        map.insert(
+                            "customData".into(),
+                            serde_json::json!({
+                                "dataUrl": data_url,
+                                "naturalWidth": natural_width,
+                                "naturalHeight": natural_height
+                            }),
+                        );
+                    }
+                    ElementKind::Custom(payload) => {
+                        map.insert("type".into(), "rectangle".into());
+                        map.insert(
+                            "customData".into(),
+                            serde_json::json!({
+                                "pdfStudioCustom": payload
+                            }),
+                        );
+                    }
+                }
+            }
+            obj
+        })
+        .collect();
+
+    let doc = serde_json::json!({
+        "type": "excalidraw",
+        "version": 2,
+        "source": "pdf-studio-whiteboard",
+        "elements": elements,
+        "appState": {
+            "gridSize": if page.grid_enabled { Some(page.grid_size) } else { None },
+            "scrollX": page.camera.x,
+            "scrollY": page.camera.y,
+            "zoom": { "value": page.camera.zoom }
+        }
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn arrowhead_to_excalidraw(head: Arrowhead) -> serde_json::Value {
+    match head {
+        Arrowhead::None => serde_json::Value::Null,
+        Arrowhead::Arrow => serde_json::json!("arrow"),
+        Arrowhead::Triangle => serde_json::json!("triangle"),
+        Arrowhead::Dot => serde_json::json!("dot"),
+        Arrowhead::Bar => serde_json::json!("bar"),
+    }
+}
+
+fn arrowhead_from_excalidraw(val: Option<&serde_json::Value>) -> Arrowhead {
+    match val.and_then(|v| v.as_str()) {
+        Some("arrow") => Arrowhead::Arrow,
+        Some("triangle") => Arrowhead::Triangle,
+        Some("dot") => Arrowhead::Dot,
+        Some("bar") => Arrowhead::Bar,
+        _ => Arrowhead::None,
+    }
+}
+
+/// Import either a native `NotebookWorkspace` JSON or an `.excalidraw` scene JSON.
+pub fn import_notebook_or_excalidraw_json(
+    raw: &str,
+    now: u64,
+) -> Result<NotebookWorkspace, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid JSON: {e}"))?;
+
+    if val.get("pages").is_some() {
+        let mut ws: NotebookWorkspace =
+            serde_json::from_value(val).map_err(|e| format!("Invalid notebook schema: {e}"))?;
+        if ws.pages.is_empty() {
+            ws = NotebookWorkspace::fresh(now);
+        }
+        return Ok(ws);
+    }
+
+    if val.get("type").and_then(|v| v.as_str()) == Some("excalidraw")
+        || val.get("elements").and_then(|v| v.as_array()).is_some()
+    {
+        let mut page = WhiteboardPage::new("page_import".to_string(), "Imported Scene".to_string(), now);
+        if let Some(app_state) = val.get("appState") {
+            if let Some(sx) = app_state.get("scrollX").and_then(|v| v.as_f64()) {
+                page.camera.x = sx;
+            }
+            if let Some(sy) = app_state.get("scrollY").and_then(|v| v.as_f64()) {
+                page.camera.y = sy;
+            }
+            if let Some(z) = app_state
+                .get("zoom")
+                .and_then(|z| z.get("value"))
+                .and_then(|v| v.as_f64())
+            {
+                page.camera.zoom = z.clamp(0.1, 8.0);
+            }
+        }
+
+        if let Some(arr) = val.get("elements").and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                if item.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("imp_{idx}"));
+                let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let width = item.get("width").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                let height = item.get("height").and_then(|v| v.as_f64()).unwrap_or(60.0);
+                let angle = item.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let seed = item
+                    .get("seed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or((idx as u64) + 1) as u32;
+                let locked = item.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+                let group_ids = item
+                    .get("groupIds")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(|x| x.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let fill_style = match item.get("fillStyle").and_then(|v| v.as_str()) {
+                    Some("solid") => FillStyle::Solid,
+                    Some("cross-hatch") => FillStyle::CrossHatch,
+                    _ => FillStyle::Hachure,
+                };
+                let stroke_style = match item.get("strokeStyle").and_then(|v| v.as_str()) {
+                    Some("dashed") => StrokeStyle::Dashed,
+                    Some("dotted") => StrokeStyle::Dotted,
+                    _ => StrokeStyle::Solid,
+                };
+                let opacity_raw = item.get("opacity").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                let opacity = if opacity_raw > 1.0 {
+                    (opacity_raw / 100.0).clamp(0.05, 1.0)
+                } else {
+                    opacity_raw.clamp(0.05, 1.0)
+                };
+                let roundness = item
+                    .get("roundness")
+                    .and_then(|r| {
+                        r.get("value")
+                            .and_then(|v| v.as_f64())
+                            .or_else(|| if r.is_object() { Some(8.0) } else { None })
+                    })
+                    .unwrap_or(0.0);
+
+                let style = ElementStyle {
+                    stroke_color: item
+                        .get("strokeColor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("#1e1e1e")
+                        .to_string(),
+                    fill_color: item
+                        .get("backgroundColor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("transparent")
+                        .to_string(),
+                    fill_style,
+                    stroke_width: item
+                        .get("strokeWidth")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(2.0),
+                    stroke_style,
+                    roughness: item.get("roughness").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
+                    roundness,
+                    opacity,
+                };
+
+                let parse_points = |v: Option<&serde_json::Value>| -> Vec<[f64; 2]> {
+                    v.and_then(|a| a.as_array())
+                        .map(|pts| {
+                            pts.iter()
+                                .filter_map(|p| {
+                                    let arr = p.as_array()?;
+                                    Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec![[0.0, 0.0], [width, height]])
+                };
+
+                let kind = if let Some(custom) = item
+                    .get("customData")
+                    .and_then(|cd| cd.get("pdfStudioCustom"))
+                    .and_then(|c| serde_json::from_value::<CustomElementPayload>(c.clone()).ok())
+                {
+                    ElementKind::Custom(custom)
+                } else {
+                    match item.get("type").and_then(|v| v.as_str()).unwrap_or("rectangle") {
+                        "diamond" => ElementKind::Diamond,
+                        "ellipse" => ElementKind::Ellipse,
+                        "line" => ElementKind::Line {
+                            points: parse_points(item.get("points")),
+                        },
+                        "arrow" => {
+                            let routing = if item
+                                .get("elbowed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                            {
+                                ArrowRouting::Elbow
+                            } else {
+                                ArrowRouting::Straight
+                            };
+                            ElementKind::Arrow {
+                                points: parse_points(item.get("points")),
+                                routing,
+                                start_head: arrowhead_from_excalidraw(item.get("startArrowhead")),
+                                end_head: arrowhead_from_excalidraw(item.get("endArrowhead")),
+                            }
+                        }
+                        "freedraw" => ElementKind::Freehand {
+                            points: parse_points(item.get("points")),
+                            pressures: item
+                                .get("pressures")
+                                .and_then(|a| a.as_array())
+                                .map(|ps| ps.iter().filter_map(|p| p.as_f64()).collect())
+                                .unwrap_or_default(),
+                        },
+                        "text" => ElementKind::Text {
+                            text: item
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            font_size: item
+                                .get("fontSize")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(20.0),
+                            font_family: match item.get("fontFamily").and_then(|v| v.as_u64()) {
+                                Some(2) => FontFamily::Sans,
+                                Some(3) => FontFamily::Mono,
+                                _ => FontFamily::Hand,
+                            },
+                            align: match item.get("textAlign").and_then(|v| v.as_str()) {
+                                Some("center") => TextAlign::Center,
+                                Some("right") => TextAlign::Right,
+                                _ => TextAlign::Left,
+                            },
+                        },
+                        "image" => {
+                            let cd = item.get("customData");
+                            let data_url = cd
+                                .and_then(|c| c.get("dataUrl"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let nw = cd
+                                .and_then(|c| c.get("naturalWidth"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(width.max(1.0) as u64) as u32;
+                            let nh = cd
+                                .and_then(|c| c.get("naturalHeight"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(height.max(1.0) as u64) as u32;
+                            ElementKind::Image {
+                                data_url,
+                                natural_width: nw,
+                                natural_height: nh,
+                            }
+                        }
+                        _ => ElementKind::Rectangle,
+                    }
+                };
+
+                page.elements.push(WhiteboardElement {
+                    id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    angle,
+                    seed,
+                    style,
+                    kind,
+                    group_ids,
+                    locked,
+                    z_index: idx as i64,
+                    updated_at: now,
+                });
+            }
+        }
+
+        return Ok(NotebookWorkspace {
+            schema_version: WHITEBOARD_SCHEMA_VERSION,
+            active_page_id: Some(page.id.clone()),
+            pages: vec![page],
+            updated_at: now,
+            extensions: BTreeMap::new(),
+        });
+    }
+
+    Err("Unrecognized whiteboard/Excalidraw JSON format".to_string())
+}

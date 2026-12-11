@@ -43,6 +43,13 @@ pub fn Dashboard(on_change_mode: Callback<AppMode>) -> impl IntoView {
             "Turn typed text into realistic handwriting on notebook paper or your own photo, then export as PDF or images.",
             6,
         ),
+        (
+            AppMode::Whiteboard,
+            IconKind::Feather,
+            "Whiteboard & notebook",
+            "Infinite hand-drawn whiteboard with multi-page notebooks, diagrams, freehand sketching, and PNG/SVG/PDF export.",
+            2,
+        ),
     ];
 
     view! {

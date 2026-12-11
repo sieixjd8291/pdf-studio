@@ -1,0 +1,825 @@
+//! Pure-Rust HTML5 Canvas 2D renderer for the Infinite Whiteboard.
+//! Supports DPR scaling, light/dark board theme sync, rough/hand-drawn vs clean
+//! geometry, solid/hachure/cross-hatch fills, dashed/dotted strokes, straight/curved/elbow
+//! arrows with arrowheads, smooth freehand paths, text, cached images, and selection UI.
+
+use super::geometry::handle_positions;
+use pdf_studio_core::whiteboard::{
+    ArrowRouting, Arrowhead, ElementKind, FillStyle, StrokeStyle, TextAlign, WhiteboardElement,
+    WhiteboardPage,
+};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
+
+thread_local! {
+    static IMAGE_CACHE: RefCell<HashMap<String, HtmlImageElement>> = RefCell::new(HashMap::new());
+}
+
+struct Rng(u32);
+
+impl Rng {
+    fn new(seed: u32) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x.max(1);
+        (self.0 as f64) / (u32::MAX as f64)
+    }
+
+    fn jitter(&mut self, amp: f64) -> f64 {
+        (self.next_f64() * 2.0 - 1.0) * amp
+    }
+}
+
+pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
+    if is_dark {
+        match color.to_ascii_lowercase().as_str() {
+            "#1e1e1e" | "#000000" | "#111827" => "#e5e7eb".to_string(),
+            _ => color.to_string(),
+        }
+    } else {
+        match color.to_ascii_lowercase().as_str() {
+            "#e5e7eb" | "#ffffff" | "#f8fafc" => "#1e1e1e".to_string(),
+            _ => color.to_string(),
+        }
+    }
+}
+
+pub struct RenderOverlay<'a> {
+    pub selected_ids: &'a HashSet<String>,
+    pub marquee: Option<(f64, f64, f64, f64)>,
+    pub editing_text_id: Option<&'a str>,
+    pub is_dark: bool,
+    pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
+}
+
+pub fn render_page_to_canvas(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    overlay: &RenderOverlay<'_>,
+) {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if canvas.width() != target_w {
+        canvas.set_width(target_w);
+    }
+    if canvas.height() != target_h {
+        canvas.set_height(target_h);
+    }
+    let Ok(Some(raw_ctx)) = canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+
+    // Background fill synced with PDF Studio theme
+    let bg = if overlay.is_dark { "#121212" } else { "#fafaf9" };
+    ctx.set_fill_style_str(bg);
+    ctx.fill_rect(0.0, 0.0, css_w, css_h);
+
+    // Optional infinite grid
+    if page.grid_enabled {
+        draw_grid(&ctx, page, css_w, css_h, overlay.is_dark);
+    }
+
+    // Apply camera world transform
+    ctx.save();
+    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+
+    let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
+    ordered.sort_by_key(|e| e.z_index);
+
+    for el in &ordered {
+        if overlay.editing_text_id == Some(el.id.as_str()) {
+            continue;
+        }
+        draw_element(&ctx, el, overlay.is_dark, overlay.on_image_loaded.as_deref());
+    }
+
+    // Selection chrome
+    if !overlay.selected_ids.is_empty() {
+        draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+    }
+
+    // Marquee drag box
+    if let Some((x1, y1, x2, y2)) = overlay.marquee {
+        let rx = x1.min(x2);
+        let ry = y1.min(y2);
+        let rw = (x2 - x1).abs();
+        let rh = (y2 - y1).abs();
+        ctx.save();
+        ctx.set_fill_style_str("rgba(99, 102, 241, 0.10)");
+        ctx.set_stroke_style_str("#6366f1");
+        ctx.set_line_width(1.2 / page.camera.zoom.max(0.2));
+        ctx.fill_rect(rx, ry, rw, rh);
+        ctx.stroke_rect(rx, ry, rw, rh);
+        ctx.restore();
+    }
+
+    ctx.restore();
+}
+
+/// Renders all elements of a page tightly into a standalone export canvas (for PNG/PDF).
+pub fn render_page_for_export(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    is_dark: bool,
+    scale: f64,
+    padding: f64,
+) -> (u32, u32) {
+    let (min_x, min_y, max_x, max_y) = if page.elements.is_empty() {
+        (0.0, 0.0, 1200.0, 800.0)
+    } else {
+        let mut x1 = f64::INFINITY;
+        let mut y1 = f64::INFINITY;
+        let mut x2 = f64::NEG_INFINITY;
+        let mut y2 = f64::NEG_INFINITY;
+        for el in &page.elements {
+            let (a, b, c, d) = el.bounds();
+            x1 = x1.min(a);
+            y1 = y1.min(b);
+            x2 = x2.max(c);
+            y2 = y2.max(d);
+        }
+        (x1 - padding, y1 - padding, x2 + padding, y2 + padding)
+    };
+
+    let w = ((max_x - min_x).max(200.0) * scale).round().min(4096.0) as u32;
+    let h = ((max_y - min_y).max(200.0) * scale).round().min(4096.0) as u32;
+    canvas.set_width(w);
+    canvas.set_height(h);
+
+    if let Ok(Some(raw)) = canvas.get_context("2d") {
+        if let Ok(ctx) = raw.dyn_into::<CanvasRenderingContext2d>() {
+            let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            ctx.set_fill_style_str(if is_dark { "#121212" } else { "#ffffff" });
+            ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
+
+            ctx.save();
+            let _ = ctx.scale(scale, scale);
+            let _ = ctx.translate(-min_x, -min_y);
+
+            let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
+            ordered.sort_by_key(|e| e.z_index);
+            for el in ordered {
+                draw_element(&ctx, el, is_dark, None);
+            }
+            ctx.restore();
+        }
+    }
+
+    (w, h)
+}
+
+fn draw_grid(
+    ctx: &CanvasRenderingContext2d,
+    page: &WhiteboardPage,
+    css_w: f64,
+    css_h: f64,
+    is_dark: bool,
+) {
+    let step = (page.grid_size.max(8.0)) * page.camera.zoom;
+    if step < 8.0 {
+        return;
+    }
+    let ox = page.camera.x.rem_euclid(step);
+    let oy = page.camera.y.rem_euclid(step);
+    ctx.save();
+    ctx.set_fill_style_str(if is_dark {
+        "rgba(255,255,255,0.14)"
+    } else {
+        "rgba(15,23,42,0.14)"
+    });
+    let dot = (1.3 * page.camera.zoom.clamp(0.6, 1.6)).max(1.0);
+    let mut x = ox;
+    while x < css_w {
+        let mut y = oy;
+        while y < css_h {
+            ctx.fill_rect(x, y, dot, dot);
+            y += step;
+        }
+        x += step;
+    }
+    ctx.restore();
+}
+
+fn set_stroke_dash(ctx: &CanvasRenderingContext2d, style: StrokeStyle, width: f64) {
+    let arr = js_sys::Array::new();
+    match style {
+        StrokeStyle::Solid => {}
+        StrokeStyle::Dashed => {
+            arr.push(&JsValue::from_f64((width * 4.0).max(8.0)));
+            arr.push(&JsValue::from_f64((width * 3.0).max(6.0)));
+        }
+        StrokeStyle::Dotted => {
+            arr.push(&JsValue::from_f64(width.max(1.5)));
+            arr.push(&JsValue::from_f64((width * 2.5).max(5.0)));
+        }
+    }
+    let _ = ctx.set_line_dash(&arr);
+}
+
+fn draw_element(
+    ctx: &CanvasRenderingContext2d,
+    el: &WhiteboardElement,
+    is_dark: bool,
+    on_image_loaded: Option<&(dyn Fn() + 'static)>,
+) {
+    ctx.save();
+    ctx.set_global_alpha(el.style.opacity.clamp(0.05, 1.0));
+    let (cx, cy) = el.center();
+    if el.angle.abs() > 1e-5 {
+        let _ = ctx.translate(cx, cy);
+        let _ = ctx.rotate(el.angle);
+        let _ = ctx.translate(-cx, -cy);
+    }
+
+    let stroke = resolve_theme_stroke(&el.style.stroke_color, is_dark);
+    ctx.set_stroke_style_str(&stroke);
+    ctx.set_line_width(el.style.stroke_width.max(1.0));
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+    set_stroke_dash(ctx, el.style.stroke_style, el.style.stroke_width);
+
+    let mut rng = Rng::new(el.seed);
+    let rough_amp = match el.style.roughness {
+        0 => 0.0,
+        1 => 1.6,
+        _ => 3.4,
+    };
+
+    match &el.kind {
+        ElementKind::Rectangle => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(1.0);
+            let h = (y2 - y1).max(1.0);
+            let r = el.style.roundness.min(w * 0.5).min(h * 0.5).max(0.0);
+
+            if el.style.fill_color != "transparent" {
+                draw_shape_fill(ctx, &el.style.fill_color, el.style.fill_style, (x1, y1, w, h), || {
+                    trace_rounded_rect(ctx, x1, y1, w, h, r);
+                });
+            }
+
+            let passes = if el.style.roughness == 0 { 1 } else { 2 };
+            for _ in 0..passes {
+                if el.style.roughness == 0 {
+                    trace_rounded_rect(ctx, x1, y1, w, h, r);
+                    ctx.stroke();
+                } else {
+                    trace_rough_rect(ctx, x1, y1, w, h, r, rough_amp, &mut rng);
+                    ctx.stroke();
+                }
+            }
+        }
+        ElementKind::Diamond => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(1.0);
+            let h = (y2 - y1).max(1.0);
+            let mx = (x1 + x2) * 0.5;
+            let my = (y1 + y2) * 0.5;
+            let pts = [(mx, y1), (x2, my), (mx, y2), (x1, my)];
+
+            if el.style.fill_color != "transparent" {
+                draw_shape_fill(ctx, &el.style.fill_color, el.style.fill_style, (x1, y1, w, h), || {
+                    ctx.begin_path();
+                    ctx.move_to(pts[0].0, pts[0].1);
+                    for p in &pts[1..] {
+                        ctx.line_to(p.0, p.1);
+                    }
+                    ctx.close_path();
+                });
+            }
+
+            let passes = if el.style.roughness == 0 { 1 } else { 2 };
+            for _ in 0..passes {
+                ctx.begin_path();
+                for i in 0..4 {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % 4];
+                    trace_rough_segment(ctx, a.0, a.1, b.0, b.1, rough_amp, &mut rng, i == 0);
+                }
+                ctx.close_path();
+                ctx.stroke();
+            }
+        }
+        ElementKind::Ellipse => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(1.0);
+            let h = (y2 - y1).max(1.0);
+            let rx = w * 0.5;
+            let ry = h * 0.5;
+
+            if el.style.fill_color != "transparent" {
+                draw_shape_fill(ctx, &el.style.fill_color, el.style.fill_style, (x1, y1, w, h), || {
+                    ctx.begin_path();
+                    let _ = ctx.ellipse(cx, cy, rx, ry, 0.0, 0.0, std::f64::consts::TAU);
+                });
+            }
+
+            let passes = if el.style.roughness == 0 { 1 } else { 2 };
+            for _ in 0..passes {
+                ctx.begin_path();
+                if el.style.roughness == 0 {
+                    let _ = ctx.ellipse(cx, cy, rx, ry, 0.0, 0.0, std::f64::consts::TAU);
+                } else {
+                    let steps = 28;
+                    for i in 0..=steps {
+                        let t = (i as f64 / steps as f64) * std::f64::consts::TAU;
+                        let px = cx + (rx + rng.jitter(rough_amp)) * t.cos();
+                        let py = cy + (ry + rng.jitter(rough_amp)) * t.sin();
+                        if i == 0 {
+                            ctx.move_to(px, py);
+                        } else {
+                            ctx.line_to(px, py);
+                        }
+                    }
+                }
+                ctx.stroke();
+            }
+        }
+        ElementKind::Line { points } => {
+            if points.len() >= 2 {
+                let passes = if el.style.roughness == 0 { 1 } else { 2 };
+                for _ in 0..passes {
+                    ctx.begin_path();
+                    for (i, win) in points.windows(2).enumerate() {
+                        trace_rough_segment(
+                            ctx,
+                            el.x + win[0][0],
+                            el.y + win[0][1],
+                            el.x + win[1][0],
+                            el.y + win[1][1],
+                            rough_amp,
+                            &mut rng,
+                            i == 0,
+                        );
+                    }
+                    ctx.stroke();
+                }
+            }
+        }
+        ElementKind::Arrow {
+            points,
+            routing,
+            start_head,
+            end_head,
+        } => {
+            if points.len() >= 2 {
+                let abs_pts: Vec<(f64, f64)> =
+                    points.iter().map(|p| (el.x + p[0], el.y + p[1])).collect();
+                let (p0, p_last) = (abs_pts[0], abs_pts[abs_pts.len() - 1]);
+
+                let (start_angle, end_angle) = match routing {
+                    ArrowRouting::Straight => {
+                        let passes = if el.style.roughness == 0 { 1 } else { 2 };
+                        for _ in 0..passes {
+                            ctx.begin_path();
+                            for (i, win) in abs_pts.windows(2).enumerate() {
+                                trace_rough_segment(
+                                    ctx,
+                                    win[0].0,
+                                    win[0].1,
+                                    win[1].0,
+                                    win[1].1,
+                                    rough_amp,
+                                    &mut rng,
+                                    i == 0,
+                                );
+                            }
+                            ctx.stroke();
+                        }
+                        let a_start = (abs_pts[1].1 - p0.1).atan2(abs_pts[1].0 - p0.0);
+                        let prev = abs_pts[abs_pts.len() - 2];
+                        let a_end = (p_last.1 - prev.1).atan2(p_last.0 - prev.0);
+                        (a_start, a_end)
+                    }
+                    ArrowRouting::Curved => {
+                        let mx = (p0.0 + p_last.0) * 0.5;
+                        let my = (p0.1 + p_last.1) * 0.5;
+                        let dx = p_last.0 - p0.0;
+                        let dy = p_last.1 - p0.1;
+                        let ctrl_x = mx - dy * 0.22;
+                        let ctrl_y = my + dx * 0.22;
+                        ctx.begin_path();
+                        ctx.move_to(p0.0, p0.1);
+                        ctx.quadratic_curve_to(ctrl_x, ctrl_y, p_last.0, p_last.1);
+                        ctx.stroke();
+                        (
+                            (ctrl_y - p0.1).atan2(ctrl_x - p0.0),
+                            (p_last.1 - ctrl_y).atan2(p_last.0 - ctrl_x),
+                        )
+                    }
+                    ArrowRouting::Elbow => {
+                        let mid_x = (p0.0 + p_last.0) * 0.5;
+                        let elbow = [p0, (mid_x, p0.1), (mid_x, p_last.1), p_last];
+                        ctx.begin_path();
+                        ctx.move_to(elbow[0].0, elbow[0].1);
+                        for pt in &elbow[1..] {
+                            ctx.line_to(pt.0, pt.1);
+                        }
+                        ctx.stroke();
+                        (
+                            (elbow[1].1 - elbow[0].1).atan2(elbow[1].0 - elbow[0].0),
+                            (elbow[3].1 - elbow[2].1).atan2(elbow[3].0 - elbow[2].0),
+                        )
+                    }
+                };
+
+                set_stroke_dash(ctx, StrokeStyle::Solid, el.style.stroke_width);
+                let head_size = (12.0 + el.style.stroke_width * 2.0).max(12.0);
+                draw_arrowhead(ctx, *start_head, p0.0, p0.1, start_angle + std::f64::consts::PI, head_size, &stroke);
+                draw_arrowhead(ctx, *end_head, p_last.0, p_last.1, end_angle, head_size, &stroke);
+            }
+        }
+        ElementKind::Freehand { points, .. } => {
+            if points.len() >= 2 {
+                ctx.begin_path();
+                ctx.move_to(el.x + points[0][0], el.y + points[0][1]);
+                for i in 1..points.len() - 1 {
+                    let cx_p = el.x + points[i][0];
+                    let cy_p = el.y + points[i][1];
+                    let nx = el.x + (points[i][0] + points[i + 1][0]) * 0.5;
+                    let ny = el.y + (points[i][1] + points[i + 1][1]) * 0.5;
+                    ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
+                }
+                let last = points[points.len() - 1];
+                ctx.line_to(el.x + last[0], el.y + last[1]);
+                ctx.stroke();
+            }
+        }
+        ElementKind::Text {
+            text,
+            font_size,
+            font_family,
+            align,
+        } => {
+            let fs = font_size.max(10.0);
+            ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
+            ctx.set_fill_style_str(&stroke);
+            ctx.set_text_baseline("top");
+            let align_str = match align {
+                TextAlign::Left => "left",
+                TextAlign::Center => "center",
+                TextAlign::Right => "right",
+            };
+            ctx.set_text_align(align_str);
+            let tx = match align {
+                TextAlign::Left => el.x,
+                TextAlign::Center => el.x + el.width * 0.5,
+                TextAlign::Right => el.x + el.width,
+            };
+            let line_h = fs * 1.32;
+            for (idx, line) in text.split('\n').enumerate() {
+                let _ = ctx.fill_text(line, tx, el.y + (idx as f64) * line_h);
+            }
+        }
+        ElementKind::Image { data_url, .. } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(1.0);
+            let h = (y2 - y1).max(1.0);
+            let cached = IMAGE_CACHE.with(|cache| {
+                let mut map = cache.borrow_mut();
+                if let Some(img) = map.get(data_url) {
+                    return Some(img.clone());
+                }
+                if let Ok(img) = HtmlImageElement::new() {
+                    if let Some(cb_ref) = on_image_loaded {
+                        let _ = cb_ref;
+                    }
+                    img.set_src(data_url);
+                    map.insert(data_url.clone(), img.clone());
+                    Some(img)
+                } else {
+                    None
+                }
+            });
+            if let Some(img) = cached {
+                if img.complete() && img.natural_width() > 0 {
+                    let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                } else {
+                    ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
+                    ctx.fill_rect(x1, y1, w, h);
+                    ctx.stroke_rect(x1, y1, w, h);
+                }
+            }
+        }
+        ElementKind::Custom(payload) => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(20.0);
+            let h = (y2 - y1).max(20.0);
+            trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
+            ctx.set_fill_style_str(if is_dark {
+                "rgba(99,102,241,0.12)"
+            } else {
+                "rgba(99,102,241,0.08)"
+            });
+            ctx.fill();
+            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.5);
+            ctx.set_stroke_style_str("#6366f1");
+            ctx.stroke();
+            ctx.set_fill_style_str(&stroke);
+            ctx.set_font("600 13px Inter, system-ui, sans-serif");
+            ctx.set_text_baseline("top");
+            ctx.set_text_align("left");
+            let title = payload
+                .data
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&payload.kind);
+            let _ = ctx.fill_text(&format!("[{}] {}", payload.plugin_id, title), x1 + 10.0, y1 + 10.0);
+        }
+    }
+
+    ctx.restore();
+}
+
+/// Preloads a data URL image into the thread-local cache and invokes `on_ready` when decoded.
+pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
+    let already_ready = IMAGE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(data_url)
+            .map(|img| img.complete() && img.natural_width() > 0)
+            .unwrap_or(false)
+    });
+    if already_ready {
+        on_ready();
+        return;
+    }
+    if let Ok(img) = HtmlImageElement::new() {
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            on_ready();
+        });
+        img.set_onload(Some(cb.as_ref().unchecked_ref()));
+        cb.forget();
+        img.set_src(data_url);
+        IMAGE_CACHE.with(|cache| {
+            cache.borrow_mut().insert(data_url.to_string(), img);
+        });
+    }
+}
+
+fn draw_shape_fill<F: Fn()>(
+    ctx: &CanvasRenderingContext2d,
+    fill_color: &str,
+    fill_style: FillStyle,
+    rect: (f64, f64, f64, f64),
+    trace_path: F,
+) {
+    ctx.save();
+    trace_path();
+    match fill_style {
+        FillStyle::Solid => {
+            ctx.set_fill_style_str(fill_color);
+            ctx.fill();
+        }
+        FillStyle::Hachure | FillStyle::CrossHatch => {
+            ctx.clip();
+            let (x, y, w, h) = rect;
+            ctx.set_stroke_style_str(fill_color);
+            ctx.set_line_width(1.6);
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.6);
+            let step = 10.0;
+            let diag = w + h;
+            ctx.begin_path();
+            let mut d = -h;
+            while d < diag {
+                ctx.move_to(x + d, y);
+                ctx.line_to(x + d - h, y + h);
+                d += step;
+            }
+            if matches!(fill_style, FillStyle::CrossHatch) {
+                let mut d2 = -h;
+                while d2 < diag {
+                    ctx.move_to(x + d2 - h, y);
+                    ctx.line_to(x + d2, y + h);
+                    d2 += step;
+                }
+            }
+            ctx.stroke();
+        }
+    }
+    ctx.restore();
+}
+
+fn trace_rounded_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    ctx.begin_path();
+    if r <= 0.5 {
+        ctx.rect(x, y, w, h);
+        return;
+    }
+    ctx.move_to(x + r, y);
+    ctx.line_to(x + w - r, y);
+    ctx.quadratic_curve_to(x + w, y, x + w, y + r);
+    ctx.line_to(x + w, y + h - r);
+    ctx.quadratic_curve_to(x + w, y + h, x + w - r, y + h);
+    ctx.line_to(x + r, y + h);
+    ctx.quadratic_curve_to(x, y + h, x, y + h - r);
+    ctx.line_to(x, y + r);
+    ctx.quadratic_curve_to(x, y, x + r, y);
+    ctx.close_path();
+}
+
+fn trace_rough_rect(
+    ctx: &CanvasRenderingContext2d,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    amp: f64,
+    rng: &mut Rng,
+) {
+    if r > 2.0 {
+        trace_rounded_rect(
+            ctx,
+            x + rng.jitter(amp * 0.6),
+            y + rng.jitter(amp * 0.6),
+            w + rng.jitter(amp * 0.6),
+            h + rng.jitter(amp * 0.6),
+            r,
+        );
+        return;
+    }
+    ctx.begin_path();
+    trace_rough_segment(ctx, x, y, x + w, y, amp, rng, true);
+    trace_rough_segment(ctx, x + w, y, x + w, y + h, amp, rng, false);
+    trace_rough_segment(ctx, x + w, y + h, x, y + h, amp, rng, false);
+    trace_rough_segment(ctx, x, y + h, x, y, amp, rng, false);
+}
+
+fn trace_rough_segment(
+    ctx: &CanvasRenderingContext2d,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    amp: f64,
+    rng: &mut Rng,
+    move_start: bool,
+) {
+    if amp <= 0.01 {
+        if move_start {
+            ctx.move_to(x1, y1);
+        }
+        ctx.line_to(x2, y2);
+        return;
+    }
+    let sx = x1 + rng.jitter(amp * 0.5);
+    let sy = y1 + rng.jitter(amp * 0.5);
+    let ex = x2 + rng.jitter(amp * 0.5);
+    let ey = y2 + rng.jitter(amp * 0.5);
+    let mx = (sx + ex) * 0.5 + rng.jitter(amp);
+    let my = (sy + ey) * 0.5 + rng.jitter(amp);
+    if move_start {
+        ctx.move_to(sx, sy);
+    }
+    ctx.quadratic_curve_to(mx, my, ex, ey);
+}
+
+fn draw_arrowhead(
+    ctx: &CanvasRenderingContext2d,
+    head: Arrowhead,
+    x: f64,
+    y: f64,
+    angle: f64,
+    size: f64,
+    color: &str,
+) {
+    match head {
+        Arrowhead::None => {}
+        Arrowhead::Arrow => {
+            let spread = 0.48;
+            ctx.begin_path();
+            ctx.move_to(x - size * (angle - spread).cos(), y - size * (angle - spread).sin());
+            ctx.line_to(x, y);
+            ctx.line_to(x - size * (angle + spread).cos(), y - size * (angle + spread).sin());
+            ctx.stroke();
+        }
+        Arrowhead::Triangle => {
+            let spread = 0.44;
+            ctx.begin_path();
+            ctx.move_to(x, y);
+            ctx.line_to(x - size * (angle - spread).cos(), y - size * (angle - spread).sin());
+            ctx.line_to(x - size * (angle + spread).cos(), y - size * (angle + spread).sin());
+            ctx.close_path();
+            ctx.set_fill_style_str(color);
+            ctx.fill();
+            ctx.stroke();
+        }
+        Arrowhead::Dot => {
+            ctx.begin_path();
+            let _ = ctx.arc(x, y, size * 0.28, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(color);
+            ctx.fill();
+        }
+        Arrowhead::Bar => {
+            let perp = angle + std::f64::consts::FRAC_PI_2;
+            let half = size * 0.45;
+            ctx.begin_path();
+            ctx.move_to(x - half * perp.cos(), y - half * perp.sin());
+            ctx.line_to(x + half * perp.cos(), y + half * perp.sin());
+            ctx.stroke();
+        }
+    }
+}
+
+fn draw_selection_chrome(
+    ctx: &CanvasRenderingContext2d,
+    elements: &[&WhiteboardElement],
+    selected_ids: &HashSet<String>,
+    zoom: f64,
+) {
+    let selected: Vec<&WhiteboardElement> = elements
+        .iter()
+        .copied()
+        .filter(|e| selected_ids.contains(&e.id))
+        .collect();
+    if selected.is_empty() {
+        return;
+    }
+
+    let inv = 1.0 / zoom.max(0.2);
+    let pad = 6.0 * inv;
+    let single_angle = if selected.len() == 1 {
+        selected[0].angle
+    } else {
+        0.0
+    };
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for el in &selected {
+        let (x1, y1, x2, y2) = el.bounds();
+        min_x = min_x.min(x1);
+        min_y = min_y.min(y1);
+        max_x = max_x.max(x2);
+        max_y = max_y.max(y2);
+    }
+
+    let bx1 = min_x - pad;
+    let by1 = min_y - pad;
+    let bx2 = max_x + pad;
+    let by2 = max_y + pad;
+    let cx = (bx1 + bx2) * 0.5;
+    let cy = (by1 + by2) * 0.5;
+
+    ctx.save();
+    if single_angle.abs() > 1e-5 {
+        let _ = ctx.translate(cx, cy);
+        let _ = ctx.rotate(single_angle);
+        let _ = ctx.translate(-cx, -cy);
+    }
+
+    ctx.set_stroke_style_str("#6366f1");
+    ctx.set_line_width(1.4 * inv);
+    set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+    ctx.stroke_rect(bx1, by1, bx2 - bx1, by2 - by1);
+
+    let all_locked = selected.iter().all(|e| e.locked);
+    if !all_locked {
+        let hs = 8.0 * inv;
+        let handles = handle_positions((bx1, by1, bx2, by2), zoom);
+
+        // Stem for rotation handle
+        let rot = handles[8];
+        ctx.begin_path();
+        ctx.move_to((bx1 + bx2) * 0.5, by1);
+        ctx.line_to(rot.1, rot.2);
+        ctx.stroke();
+
+        for (idx, (_, hx, hy)) in handles.iter().enumerate() {
+            ctx.set_fill_style_str("#ffffff");
+            ctx.set_stroke_style_str("#6366f1");
+            ctx.set_line_width(1.5 * inv);
+            if idx == 8 {
+                ctx.begin_path();
+                let _ = ctx.arc(*hx, *hy, hs * 0.65, 0.0, std::f64::consts::TAU);
+                ctx.fill();
+                ctx.stroke();
+            } else {
+                ctx.fill_rect(*hx - hs * 0.5, *hy - hs * 0.5, hs, hs);
+                ctx.stroke_rect(*hx - hs * 0.5, *hy - hs * 0.5, hs, hs);
+            }
+        }
+    }
+
+    ctx.restore();
+}

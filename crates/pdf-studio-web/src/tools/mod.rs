@@ -8,3 +8,4 @@ pub mod latex_studio;
 pub mod question_extractor;
 pub mod sample_font;
 pub mod upload_dropzone;
+pub mod whiteboard;
