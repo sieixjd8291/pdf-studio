@@ -87,6 +87,10 @@ pub(crate) async fn open_raster_pdf_file_document(file: &web_sys::File) -> Resul
     browser::pdf::open_raster_file_document(file).await
 }
 
+pub(crate) async fn cleanup_pdf_document(handle: u32) {
+    browser::pdf::cleanup_document(handle).await;
+}
+
 pub fn close_pdf_document(handle: u32) {
     browser::pdf::close_document(handle);
 }
