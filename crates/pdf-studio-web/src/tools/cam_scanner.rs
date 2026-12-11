@@ -259,6 +259,69 @@ impl ScanPageItem {
     }
 }
 
+const MAX_HISTORY_STEPS: usize = 40;
+
+#[derive(Debug, Clone)]
+struct ScannerHistorySnapshot {
+    pages: Vec<ScanPageItem>,
+    active_id: Option<String>,
+}
+
+fn is_editable_keyboard_target(ev: &web_sys::KeyboardEvent) -> bool {
+    ev.target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| {
+            el.closest(
+                "input, textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']",
+            )
+            .ok()
+            .flatten()
+        })
+        .is_some()
+}
+
+fn gc_unreferenced_snapshot_assets(
+    discarded: &[ScannerHistorySnapshot],
+    live_pages: &[ScanPageItem],
+    undo: &[ScannerHistorySnapshot],
+    redo: &[ScannerHistorySnapshot],
+) {
+    if discarded.is_empty() {
+        return;
+    }
+    let mut live_ids = std::collections::HashSet::<&str>::new();
+    let mut live_urls = std::collections::HashSet::<&str>::new();
+    for p in live_pages {
+        live_ids.insert(p.id.as_str());
+        if !p.thumb_url.is_empty() {
+            live_urls.insert(p.thumb_url.as_str());
+        }
+    }
+    for snap in undo.iter().chain(redo.iter()) {
+        for p in &snap.pages {
+            live_ids.insert(p.id.as_str());
+            if !p.thumb_url.is_empty() {
+                live_urls.insert(p.thumb_url.as_str());
+            }
+        }
+    }
+    let mut cleaned_ids = std::collections::HashSet::<String>::new();
+    let mut cleaned_urls = std::collections::HashSet::<String>::new();
+    for snap in discarded {
+        for p in &snap.pages {
+            if !live_ids.contains(p.id.as_str()) && cleaned_ids.insert(p.id.clone()) {
+                remove_page_jpeg(&p.id);
+            }
+            if !p.thumb_url.is_empty()
+                && !live_urls.contains(p.thumb_url.as_str())
+                && cleaned_urls.insert(p.thumb_url.clone())
+            {
+                revoke_object_url_if_blob(&p.thumb_url);
+            }
+        }
+    }
+}
+
 #[derive(PartialEq)]
 struct ScanExportKey {
     pages_revision: u64,
@@ -1764,6 +1827,9 @@ pub fn CamScanner(
     let draw_blocked = RwSignal::new(false);
     let pre_stroke_snapshot = RwSignal::new(Option::<Vec<u8>>::None);
     let erase_redo_stacks = RwSignal::new(HashMap::<String, Vec<ScanEraseStroke>>::new());
+    let undo_stack = RwSignal::new(Vec::<ScannerHistorySnapshot>::new());
+    let redo_stack = RwSignal::new(Vec::<ScannerHistorySnapshot>::new());
+    let last_history_tag = RwSignal::new(Option::<(String, u64)>::None);
     let stroke_draft = RwSignal::new(Option::<ScanEraseStroke>::None);
     let stroke_pending_pts = RwSignal::new(Vec::<ErasePoint>::new());
     let stroke_raf_id = RwSignal::new(Option::<i32>::None);
@@ -1827,6 +1893,134 @@ pub fn CamScanner(
         let _ = active_id.get();
         cleanup_brush.set(EraseMode::Erase);
     });
+
+    let push_history_snapshot = move |snap: ScannerHistorySnapshot| {
+        let mut discarded = Vec::new();
+        let _ = redo_stack.try_update(|stack| {
+            discarded.append(stack);
+        });
+        let _ = undo_stack.try_update(|stack| {
+            stack.push(snap);
+            while stack.len() > MAX_HISTORY_STEPS {
+                discarded.push(stack.remove(0));
+            }
+        });
+        if !discarded.is_empty() {
+            let live = pages.try_get_untracked().unwrap_or_default();
+            let u = undo_stack.try_get_untracked().unwrap_or_default();
+            let r = redo_stack.try_get_untracked().unwrap_or_default();
+            gc_unreferenced_snapshot_assets(&discarded, &live, &u, &r);
+        }
+    };
+
+    let push_history = move |coalesce_tag: Option<String>| {
+        let now = now_ms();
+        if let Some(ref tag) = coalesce_tag {
+            let skip = last_history_tag
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|(prev, ts)| prev == *tag && now.saturating_sub(ts) < 800);
+            if skip {
+                let _ = last_history_tag.try_set(Some((tag.clone(), now)));
+                return;
+            }
+            let _ = last_history_tag.try_set(Some((tag.clone(), now)));
+        } else {
+            let _ = last_history_tag.try_set(None);
+        }
+        let Some(cur_pages) = pages.try_get_untracked() else {
+            return;
+        };
+        let cur_active = active_id.try_get_untracked().flatten();
+        push_history_snapshot(ScannerHistorySnapshot {
+            pages: cur_pages,
+            active_id: cur_active,
+        });
+    };
+
+    let undo_doc_action = move || {
+        let mut prev_opt = None;
+        let _ = undo_stack.try_update(|stack| {
+            prev_opt = stack.pop();
+        });
+        let Some(prev) = prev_opt else {
+            return;
+        };
+        let cur_pages = pages.try_get_untracked().unwrap_or_default();
+        let cur_active = active_id.try_get_untracked().flatten();
+        let mut evicted = Vec::new();
+        let _ = redo_stack.try_update(|stack| {
+            stack.push(ScannerHistorySnapshot {
+                pages: cur_pages,
+                active_id: cur_active,
+            });
+            while stack.len() > MAX_HISTORY_STEPS {
+                evicted.push(stack.remove(0));
+            }
+        });
+        let _ = last_history_tag.try_set(None);
+        let became_empty = prev.pages.is_empty();
+        let restored_active = prev
+            .active_id
+            .filter(|id| prev.pages.iter().any(|p| &p.id == id))
+            .or_else(|| prev.pages.first().map(|p| p.id.clone()));
+        let _ = pages.try_set(prev.pages);
+        let _ = active_id.try_set(restored_active);
+        if became_empty {
+            let _ = crop_mode.try_set(false);
+            let _ = arranging.try_set(false);
+            let _ = erase_mode.try_set(false);
+            let _ = stroke_draft.try_set(None);
+        }
+        if !evicted.is_empty() {
+            let live = pages.try_get_untracked().unwrap_or_default();
+            let u = undo_stack.try_get_untracked().unwrap_or_default();
+            let r = redo_stack.try_get_untracked().unwrap_or_default();
+            gc_unreferenced_snapshot_assets(&evicted, &live, &u, &r);
+        }
+    };
+
+    let redo_doc_action = move || {
+        let mut next_opt = None;
+        let _ = redo_stack.try_update(|stack| {
+            next_opt = stack.pop();
+        });
+        let Some(next) = next_opt else {
+            return;
+        };
+        let cur_pages = pages.try_get_untracked().unwrap_or_default();
+        let cur_active = active_id.try_get_untracked().flatten();
+        let mut evicted = Vec::new();
+        let _ = undo_stack.try_update(|stack| {
+            stack.push(ScannerHistorySnapshot {
+                pages: cur_pages,
+                active_id: cur_active,
+            });
+            while stack.len() > MAX_HISTORY_STEPS {
+                evicted.push(stack.remove(0));
+            }
+        });
+        let _ = last_history_tag.try_set(None);
+        let became_empty = next.pages.is_empty();
+        let restored_active = next
+            .active_id
+            .filter(|id| next.pages.iter().any(|p| &p.id == id))
+            .or_else(|| next.pages.first().map(|p| p.id.clone()));
+        let _ = pages.try_set(next.pages);
+        let _ = active_id.try_set(restored_active);
+        if became_empty {
+            let _ = crop_mode.try_set(false);
+            let _ = arranging.try_set(false);
+            let _ = erase_mode.try_set(false);
+            let _ = stroke_draft.try_set(None);
+        }
+        if !evicted.is_empty() {
+            let live = pages.try_get_untracked().unwrap_or_default();
+            let u = undo_stack.try_get_untracked().unwrap_or_default();
+            let r = redo_stack.try_get_untracked().unwrap_or_default();
+            gc_unreferenced_snapshot_assets(&evicted, &live, &u, &r);
+        }
+    };
 
     // Stop camera tracks cleanly
     let stop_camera = move || {
@@ -2019,7 +2213,7 @@ pub fn CamScanner(
         // multiple high-res photos stays fast. Determine orientation from pixel content first
         // since EXIF orientation metadata can be stale or wrong.
         let exif_tag = pdf_studio_orient::read_exif_orientation(&raw_bytes);
-        let mut img = image::load_from_memory(&raw_bytes).ok()?;
+        let needs_exif_mirror = matches!(exif_tag, 2 | 4 | 5 | 7);
         let exif_cw: u16 = match exif_tag {
             3 => 180,
             5 | 6 => 90,
@@ -2028,7 +2222,6 @@ pub fn CamScanner(
         };
         let mut applied_exif_mirror = false;
 
-        let (mut w, mut h) = (img.width(), img.height());
         let analysis_edge = if auto_orient {
             1000
         } else if auto_crop {
@@ -2036,7 +2229,20 @@ pub fn CamScanner(
         } else {
             160
         };
-        let mut analysis = photo_analysis_rgba(&img, analysis_edge);
+
+        // Decode full-res photo once, extract compact analysis RGBA, and immediately drop the
+        // full-resolution `DynamicImage` unless a rare mirrored EXIF tag requires re-encoding.
+        // This cuts peak WASM memory by 30-50MB per photo during 50+ file batch imports.
+        let mut img_opt = Some(image::load_from_memory(&raw_bytes).ok()?);
+        let (mut w, mut h) = {
+            let img = img_opt.as_ref()?;
+            (img.width(), img.height())
+        };
+        let mut analysis = photo_analysis_rgba(img_opt.as_ref()?, analysis_edge);
+        if !needs_exif_mirror {
+            img_opt.take();
+        }
+
         let angle = if auto_orient {
             let neural = try_neural_orientation(
                 analysis.as_raw(),
@@ -2070,11 +2276,14 @@ pub fn CamScanner(
                         }
                     }
                     _ => {
-                        if matches!(exif_tag, 2 | 4 | 5 | 7) {
-                            img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
-                            (w, h) = (img.width(), img.height());
-                            analysis = photo_analysis_rgba(&img, analysis_edge);
-                            applied_exif_mirror = true;
+                        if needs_exif_mirror {
+                            if let Some(img) = img_opt.take() {
+                                let oriented = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
+                                (w, h) = (oriented.width(), oriented.height());
+                                analysis = photo_analysis_rgba(&oriented, analysis_edge);
+                                img_opt = Some(oriented);
+                                applied_exif_mirror = true;
+                            }
                             0
                         } else {
                             exif_cw
@@ -2082,11 +2291,14 @@ pub fn CamScanner(
                     }
                 }
             }
-        } else if matches!(exif_tag, 2 | 4 | 5 | 7) {
-            img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
-            (w, h) = (img.width(), img.height());
-            analysis = photo_analysis_rgba(&img, analysis_edge);
-            applied_exif_mirror = true;
+        } else if needs_exif_mirror {
+            if let Some(img) = img_opt.take() {
+                let oriented = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
+                (w, h) = (oriented.width(), oriented.height());
+                analysis = photo_analysis_rgba(&oriented, analysis_edge);
+                img_opt = Some(oriented);
+                applied_exif_mirror = true;
+            }
             0
         } else {
             exif_cw
@@ -2101,26 +2313,30 @@ pub fn CamScanner(
         }
 
         let detected = if auto_crop {
+            yield_browser_paint().await;
             confident_crop_from_rgba(analysis.as_raw(), analysis.width(), analysis.height(), false)
         } else {
             None
         };
 
-        let thumb_rgba = DynamicImage::ImageRgba8(analysis)
-            .resize(160, 160, FilterType::Nearest)
-            .to_rgba8();
-        let thumb_url = encode_rgba_jpeg(
-            thumb_rgba.as_raw(),
-            thumb_rgba.width(),
-            thumb_rgba.height(),
-            75,
-        )
-        .map(|b| create_jpeg_object_url(&b))
-        .unwrap_or_default();
+        let thumb_url = {
+            let thumb_rgba = DynamicImage::ImageRgba8(analysis)
+                .resize(160, 160, FilterType::Nearest)
+                .to_rgba8();
+            encode_rgba_jpeg(
+                thumb_rgba.as_raw(),
+                thumb_rgba.width(),
+                thumb_rgba.height(),
+                75,
+            )
+            .map(|b| create_jpeg_object_url(&b))
+            .unwrap_or_default()
+        };
 
         // Only re-encode on the rare mirrored EXIF tags (2, 4, 5, 7); otherwise preserve
         // original raw bytes untouched and apply `rotation` on decode/render so import is fast.
         let (jpeg_bytes, out_w, out_h, rotation) = if applied_exif_mirror {
+            let mut img = img_opt.take()?;
             if w.max(h) > MAX_IMPORT_EDGE {
                 let scale = (MAX_IMPORT_EDGE as f32) / (w.max(h) as f32);
                 let nw = ((w as f32) * scale).round().max(8.0) as u32;
@@ -2128,11 +2344,12 @@ pub fn CamScanner(
                 img = img.resize_exact(nw, nh, FilterType::Triangle);
             }
             let rgba = img.to_rgba8();
+            drop(img);
             let (rw, rh) = rgba.dimensions();
             let encoded = encode_rgba_jpeg(rgba.as_raw(), rw, rh, 90).ok()?;
             (encoded, rw, rh, 0u16)
         } else {
-            drop(img);
+            drop(img_opt);
             (raw_bytes, w, h, angle)
         };
 
@@ -2319,19 +2536,22 @@ pub fn CamScanner(
             });
 
             let mut added_count = 0usize;
+            let mut auto_cropped_count = 0usize;
+            let mut image_imported_count = 0usize;
+            const IMAGE_BATCH_CHUNK: usize = 4;
             let mut pending_batch: Vec<ScanPageItem> = Vec::with_capacity(10);
             let flush_batch = |batch: &mut Vec<ScanPageItem>| -> bool {
                 if batch.is_empty() {
                     return true;
                 }
-                let drained: Vec<ScanPageItem> = batch.drain(..).collect();
+                let mut drained: Vec<ScanPageItem> = batch.drain(..).collect();
                 let updated = pages.try_update(|list| {
                     if list.is_empty() {
                         if let Some(first) = drained.first() {
                             let _ = active_id.try_set(Some(first.id.clone()));
                         }
                     }
-                    list.extend(drained.clone());
+                    list.append(&mut drained);
                 });
                 if updated.is_none() {
                     for orphan in &drained {
@@ -2566,9 +2786,13 @@ pub fn CamScanner(
                                 )
                                 .await
                                 {
+                                    image_imported_count += 1;
+                                    if item.quad.is_some() {
+                                        auto_cropped_count += 1;
+                                    }
                                     pending_batch.push(item);
                                     added_count += 1;
-                                    if added_count == 1 || pending_batch.len() >= 8 {
+                                    if added_count == 1 || pending_batch.len() >= IMAGE_BATCH_CHUNK {
                                         if !flush_batch(&mut pending_batch) {
                                             aborted_unmounted = true;
                                             break;
@@ -2586,15 +2810,33 @@ pub fn CamScanner(
                 } else {
                     let raw_bytes = bytes.to_vec();
                     drop(bytes);
+                    let hidden = is_tab_hidden();
                     let pct = 12 + (((fi + 1) * 82) / total_files.max(1)) as u8;
-                    let _ = progress.try_set(Some(ProgressBubbleState {
-                        kind_import: true,
-                        format_label: "Image".to_string(),
-                        message: format!("Analyzing picture {} of {total_files}…", fi + 1),
-                        percent: pct.min(96),
-                        done: false,
-                    }));
-                    maybe_yield_browser_paint(&mut last_yield).await;
+                    let now = now_ms();
+                    if fi == 0
+                        || fi + 1 == total_files
+                        || (!hidden && now.saturating_sub(last_ui_update) >= 90)
+                        || (hidden && (fi + 1) % IMAGE_BATCH_CHUNK == 0)
+                    {
+                        last_ui_update = now;
+                        if !hidden || fi == 0 || fi + 1 == total_files {
+                            let _ = progress.try_set(Some(ProgressBubbleState {
+                                kind_import: true,
+                                format_label: "Image".to_string(),
+                                message: format!("Analyzing & cropping {} of {total_files}…", fi + 1),
+                                percent: pct.min(96),
+                                done: false,
+                            }));
+                        }
+                    }
+                    // Yield via MessageChannel on every file in large batches so intermediate
+                    // allocations settle and background tabs never starve.
+                    if total_files > IMAGE_BATCH_CHUNK {
+                        yield_browser_paint().await;
+                        last_yield = now_ms();
+                    } else {
+                        maybe_yield_browser_paint(&mut last_yield).await;
+                    }
                     let base_name = fname
                         .rsplit_once('.')
                         .map(|(s, _)| s.to_string())
@@ -2602,9 +2844,13 @@ pub fn CamScanner(
                     if let Some(item) =
                         ingest_raw_page_bytes(raw_bytes, base_name, auto_orient, auto_crop, false).await
                     {
+                        image_imported_count += 1;
+                        if item.quad.is_some() {
+                            auto_cropped_count += 1;
+                        }
                         pending_batch.push(item);
                         added_count += 1;
-                        if added_count == 1 || pending_batch.len() >= 8 {
+                        if added_count == 1 || pending_batch.len() >= IMAGE_BATCH_CHUNK {
                             if !flush_batch(&mut pending_batch) {
                                 aborted_unmounted = true;
                                 break;
@@ -2634,10 +2880,16 @@ pub fn CamScanner(
             }));
             if !aborted_unmounted {
                 if added_count > 0 {
-                    toast.success(format!(
-                        "Added {added_count} page{}.",
-                        if added_count == 1 { "" } else { "s" }
-                    ));
+                    if auto_crop && image_imported_count > 1 {
+                        toast.success(format!(
+                            "Added {added_count} pages ({auto_cropped_count} of {image_imported_count} auto-cropped)."
+                        ));
+                    } else {
+                        toast.success(format!(
+                            "Added {added_count} page{}.",
+                            if added_count == 1 { "" } else { "s" }
+                        ));
+                    }
                 } else {
                     toast.error("Please choose valid image files or a PDF.");
                 }
@@ -2815,32 +3067,38 @@ pub fn CamScanner(
                 return;
             }
             let cb = Closure::once_into_js(move || {
-                thumbs_debounce_timer.set(None);
+                let _ = thumbs_debounce_timer.try_set(None);
                 wasm_bindgen_futures::spawn_local(async move {
-                    if thumbs_generation.get_untracked() != my_gen {
+                    if thumbs_generation.try_get_untracked() != Some(my_gen) {
                         return;
                     }
                     let current_ids: std::collections::HashSet<String> =
                         snapshot.iter().map(|p| p.id.clone()).collect();
-                    processed_thumbs.update(|map| {
-                        map.retain(|k, (_, url)| {
-                            let keep = current_ids.contains(k);
-                            if !keep {
-                                revoke_object_url_if_blob(url);
-                            }
-                            keep
-                        });
-                    });
+                    if processed_thumbs
+                        .try_update(|map| {
+                            map.retain(|k, (_, url)| {
+                                let keep = current_ids.contains(k);
+                                if !keep {
+                                    revoke_object_url_if_blob(url);
+                                }
+                                keep
+                            });
+                        })
+                        .is_none()
+                    {
+                        return;
+                    }
                     for p in snapshot {
-                        if thumbs_generation.get_untracked() != my_gen
-                            || is_importing.get_untracked()
-                            || io_busy.get_untracked()
+                        if thumbs_generation.try_get_untracked() != Some(my_gen)
+                            || is_importing.try_get_untracked() == Some(true)
+                            || io_busy.try_get_untracked() == Some(true)
                         {
                             return;
                         }
                         let sig = page_render_sig(&p);
                         let already_current = processed_thumbs
-                            .with_untracked(|map| map.get(&p.id).map(|(s, _)| s == &sig).unwrap_or(false));
+                            .try_with_untracked(|map| map.get(&p.id).map(|(s, _)| s == &sig).unwrap_or(false))
+                            .unwrap_or(true);
                         if already_current {
                             continue;
                         }
@@ -2861,13 +3119,15 @@ pub fn CamScanner(
                             continue;
                         }
                         let live_sig = format!("{sig}|raw=false");
-                        let fast_thumb = if last_rendered_sig.get_untracked() == live_sig {
-                            cached_live_rgba.with_untracked(|slot| {
-                                slot.as_ref().map(|(rgba, _, w, h)| {
-                                    let sc = (200.0 / ((*w).max(*h).max(1) as f32)).min(1.0);
-                                    resize_rgba_smooth(rgba, *w, *h, sc)
+                        let fast_thumb = if last_rendered_sig.try_get_untracked().as_deref() == Some(live_sig.as_str()) {
+                            cached_live_rgba
+                                .try_with_untracked(|slot| {
+                                    slot.as_ref().map(|(rgba, _, w, h)| {
+                                        let sc = (200.0 / ((*w).max(*h).max(1) as f32)).min(1.0);
+                                        resize_rgba_smooth(rgba, *w, *h, sc)
+                                    })
                                 })
-                            })
+                                .flatten()
                         } else {
                             None
                         };
@@ -2877,11 +3137,15 @@ pub fn CamScanner(
                         if let Some((rgba, w, h)) = thumb_rgba {
                             if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, 76) {
                                 let url = create_jpeg_object_url(&jpg);
-                                processed_thumbs.update(|map| {
-                                    if let Some((_, old_url)) = map.insert(p.id.clone(), (sig, url)) {
+                                let inserted = processed_thumbs.try_update(|map| {
+                                    if let Some((_, old_url)) = map.insert(p.id.clone(), (sig, url.clone())) {
                                         revoke_object_url_if_blob(&old_url);
                                     }
                                 });
+                                if inserted.is_none() {
+                                    revoke_object_url_if_blob(&url);
+                                    return;
+                                }
                             }
                         }
                         yield_browser_paint().await;
@@ -3050,6 +3314,7 @@ pub fn CamScanner(
         let Some(cur) = active_page.get_untracked() else {
             return;
         };
+        push_history(None);
         let delta_deg = match cw_steps.rem_euclid(4) {
             1 => 90u16,
             2 => 180u16,
@@ -3127,6 +3392,7 @@ pub fn CamScanner(
         let detected = detect_crop_for_page(&cur);
         busy.set(None);
         if let Some(quad) = detected {
+            push_history(None);
             pages.update(|list| {
                 if let Some(item) = list.iter_mut().find(|item| item.id == cur.id) {
                     item.quad = Some(quad);
@@ -3144,13 +3410,19 @@ pub fn CamScanner(
         if snapshot.is_empty() || busy.get_untracked().is_some() {
             return;
         }
+        let pre_snapshot = ScannerHistorySnapshot {
+            pages: snapshot.clone(),
+            active_id: active_id.get_untracked(),
+        };
         wasm_bindgen_futures::spawn_local(async move {
             let total = snapshot.len();
-            busy.set(Some(format!("Analyzing {total} pages…")));
+            let _ = busy.try_set(Some(format!("Analyzing {total} pages…")));
             yield_browser_paint().await;
             let mut rotated_count = 0usize;
+            let mut history_pushed = false;
             for (idx, p) in snapshot.iter().enumerate() {
-                busy.set(Some(format!("Orienting page {} of {total}…", idx + 1)));
+                let _ = busy.try_set(Some(format!("Orienting page {} of {total}…", idx + 1)));
+                yield_browser_paint().await;
                 let p_jpeg = p.jpeg_bytes();
                 if let Ok((rgba, w, h)) = decode_rotated_rgba(&p_jpeg, p.rotation, 1000) {
                     drop(p_jpeg);
@@ -3162,29 +3434,38 @@ pub fn CamScanner(
                         _ => 0,
                     };
                     if steps != 0 {
+                        if !history_pushed {
+                            push_history_snapshot(pre_snapshot.clone());
+                            history_pushed = true;
+                        }
                         rotated_count += 1;
                         let next_rot = (p.rotation + angle) % 360;
                         let next_quad = p.quad.map(|q| rotate_quad(&q, steps));
                         let next_auto = p.auto_detected_quad.map(|q| rotate_quad(&q, steps));
                         let next_eraser = rotate_erase_strokes(&p.eraser, steps);
                         let pid = p.id.clone();
-                        erase_redo_stacks.update(|map| {
+                        let _ = erase_redo_stacks.try_update(|map| {
                             if let Some(stack) = map.get_mut(&pid) {
                                 *stack = rotate_erase_strokes(stack, steps);
                             }
                         });
-                        pages.update(|list| {
-                            if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
-                                item.rotation = next_rot;
-                                item.quad = next_quad;
-                                item.auto_detected_quad = next_auto;
-                                item.eraser = next_eraser;
-                            }
-                        });
+                        if pages
+                            .try_update(|list| {
+                                if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
+                                    item.rotation = next_rot;
+                                    item.quad = next_quad;
+                                    item.auto_detected_quad = next_auto;
+                                    item.eraser = next_eraser;
+                                }
+                            })
+                            .is_none()
+                        {
+                            return;
+                        }
                     }
                 }
             }
-            busy.set(None);
+            let _ = busy.try_set(None);
             if rotated_count > 0 {
                 toast.success(format!(
                     "Auto-oriented {rotated_count} page{}.",
@@ -3202,29 +3483,67 @@ pub fn CamScanner(
         if snapshot.is_empty() || busy.get_untracked().is_some() {
             return;
         }
+        let pre_snapshot = ScannerHistorySnapshot {
+            pages: snapshot.clone(),
+            active_id: active_id.get_untracked(),
+        };
         wasm_bindgen_futures::spawn_local(async move {
             let total = snapshot.len();
-            busy.set(Some(format!("Detecting page edges 1 of {total}…")));
+            let generation = progress_generation
+                .try_get_untracked()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            let _ = progress_generation.try_set(generation);
+            let bg_job = crate::storage::BgJobGuard::start(
+                "cam_crop_all",
+                crate::storage::BackgroundJobKind::Import,
+                "Cam Scanner",
+                format!("Auto-crop {total} pages"),
+                total,
+            );
+            let _ = busy.try_set(Some(format!("Detecting page edges 1 of {total}…")));
             let mut cropped = 0usize;
             let mut kept_manual = 0usize;
+            let mut history_pushed = false;
+            let mut last_ui_update = now_ms();
             for (idx, p) in snapshot.iter().enumerate() {
                 if p.crop_revision > 0 {
                     kept_manual += 1;
+                    bg_job.update(idx + 1);
                     continue;
                 }
+                let hidden = is_tab_hidden();
                 let pct = 8 + (((idx + 1) * 88) / total.max(1)) as u8;
-                busy.set(Some(format!("Detecting page edges {} of {total}…", idx + 1)));
-                progress.set(Some(ProgressBubbleState {
-                    kind_import: true,
-                    format_label: "Auto-crop".to_string(),
-                    message: format!("Detecting edges on page {} of {total}…", idx + 1),
-                    percent: pct.min(98),
-                    done: false,
-                }));
+                let now = now_ms();
+                if idx == 0
+                    || idx + 1 == total
+                    || (!hidden && now.saturating_sub(last_ui_update) >= 90)
+                    || (hidden && (idx + 1) % 4 == 0)
+                {
+                    last_ui_update = now;
+                    bg_job.update(idx + 1);
+                    if !hidden || idx == 0 || idx + 1 == total {
+                        let _ = busy.try_set(Some(format!(
+                            "Detecting page edges {} of {total}…",
+                            idx + 1
+                        )));
+                        let _ = progress.try_set(Some(ProgressBubbleState {
+                            kind_import: true,
+                            format_label: "Auto-crop".to_string(),
+                            message: format!("Detecting edges on page {} of {total}…", idx + 1),
+                            percent: pct.min(98),
+                            done: false,
+                        }));
+                    }
+                }
                 yield_browser_paint().await;
                 if let Some(quad) = detect_crop_for_page(p) {
+                    if !history_pushed {
+                        push_history_snapshot(pre_snapshot.clone());
+                        history_pushed = true;
+                    }
                     let mut applied = false;
-                    pages.update(|list| {
+                    let updated = pages.try_update(|list| {
                         if let Some(item) = list.iter_mut().find(|item| {
                             item.id == p.id && item.rotation == p.rotation && item.crop_revision == 0
                         }) {
@@ -3233,20 +3552,23 @@ pub fn CamScanner(
                             applied = true;
                         }
                     });
+                    if updated.is_none() {
+                        return;
+                    }
                     if applied {
                         cropped += 1;
-                        if crop_mode.get_untracked()
-                            && active_id.get_untracked().as_ref() == Some(&p.id)
-                            && !crop_manual.get_untracked()
-                            && crop_drag.get_untracked().is_none()
+                        if crop_mode.try_get_untracked() == Some(true)
+                            && active_id.try_get_untracked().flatten().as_ref() == Some(&p.id)
+                            && crop_manual.try_get_untracked() == Some(false)
+                            && crop_drag.try_get_untracked().flatten().is_none()
                         {
-                            crop_draft.set(quad);
+                            let _ = crop_draft.try_set(quad);
                         }
                     }
                 }
             }
-            busy.set(None);
-            progress.set(Some(ProgressBubbleState {
+            let _ = busy.try_set(None);
+            let _ = progress.try_set(Some(ProgressBubbleState {
                 kind_import: true,
                 format_label: "Auto-crop".to_string(),
                 message: format!("Auto-cropped {cropped} of {total} page(s)."),
@@ -3273,7 +3595,9 @@ pub fn CamScanner(
             }
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once_into_js(move || {
-                    progress.set(None);
+                    if progress_generation.try_get_untracked() == Some(generation) {
+                        let _ = progress.try_set(None);
+                    }
                 });
                 let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.unchecked_ref(),
@@ -3444,6 +3768,11 @@ pub fn CamScanner(
     };
 
     let move_page_to = move |from: usize, to: usize| {
+        let can_move = pages.with_untracked(|list| from < list.len() && to < list.len() && from != to);
+        if !can_move {
+            return;
+        }
+        push_history(None);
         pages.update(|list| {
             if from < list.len() && to < list.len() && from != to {
                 let item = list.remove(from);
@@ -3462,21 +3791,41 @@ pub fn CamScanner(
         });
         let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
             move |ev: web_sys::KeyboardEvent| {
-                // Keyboard undo/redo while in Clean-up erase mode (`CamScanner.tsx` lines 1264–1280)
-                if erase_mode.get_untracked() && (ev.ctrl_key() || ev.meta_key()) {
+                // Desktop Undo / Redo (`Ctrl/Cmd+Z`, `Ctrl+Y`, `Ctrl/Cmd+Shift+Z`) — ignore when
+                // typing in text inputs, textareas, selects, or contenteditable regions.
+                if (ev.ctrl_key() || ev.meta_key()) && !ev.alt_key() && !is_editable_keyboard_target(&ev) {
                     let k = ev.key().to_ascii_lowercase();
-                    if k == "z" {
-                        ev.prevent_default();
-                        if ev.shift_key() {
-                            redo_erase_action();
-                        } else {
-                            undo_erase_action();
+                    if k == "z" || k == "y" {
+                        if erase_mode.get_untracked() {
+                            ev.prevent_default();
+                            if k == "y" || ev.shift_key() {
+                                redo_erase_action();
+                            } else {
+                                undo_erase_action();
+                            }
+                            return;
                         }
-                        return;
-                    } else if k == "y" {
-                        ev.prevent_default();
-                        redo_erase_action();
-                        return;
+                        if !crop_mode.get_untracked()
+                            && !camera_active.get_untracked()
+                            && !is_importing.get_untracked()
+                            && busy.get_untracked().is_none()
+                        {
+                            let is_redo = k == "y" || ev.shift_key();
+                            let has_entry = if is_redo {
+                                redo_stack.with_untracked(|s| !s.is_empty())
+                            } else {
+                                undo_stack.with_untracked(|s| !s.is_empty())
+                            };
+                            if has_entry {
+                                ev.prevent_default();
+                                if is_redo {
+                                    redo_doc_action();
+                                } else {
+                                    undo_doc_action();
+                                }
+                                return;
+                            }
+                        }
                     }
                 }
                 if ev.key() == "Escape" {
@@ -3766,6 +4115,22 @@ pub fn CamScanner(
                     remove_page_jpeg(&p.id);
                 }
             }
+            if let Some(snaps) = undo_stack.try_get_untracked() {
+                for snap in snaps {
+                    for p in snap.pages {
+                        revoke_object_url_if_blob(&p.thumb_url);
+                        remove_page_jpeg(&p.id);
+                    }
+                }
+            }
+            if let Some(snaps) = redo_stack.try_get_untracked() {
+                for snap in snaps {
+                    for p in snap.pages {
+                        revoke_object_url_if_blob(&p.thumb_url);
+                        remove_page_jpeg(&p.id);
+                    }
+                }
+            }
             if let Some(map) = processed_thumbs.try_get_untracked() {
                 for (_, url) in map.values() {
                     revoke_object_url_if_blob(url);
@@ -3906,13 +4271,16 @@ pub fn CamScanner(
     };
 
     let delete_page = move |page_id: String| {
+        let exists = pages.with_untracked(|list| list.iter().any(|p| p.id == page_id));
+        if !exists {
+            return;
+        }
+        push_history(None);
         let mut next_active = None;
         let mut became_empty = false;
-        let mut removed_thumb: Option<String> = None;
         pages.update(|list| {
             if let Some(pos) = list.iter().position(|p| p.id == page_id) {
-                let removed = list.remove(pos);
-                removed_thumb = Some(removed.thumb_url);
+                let _removed = list.remove(pos);
                 if !list.is_empty() {
                     let idx = pos.min(list.len() - 1);
                     next_active = Some(list[idx].id.clone());
@@ -3921,10 +4289,8 @@ pub fn CamScanner(
                 }
             }
         });
-        if let Some(url) = removed_thumb {
-            revoke_object_url_if_blob(&url);
-        }
-        remove_page_jpeg(&page_id);
+        // Keep `PAGE_JPEG_STORE` and `thumb_url` alive while referenced by `undo_stack`;
+        // `gc_unreferenced_snapshot_assets` cleans them up on stack eviction or unmount.
         processed_thumbs.update(|map| {
             if let Some((_, url)) = map.remove(&page_id) {
                 revoke_object_url_if_blob(&url);
@@ -3978,6 +4344,14 @@ pub fn CamScanner(
         } else {
             Some(draft)
         };
+        let changed = match (cur.quad, next_q) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !same_quad(&a, &b),
+            _ => true,
+        };
+        if changed {
+            push_history(None);
+        }
         pages.update(|list| {
             if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
                 item.quad = next_q;
@@ -4789,6 +5163,9 @@ pub fn CamScanner(
         let Some(cur) = active_page.get_untracked() else {
             return;
         };
+        if !cur.eraser.is_empty() {
+            push_history(None);
+        }
         erase_redo_stacks.update(|map| {
             map.remove(&cur.id);
         });
@@ -6147,6 +6524,26 @@ pub fn CamScanner(
                                 if !erase_mode.get() && !crop_mode.get() {
                                     view! {
                                         <div class="field-group">
+                                            <button
+                                                type="button"
+                                                class="icon-button bordered"
+                                                aria-label="Undo"
+                                                title="Undo (Ctrl+Z)"
+                                                disabled=move || undo_stack.with(|s| s.is_empty()) || busy.get().is_some() || is_importing.get()
+                                                on:click=move |_| undo_doc_action()
+                                            >
+                                                <Icon kind=IconKind::Undo2 size=15 />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="icon-button bordered"
+                                                aria-label="Redo"
+                                                title="Redo (Ctrl+Y)"
+                                                disabled=move || redo_stack.with(|s| s.is_empty()) || busy.get().is_some() || is_importing.get()
+                                                on:click=move |_| redo_doc_action()
+                                            >
+                                                <Icon kind=IconKind::Redo2 size=15 />
+                                            </button>
                                             <button type="button" class="btn secondary btn-sm" aria-label="Camera" on:click=move |_| start_camera()>
                                                 <Icon kind=IconKind::Camera size=15 /><span class="hide-sm">"Camera"</span>
                                             </button>
@@ -6816,11 +7213,14 @@ pub fn CamScanner(
                                                     title=hint
                                                     on:click=move |_| {
                                                         if let Some(cur) = active_page.get_untracked() {
-                                                            pages.update(|list| {
-                                                                if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                    item.filter = fid;
-                                                                }
-                                                            });
+                                                            if cur.filter != fid {
+                                                                push_history(None);
+                                                                pages.update(|list| {
+                                                                    if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                                        item.filter = fid;
+                                                                    }
+                                                                });
+                                                            }
                                                         }
                                                     }
                                                 >
@@ -6858,6 +7258,7 @@ pub fn CamScanner(
                                             prop:value=move || active_page.get().map(|p| p.adj.brightness.round() as i32).unwrap_or(50).to_string()
                                             on:input=move |ev| {
                                                 if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    push_history(Some(format!("adj:brightness:{}", cur.id)));
                                                     pages.update(|list| {
                                                         if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
                                                             it.adj.brightness = v;
@@ -6876,6 +7277,7 @@ pub fn CamScanner(
                                             prop:value=move || active_page.get().map(|p| p.adj.contrast.round() as i32).unwrap_or(50).to_string()
                                             on:input=move |ev| {
                                                 if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    push_history(Some(format!("adj:contrast:{}", cur.id)));
                                                     pages.update(|list| {
                                                         if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
                                                             it.adj.contrast = v;
@@ -6894,6 +7296,7 @@ pub fn CamScanner(
                                             prop:value=move || active_page.get().map(|p| p.adj.sharpen.round() as i32).unwrap_or(0).to_string()
                                             on:input=move |ev| {
                                                 if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    push_history(Some(format!("adj:sharpen:{}", cur.id)));
                                                     pages.update(|list| {
                                                         if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
                                                             it.adj.sharpen = v;
@@ -6912,6 +7315,7 @@ pub fn CamScanner(
                                             prop:value=move || active_page.get().map(|p| p.adj.saturation.round() as i32).unwrap_or(50).to_string()
                                             on:input=move |ev| {
                                                 if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    push_history(Some(format!("adj:saturation:{}", cur.id)));
                                                     pages.update(|list| {
                                                         if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
                                                             it.adj.saturation = v;
@@ -6928,6 +7332,7 @@ pub fn CamScanner(
                                             class="btn quiet btn-sm"
                                             on:click=move |_| {
                                                 if let Some(cur) = active_page.get_untracked() {
+                                                    push_history(None);
                                                     pages.update(|list| {
                                                         if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
                                                             it.adj = ScanAdjustments::default();
@@ -6943,6 +7348,7 @@ pub fn CamScanner(
                                             class="btn quiet btn-sm"
                                             on:click=move |_| {
                                                 if let Some(cur) = active_page.get_untracked() {
+                                                    push_history(None);
                                                     let lbl = filter_label(cur.filter);
                                                     pages.update(|list| {
                                                         for it in list.iter_mut() {

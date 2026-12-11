@@ -602,15 +602,18 @@ impl EdgeField {
             let rn = (y + 1) * w;
             for x in 1..w.saturating_sub(1) {
                 let (gxl, gyl) = sobel(&smooth, rp, rc, rn, x);
+                let (gxn, gyn) = sobel(&norm_y, rp, rc, rn, x);
                 let (gxr, gyr) = sobel(&sm_r, rp, rc, rn, x);
                 let (gxg, gyg) = sobel(&sm_g, rp, rc, rn, x);
                 let (gxb, gyb) = sobel(&sm_b, rp, rc, rn, x);
 
-                let best_gx = [gxl, gxr, gxg, gxb]
+                // Weight illumination-leveled gradient (`norm_y`) alongside raw luma/RGB
+                // so paper edges lying inside a cast shadow keep strong gradient support.
+                let best_gx = [gxl, gxn * 0.92, gxr, gxg, gxb]
                     .into_iter()
                     .max_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
                     .unwrap_or(gxl);
-                let best_gy = [gyl, gyr, gyg, gyb]
+                let best_gy = [gyl, gyn * 0.92, gyr, gyg, gyb]
                     .into_iter()
                     .max_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
                     .unwrap_or(gyl);
@@ -1104,28 +1107,34 @@ fn generate_border_saliency_candidates(
     if p75 - p25 < 7.0 {
         return out;
     }
-    let thresh = (p25 + (p75 - p25) * 0.42).clamp(9.0, 42.0);
+    let thresh_lo = (p25 + (p75 - p25) * 0.42).clamp(9.0, 42.0);
+    let thresh_hi = (p25 + (p75 - p25) * 0.60).clamp(13.0, 54.0);
+    let thresholds: &[f32] = if (thresh_hi - thresh_lo).abs() >= 3.0 {
+        &[thresh_lo, thresh_hi]
+    } else {
+        &[thresh_lo]
+    };
 
     let mut mask = vec![0u8; cw * ch];
-    for i in 0..(cw * ch) {
-        if dists[i] >= thresh {
-            mask[i] = 1;
+    for &thresh in thresholds {
+        for i in 0..(cw * ch) {
+            mask[i] = u8::from(dists[i] >= thresh);
         }
-    }
 
-    let closed = morph_erode_3x3(
-        &morph_erode_3x3(
-            &morph_dilate_3x3(&morph_dilate_3x3(&mask, cw, ch), cw, ch),
+        let closed = morph_erode_3x3(
+            &morph_erode_3x3(
+                &morph_dilate_3x3(&morph_dilate_3x3(&mask, cw, ch), cw, ch),
+                cw,
+                ch,
+            ),
             cw,
             ch,
-        ),
-        cw,
-        ch,
-    );
-    let cleaned = morph_dilate_3x3(&morph_erode_3x3(&closed, cw, ch), cw, ch);
-    let contours = collect_component_contours(&cleaned, cw, ch, scanner, if scanner { 3 } else { 1 });
-    for (contour, _) in &contours {
-        append_contour_candidates(contour, rng, &mut out);
+        );
+        let cleaned = morph_dilate_3x3(&morph_erode_3x3(&closed, cw, ch), cw, ch);
+        let contours = collect_component_contours(&cleaned, cw, ch, scanner, if scanner { 3 } else { 1 });
+        for (contour, _) in &contours {
+            append_contour_candidates(contour, rng, &mut out);
+        }
     }
     out
 }
@@ -1592,6 +1601,7 @@ fn evaluate_quad_candidate(
     let cy = (clamped_px[0].y + clamped_px[1].y + clamped_px[2].y + clamped_px[3].y) * 0.25;
 
     let mut interior_edges = 0usize;
+    let mut weak_edges = 0usize;
     let mut cov_sum = 0.0f32;
     let mut strength_sum = 0.0f32;
     let mut clutter_sum = 0.0f32;
@@ -1727,16 +1737,26 @@ fn evaluate_quad_candidate(
         let slice_ratio = (slices_paper as f32) / (samples as f32);
         let clutter_ratio = (clutter_in as f32) / (samples as f32);
         let min_cov = if relaxed {
-            0.28
+            0.26
         } else if scanner {
-            0.44
+            0.40
         } else {
-            0.36
+            0.34
         };
+        let soft_min_cov = if relaxed { 0.18 } else { 0.26 };
         let max_slice = if relaxed { 0.48 } else { 0.42 };
         let max_clutter = if relaxed { 0.36 } else { 0.28 };
-        if cov < min_cov || slice_ratio > max_slice || (scanner && clutter_ratio > max_clutter) {
+        if slice_ratio > max_slice || (scanner && clutter_ratio > max_clutter) {
             return None;
+        }
+        if cov < min_cov {
+            // Allow at most 1 partially occluded/shadowed edge (e.g. thumb or cast shadow)
+            // as long as it still meets the soft floor and mean coverage across all edges is high.
+            if cov >= soft_min_cov && weak_edges == 0 {
+                weak_edges += 1;
+            } else {
+                return None;
+            }
         }
         cov_sum += cov;
         clutter_sum += clutter_ratio;
@@ -1867,7 +1887,8 @@ fn refine_quad_to_ridges(
                 nx = -nx;
                 ny = -ny;
             }
-            for off_i in -3i32..=3 {
+    let max_off = if relaxed { 4i32 } else { 3i32 };
+            for off_i in -max_off..=max_off {
                 let off = off_i as f32;
                 let cmx = mx + nx * off;
                 let cmy = my + ny * off;
@@ -2423,11 +2444,13 @@ fn detect_border_margin_fallback(f: &EdgeField) -> Option<ScanQuad> {
         return None;
     }
 
+    let max_x = (f.w.saturating_sub(1).max(1)) as f32;
+    let max_y = (f.h.saturating_sub(1).max(1)) as f32;
     let q = ScanQuad {
-        tl: Pt2 { x: (left as f32) / wf, y: (top as f32) / hf },
-        tr: Pt2 { x: (right as f32) / wf, y: (top as f32) / hf },
-        br: Pt2 { x: (right as f32) / wf, y: (bottom as f32) / hf },
-        bl: Pt2 { x: (left as f32) / wf, y: (bottom as f32) / hf },
+        tl: Pt2 { x: (left as f32) / max_x, y: (top as f32) / max_y },
+        tr: Pt2 { x: (right as f32) / max_x, y: (top as f32) / max_y },
+        br: Pt2 { x: (right as f32) / max_x, y: (bottom as f32) / max_y },
+        bl: Pt2 { x: (left as f32) / max_x, y: (bottom as f32) / max_y },
     };
     if !is_sane_auto_quad_for_dims(&q, f.w, f.h) || is_effectively_full_frame(&q) {
         return None;
@@ -2659,11 +2682,11 @@ fn detect_document_quad(
         frac >= 0.52
     };
 
-    let camera_fallback = || {
-        if !camera_capture {
-            return fallback_spread.clone();
-        }
-        // Camera pages can fail the spread heuristics even when all four outer edges are visible.
+    let general_fallback = || {
+        // Recover valid 4-edge document quads (both camera captures and uploaded photos) that
+        // narrowly missed spread/gutter heuristics while strictly enforcing non-border edges,
+        // geometric sanity, paper support, and content/ink preservation.
+        let min_quad_support = if camera_capture { 0.30 } else { 0.34 };
         let quad = candidates
             .iter()
             .filter(|cand| {
@@ -2673,13 +2696,28 @@ fn detect_document_quad(
                 })
             })
             .filter_map(|cand| evaluate_quad_candidate(cand, &field, false, false))
-            .filter(|(q, _)| {
+            .filter(|(q, score)| {
                 !is_effectively_full_frame(q)
-                    && scanner_paper_support(q, &field).iter().all(|&support| support >= 0.30)
+                    && (camera_capture || *score >= 0.50)
+                    && scanner_paper_support(q, &field)
+                        .iter()
+                        .filter(|&&support| support >= min_quad_support)
+                        .count()
+                        >= if camera_capture { 4 } else { 3 }
                     && preserves_content(q)
             })
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(q, _)| q);
+            .map(|(q, score)| {
+                let snapped = refine_quad_to_ridges(&q, &field, false, false, score)
+                    .filter(|rq| !is_effectively_full_frame(rq) && preserves_content(rq))
+                    .unwrap_or(q);
+                regularize_lopsided_quad(&snapped, &field, false, false)
+            })
+            .filter(|q| {
+                is_sane_auto_quad_for_dims(q, ww, wh)
+                    && !is_effectively_full_frame(q)
+                    && preserves_content(q)
+            });
         match quad {
             Some(q) => DetectedDocumentSpread {
                 full_quad: q,
@@ -2724,7 +2762,7 @@ fn detect_document_quad(
                     confident: true,
                 };
             }
-            return camera_fallback();
+            return general_fallback();
         }
     };
     let snapped = refine_quad_to_ridges(&selected, &field, require_gutter, used_relaxed, score)
