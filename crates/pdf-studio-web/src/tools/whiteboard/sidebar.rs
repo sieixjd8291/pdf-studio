@@ -6,7 +6,7 @@ use crate::storage::{next_uid, now_ms};
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardPage};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlElement;
 
@@ -16,7 +16,7 @@ pub fn NotebookSidebar(
     selected_ids: RwSignal<HashSet<String>>,
     sidebar_open: RwSignal<bool>,
     page_tombstones: StoredValue<HashMap<String, u64>>,
-    persist_notebook: Rc<dyn Fn(&NotebookWorkspace)>,
+    persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
 ) -> impl IntoView {
     let search_query = RwSignal::new(String::new());
     let renaming_id = RwSignal::new(Option::<String>::None);
