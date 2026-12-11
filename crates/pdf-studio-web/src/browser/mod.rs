@@ -23,14 +23,72 @@ export const yieldToMain = () => new Promise(resolve => {
 });
 export const isCrossOriginIsolated = () => Boolean(globalThis.crossOriginIsolated);
 export const hardwareConcurrency = () => Math.max(1, Math.min(4, Number(globalThis.navigator?.hardwareConcurrency) || 1));
+let bgJobLockRelease = null;
+let bgJobLockPending = false;
+let bgWorkLockRelease = null;
+const acquireBgWorkLock = () => {
+  if (bgWorkLockRelease || !globalThis.navigator?.locks?.request) return;
+  try {
+    globalThis.navigator.locks.request('pdf-studio-bg-work', () => new Promise(resolve => {
+      bgWorkLockRelease = resolve;
+    })).catch(() => { bgWorkLockRelease = null; });
+  } catch {}
+};
+const releaseBgWorkLock = () => {
+  if (bgWorkLockRelease) {
+    const fn = bgWorkLockRelease;
+    bgWorkLockRelease = null;
+    try { fn(); } catch {}
+  }
+};
+export const renderPdfPageForImportJs = async (page, viewport, quality) => {
+  const w = Math.max(1, Math.floor(viewport.width));
+  const h = Math.max(1, Math.floor(viewport.height));
+  const useOffscreen = typeof OffscreenCanvas === 'function';
+  const canvas = useOffscreen ? new OffscreenCanvas(w, h) : document.createElement('canvas');
+  if (!useOffscreen) { canvas.width = w; canvas.height = h; }
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+  await page.render({ canvasContext: ctx, viewport, intent: 'print' }).promise;
+  const longEdge = Math.max(w, h, 1);
+  const thumbScale = Math.min(1, 160 / longEdge);
+  const tw = Math.max(1, Math.round(w * thumbScale));
+  const th = Math.max(1, Math.round(h * thumbScale));
+  const thumbCanvas = useOffscreen ? new OffscreenCanvas(tw, th) : document.createElement('canvas');
+  if (!useOffscreen) { thumbCanvas.width = tw; thumbCanvas.height = th; }
+  const thumbCtx = thumbCanvas.getContext('2d', { alpha: false });
+  thumbCtx.fillStyle = '#ffffff';
+  thumbCtx.fillRect(0, 0, tw, th);
+  thumbCtx.drawImage(canvas, 0, 0, tw, th);
+  const toJpegBlob = (c, q) =>
+    typeof c.convertToBlob === 'function'
+      ? c.convertToBlob({ type: 'image/jpeg', quality: q })
+      : new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('toBlob failed'))), 'image/jpeg', q));
+  const [mainBlob, thumbBlob] = await Promise.all([
+    toJpegBlob(canvas, quality),
+    toJpegBlob(thumbCanvas, 0.74),
+  ]);
+  canvas.width = 0; canvas.height = 0;
+  thumbCanvas.width = 0; thumbCanvas.height = 0;
+  const thumbUrl = URL.createObjectURL(thumbBlob);
+  const bytes = new Uint8Array(await mainBlob.arrayBuffer());
+  return { bytes, width: w, height: h, thumbUrl };
+};
 export const notifySwJobState = (active) => {
+  const isActive = Boolean(active);
+  if (isActive) {
+    acquireBgWorkLock();
+  } else {
+    releaseBgWorkLock();
+  }
   try {
     const sw = globalThis.navigator?.serviceWorker;
     if (!sw) return;
     if (sw.controller) {
-      sw.controller.postMessage({ type: 'PDF_STUDIO_JOB_STATE', active: Boolean(active) });
+      sw.controller.postMessage({ type: 'PDF_STUDIO_JOB_STATE', active: isActive });
     }
-    if (active && sw.ready) {
+    if (isActive && sw.ready) {
       sw.ready.then(reg => {
         if (reg && reg.sync && typeof reg.sync.register === 'function') {
           reg.sync.register('pdf-studio-resume-jobs').catch(() => {});
@@ -49,8 +107,102 @@ extern "C" {
     pub(super) fn is_cross_origin_isolated() -> bool;
     #[wasm_bindgen(js_name = hardwareConcurrency)]
     pub(super) fn hardware_concurrency() -> u32;
+    #[wasm_bindgen(js_name = renderPdfPageForImportJs)]
+    pub(super) fn render_pdf_page_for_import_js(page: &JsValue, viewport: &JsValue, quality: f64) -> Promise;
     #[wasm_bindgen(js_name = notifySwJobState)]
     pub(crate) fn notify_sw_job_state(active: bool);
+}
+      } else {
+        if (bgJobLockRelease) {
+          const release = bgJobLockRelease;
+          bgJobLockRelease = null;
+          release();
+        }
+      }
+    }
+    const sw = globalThis.navigator?.serviceWorker;
+    if (!sw) return;
+    if (sw.controller) {
+      sw.controller.postMessage({ type: 'PDF_STUDIO_JOB_STATE', active: Boolean(active) });
+    }
+    if (active && sw.ready) {
+      sw.ready.then(reg => {
+        if (reg && reg.sync && typeof reg.sync.register === 'function') {
+          reg.sync.register('pdf-studio-resume-jobs').catch(() => {});
+        }
+      }).catch(() => {});
+    }
+  } catch {}
+};
+export const renderPdfPageForImportJs = async (page, vp, quality) => {
+  const w = Math.max(1, Math.floor(Number(vp.width) || 1));
+  const h = Math.max(1, Math.floor(Number(vp.height) || 1));
+  const useOffscreen = typeof OffscreenCanvas === 'function';
+  const makeCanvas = (cw, ch) => {
+    if (useOffscreen) {
+      try {
+        const c = new OffscreenCanvas(cw, ch);
+        const ctx = c.getContext('2d', { alpha: false });
+        if (ctx) return { canvas: c, ctx, offscreen: true };
+      } catch {}
+    }
+    const c = document.createElement('canvas');
+    c.width = cw;
+    c.height = ch;
+    const ctx = c.getContext('2d', { alpha: false });
+    return { canvas: c, ctx, offscreen: false };
+  };
+  const toJpegBlob = (entry, q) => {
+    if (entry.offscreen && typeof entry.canvas.convertToBlob === 'function') {
+      return entry.canvas.convertToBlob({ type: 'image/jpeg', quality: q });
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        entry.canvas.toBlob(b => (b ? resolve(b) : reject(new Error('toBlob returned null'))), 'image/jpeg', q);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  };
+  const releaseCanvas = (entry) => {
+    try { entry.canvas.width = 0; entry.canvas.height = 0; } catch {}
+  };
+  const main = makeCanvas(w, h);
+  main.ctx.fillStyle = '#ffffff';
+  main.ctx.fillRect(0, 0, w, h);
+  await page.render({ canvasContext: main.ctx, viewport: vp, intent: 'print' }).promise;
+
+  const longEdge = Math.max(w, h, 1);
+  const thumbScale = Math.min(1, 160 / longEdge);
+  const tw = Math.max(1, Math.round(w * thumbScale));
+  const th = Math.max(1, Math.round(h * thumbScale));
+  const thumb = makeCanvas(tw, th);
+  thumb.ctx.fillStyle = '#ffffff';
+  thumb.ctx.fillRect(0, 0, tw, th);
+  thumb.ctx.drawImage(main.canvas, 0, 0, tw, th);
+
+  const [mainBlob, thumbBlob] = await Promise.all([
+    toJpegBlob(main, quality),
+    toJpegBlob(thumb, 0.74),
+  ]);
+  releaseCanvas(main);
+  releaseCanvas(thumb);
+  return [mainBlob, thumbBlob, w, h];
+};
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = importBrowserModule)]
+    pub(super) fn import_module(url: &str) -> Promise;
+    #[wasm_bindgen(js_name = yieldToMain)]
+    fn yield_to_main_promise() -> Promise;
+    #[wasm_bindgen(js_name = isCrossOriginIsolated)]
+    pub(super) fn is_cross_origin_isolated() -> bool;
+    #[wasm_bindgen(js_name = hardwareConcurrency)]
+    pub(super) fn hardware_concurrency() -> u32;
+    #[wasm_bindgen(js_name = notifySwJobState)]
+    pub(crate) fn notify_sw_job_state(active: bool);
+    #[wasm_bindgen(js_name = renderPdfPageForImportJs)]
+    pub(super) fn render_pdf_page_for_import_js(page: &JsValue, vp: &JsValue, quality: f64) -> Promise;
 }
 
 pub(crate) async fn yield_to_main() {

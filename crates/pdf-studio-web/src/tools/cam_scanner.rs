@@ -693,14 +693,17 @@ async fn yield_browser_paint() {
     crate::browser::yield_to_main().await;
 }
 
-/// Yields to the browser via `MessageChannel` (not throttled to 1000ms in background tabs):
-/// every ~16ms while visible for smooth 60fps UI interaction, and every ~80ms when hidden
-/// so large multi-page imports/exports finish quickly in the background.
-async fn maybe_yield_browser_paint(last_yield_ms: &mut u64) {
-    let hidden = web_sys::window()
+fn is_tab_hidden() -> bool {
+    web_sys::window()
         .and_then(|w| w.document())
-        .is_some_and(|d| d.hidden());
-    let interval_ms = if hidden { 80 } else { 16 };
+        .is_some_and(|d| d.hidden())
+}
+
+/// Yields to the browser via `MessageChannel` (not throttled to 1000ms in background tabs):
+/// every ~16ms while visible for smooth 60fps UI interaction, and every ~250ms when hidden
+/// so background-tab imports/exports run at full unthrottled speed.
+async fn maybe_yield_browser_paint(last_yield_ms: &mut u64) {
+    let interval_ms = if is_tab_hidden() { 250 } else { 16 };
     let now = now_ms();
     if now.saturating_sub(*last_yield_ms) >= interval_ms {
         yield_browser_paint().await;
@@ -2382,18 +2385,21 @@ pub fn CamScanner(
                             num as usize,
                         );
                         for p in 1..=num {
+                            let hidden = is_tab_hidden();
                             let pct = 10 + (((p as usize) * 84) / (num as usize).max(1)) as u8;
                             let now = now_ms();
-                            if p == 1 || p == num || now.saturating_sub(last_ui_update) >= 100 {
+                            if p == 1 || p == num || (!hidden && now.saturating_sub(last_ui_update) >= 100) || (hidden && p % 4 == 0) {
                                 last_ui_update = now;
                                 page_bg_job.update(p as usize);
-                                let _ = progress.try_set(Some(ProgressBubbleState {
-                                    kind_import: true,
-                                    format_label: "PDF".to_string(),
-                                    message: format!("Importing PDF page {p} of {num}…"),
-                                    percent: pct.min(96),
-                                    done: false,
-                                }));
+                                if !hidden || p == 1 || p == num {
+                                    let _ = progress.try_set(Some(ProgressBubbleState {
+                                        kind_import: true,
+                                        format_label: "PDF".to_string(),
+                                        message: format!("Importing PDF page {p} of {num}…"),
+                                        percent: pct.min(96),
+                                        done: false,
+                                    }));
+                                }
                             }
                             maybe_yield_browser_paint(&mut last_yield).await;
                             if let Ok((jpg, w, h, thumb_url)) = render_pdf_page_for_import(
@@ -2417,13 +2423,16 @@ pub fn CamScanner(
                                 {
                                     pending_batch.push(item);
                                     added_count += 1;
-                                    if added_count == 1 || pending_batch.len() >= batch_size {
+                                    let flush_limit = if hidden { batch_size * 3 } else { batch_size };
+                                    if added_count == 1 || pending_batch.len() >= flush_limit {
                                         if !flush_batch(&mut pending_batch) {
                                             aborted_unmounted = true;
                                             break;
                                         }
-                                        yield_browser_paint().await;
-                                        last_yield = now_ms();
+                                        if !hidden {
+                                            yield_browser_paint().await;
+                                            last_yield = now_ms();
+                                        }
                                     }
                                 }
                             }
