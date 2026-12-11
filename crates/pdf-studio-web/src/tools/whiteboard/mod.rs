@@ -33,6 +33,7 @@ use sidebar::NotebookSidebar;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlInputElement};
@@ -247,7 +248,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
 
     // Persist locally and enqueue cloud sync when signed in
-    let persist_notebook: Rc<dyn Fn(&NotebookWorkspace)> = Rc::new(move |nb: &NotebookWorkspace| {
+    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
+        Arc::new(move |nb: &NotebookWorkspace| {
         save_local_notebook(nb);
         if let Some(u) = auth.user.try_get_untracked().flatten() {
             let tombs = page_tombstones.get_value();
