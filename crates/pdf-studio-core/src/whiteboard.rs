@@ -260,9 +260,43 @@ impl WhiteboardElement {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NotebookFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl NotebookFolder {
+    pub fn new(id: String, name: String, parent_id: Option<String>, order: i64, now: u64) -> Self {
+        Self {
+            id,
+            name,
+            parent_id,
+            collapsed: false,
+            order,
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhiteboardPage {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
+    pub background_color: Option<String>,
     #[serde(default)]
     pub camera: CameraState,
     #[serde(default = "default_grid_enabled")]
@@ -292,6 +326,9 @@ impl WhiteboardPage {
         Self {
             id,
             name,
+            folder_id: None,
+            order: 0,
+            background_color: None,
             camera: CameraState::default(),
             grid_enabled: true,
             snap_to_grid: false,
@@ -309,9 +346,15 @@ pub struct NotebookWorkspace {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
+    pub folders: Vec<NotebookFolder>,
+    #[serde(default)]
     pub pages: Vec<WhiteboardPage>,
     #[serde(default)]
     pub active_page_id: Option<String>,
+    #[serde(default)]
+    pub view_mode: bool,
+    #[serde(default)]
+    pub zen_mode: bool,
     #[serde(default)]
     pub updated_at: u64,
     /// Reserved bag for future custom add-on metadata without breaking schema compatibility.
@@ -325,11 +368,14 @@ fn default_schema_version() -> u32 {
 
 impl NotebookWorkspace {
     pub fn fresh(now: u64) -> Self {
-        let first = WhiteboardPage::new("page_1".to_string(), "Page 1".to_string(), now);
+        let first = WhiteboardPage::new("page_1".to_string(), "Untitled Canvas".to_string(), now);
         Self {
             schema_version: WHITEBOARD_SCHEMA_VERSION,
+            folders: Vec::new(),
             active_page_id: Some(first.id.clone()),
             pages: vec![first],
+            view_mode: false,
+            zen_mode: false,
             updated_at: now,
             extensions: BTreeMap::new(),
         }
@@ -420,6 +466,40 @@ pub fn merge_notebooks(
         })
         .or_else(|| pages.first().map(|p| p.id.clone()));
 
+    let mut folder_map: HashMap<String, NotebookFolder> = HashMap::new();
+    let mut folder_order: Vec<String> = Vec::new();
+    for f in &local.folders {
+        if tombstones.get(&f.id).copied().unwrap_or(0) > f.updated_at {
+            continue;
+        }
+        folder_order.push(f.id.clone());
+        folder_map.insert(f.id.clone(), f.clone());
+    }
+    for f in &cloud.folders {
+        if tombstones.get(&f.id).copied().unwrap_or(0) > f.updated_at {
+            continue;
+        }
+        match folder_map.get(&f.id) {
+            Some(existing) if existing.updated_at >= f.updated_at => {}
+            Some(_) => {
+                folder_map.insert(f.id.clone(), f.clone());
+            }
+            None => {
+                folder_order.push(f.id.clone());
+                folder_map.insert(f.id.clone(), f.clone());
+            }
+        }
+    }
+    let mut seen_folders = HashSet::new();
+    let mut folders = Vec::new();
+    for id in folder_order {
+        if seen_folders.insert(id.clone()) {
+            if let Some(f) = folder_map.remove(&id) {
+                folders.push(f);
+            }
+        }
+    }
+
     let mut extensions = cloud.extensions.clone();
     for (k, v) in &local.extensions {
         extensions.insert(k.clone(), v.clone());
@@ -427,8 +507,11 @@ pub fn merge_notebooks(
 
     NotebookWorkspace {
         schema_version: WHITEBOARD_SCHEMA_VERSION,
+        folders,
         pages,
         active_page_id,
+        view_mode: local.view_mode,
+        zen_mode: local.zen_mode,
         updated_at: local.updated_at.max(cloud.updated_at),
         extensions,
     }
@@ -574,6 +657,7 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
         "source": "pdf-studio-whiteboard",
         "elements": elements,
         "appState": {
+            "viewBackgroundColor": page.background_color.as_deref().unwrap_or("#ffffff"),
             "gridSize": if page.grid_enabled { Some(page.grid_size) } else { None },
             "scrollX": page.camera.x,
             "scrollY": page.camera.y,
@@ -625,6 +709,11 @@ pub fn import_notebook_or_excalidraw_json(
     {
         let mut page = WhiteboardPage::new("page_import".to_string(), "Imported Scene".to_string(), now);
         if let Some(app_state) = val.get("appState") {
+            if let Some(bg) = app_state.get("viewBackgroundColor").and_then(|v| v.as_str()) {
+                if !bg.is_empty() && bg != "#ffffff" {
+                    page.background_color = Some(bg.to_string());
+                }
+            }
             if let Some(sx) = app_state.get("scrollX").and_then(|v| v.as_f64()) {
                 page.camera.x = sx;
             }
@@ -834,8 +923,11 @@ pub fn import_notebook_or_excalidraw_json(
 
         return Ok(NotebookWorkspace {
             schema_version: WHITEBOARD_SCHEMA_VERSION,
+            folders: Vec::new(),
             active_page_id: Some(page.id.clone()),
             pages: vec![page],
+            view_mode: false,
+            zen_mode: false,
             updated_at: now,
             extensions: BTreeMap::new(),
         });

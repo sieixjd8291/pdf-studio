@@ -85,8 +85,17 @@ pub fn render_page_to_canvas(
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
 
-    // Background fill synced with PDF Studio theme
-    let bg = if overlay.is_dark { "#121212" } else { "#fafaf9" };
+    // Background fill synced with PDF Studio theme or per-canvas background override
+    let bg = match (page.background_color.as_deref(), overlay.is_dark) {
+        (Some(c), false) if !c.is_empty() => c,
+        (Some("#ffffff" | "#f8f9fa"), true) => "#121212",
+        (Some("#f5faff"), true) => "#101720",
+        (Some("#fffce8"), true) => "#1c1a12",
+        (Some("#fdf8f6"), true) => "#1c1515",
+        (Some(c), true) if !c.is_empty() => c,
+        (_, true) => "#121212",
+        (_, false) => "#fafaf9",
+    };
     ctx.set_fill_style_str(bg);
     ctx.fill_rect(0.0, 0.0, css_w, css_h);
 
@@ -446,21 +455,8 @@ fn draw_element(
                 draw_arrowhead(ctx, *end_head, p_last.0, p_last.1, end_angle, head_size, &stroke);
             }
         }
-        ElementKind::Freehand { points, .. } => {
-            if points.len() >= 2 {
-                ctx.begin_path();
-                ctx.move_to(el.x + points[0][0], el.y + points[0][1]);
-                for i in 1..points.len() - 1 {
-                    let cx_p = el.x + points[i][0];
-                    let cy_p = el.y + points[i][1];
-                    let nx = el.x + (points[i][0] + points[i + 1][0]) * 0.5;
-                    let ny = el.y + (points[i][1] + points[i + 1][1]) * 0.5;
-                    ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
-                }
-                let last = points[points.len() - 1];
-                ctx.line_to(el.x + last[0], el.y + last[1]);
-                ctx.stroke();
-            }
+        ElementKind::Freehand { points, pressures } => {
+            draw_smooth_freehand(ctx, el, points, pressures, &stroke);
         }
         ElementKind::Text {
             text,
@@ -572,6 +568,126 @@ pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
             cache.borrow_mut().insert(data_url.to_string(), img);
         });
     }
+}
+
+fn draw_smooth_freehand(
+    ctx: &CanvasRenderingContext2d,
+    el: &WhiteboardElement,
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    stroke_color: &str,
+) {
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    let base_w = el.style.stroke_width.max(1.0);
+    if n == 1 {
+        ctx.begin_path();
+        let _ = ctx.arc(
+            el.x + points[0][0],
+            el.y + points[0][1],
+            base_w * 0.55,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.set_fill_style_str(stroke_color);
+        ctx.fill();
+        return;
+    }
+
+    // Use smooth quadratic curve stroke for dashed/dotted styles or 2-point strokes
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 {
+        ctx.begin_path();
+        ctx.move_to(el.x + points[0][0], el.y + points[0][1]);
+        for i in 1..n - 1 {
+            let cx_p = el.x + points[i][0];
+            let cy_p = el.y + points[i][1];
+            let nx = el.x + (points[i][0] + points[i + 1][0]) * 0.5;
+            let ny = el.y + (points[i][1] + points[i + 1][1]) * 0.5;
+            ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
+        }
+        let last = points[n - 1];
+        ctx.line_to(el.x + last[0], el.y + last[1]);
+        ctx.stroke();
+        return;
+    }
+
+    // Variable-width pressure/velocity ribbon outline (Excalidraw perfect-freehand style)
+    let mut left_pts: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut right_pts: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut prev_r = base_w * 0.5;
+
+    for i in 0..n {
+        let px = el.x + points[i][0];
+        let py = el.y + points[i][1];
+        let (tx, ty) = if i == 0 {
+            (points[1][0] - points[0][0], points[1][1] - points[0][1])
+        } else if i == n - 1 {
+            (
+                points[n - 1][0] - points[n - 2][0],
+                points[n - 1][1] - points[n - 2][1],
+            )
+        } else {
+            (
+                points[i + 1][0] - points[i - 1][0],
+                points[i + 1][1] - points[i - 1][1],
+            )
+        };
+        let len = tx.hypot(ty).max(1e-4);
+        let nx = -ty / len;
+        let ny = tx / len;
+
+        let raw_p = pressures.get(i).copied().unwrap_or(0.5);
+        let p = if raw_p > 0.01 {
+            raw_p.clamp(0.15, 1.0)
+        } else {
+            0.5
+        };
+        // Gentle start/end taper
+        let taper = if i == 0 || i == n - 1 {
+            0.55
+        } else if i == 1 || i == n - 2 {
+            0.82
+        } else {
+            1.0
+        };
+        let target_r = (base_w * (0.38 + p * 0.82) * taper).max(0.45);
+        let r = prev_r * 0.45 + target_r * 0.55;
+        prev_r = r;
+
+        left_pts.push((px + nx * r, py + ny * r));
+        right_pts.push((px - nx * r, py - ny * r));
+    }
+
+    ctx.begin_path();
+    ctx.move_to(left_pts[0].0, left_pts[0].1);
+    for i in 1..left_pts.len() - 1 {
+        let mx = (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
+        let my = (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
+        ctx.quadratic_curve_to(left_pts[i].0, left_pts[i].1, mx, my);
+    }
+    let l_last = left_pts[left_pts.len() - 1];
+    ctx.line_to(l_last.0, l_last.1);
+
+    // Rounded end cap
+    let end_p = (el.x + points[n - 1][0], el.y + points[n - 1][1]);
+    let r_last = right_pts[right_pts.len() - 1];
+    ctx.quadratic_curve_to(end_p.0, end_p.1, r_last.0, r_last.1);
+
+    for i in (1..right_pts.len() - 1).rev() {
+        let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
+        let my = (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
+        ctx.quadratic_curve_to(right_pts[i].0, right_pts[i].1, mx, my);
+    }
+    let r_first = right_pts[0];
+    ctx.line_to(r_first.0, r_first.1);
+    let start_p = (el.x + points[0][0], el.y + points[0][1]);
+    ctx.quadratic_curve_to(start_p.0, start_p.1, left_pts[0].0, left_pts[0].1);
+    ctx.close_path();
+
+    ctx.set_fill_style_str(stroke_color);
+    ctx.fill();
 }
 
 fn draw_shape_fill<F: Fn()>(
