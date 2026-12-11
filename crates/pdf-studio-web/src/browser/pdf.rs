@@ -264,6 +264,16 @@ pub(in crate::pdf_interop) async fn open_document(bytes: &[u8]) -> Result<Opened
     open(bytes).await.map_err(message)
 }
 
+pub(in crate::pdf_interop) async fn cleanup_document(handle: u32) {
+    let Ok(doc) = document(handle) else {
+        return;
+    };
+    let _ = async {
+        resolve(method(&doc, "cleanup")?.call0(&doc)?).await
+    }
+    .await;
+}
+
 pub(in crate::pdf_interop) fn close_document(handle: u32) {
     RENDER_CACHE.with(|cache| cache.borrow_mut().clear_handle(handle));
     let url = DOCUMENT_URLS.with(|urls| urls.borrow_mut().remove(&handle));
@@ -459,13 +469,17 @@ pub(in crate::pdf_interop) async fn render_jpeg_for_import(
             });
 
             let main_blob = JsFuture::from(main_promise).await?.dyn_into::<Blob>()?;
+            drop(canvas);
             let thumb_blob = JsFuture::from(thumb_promise).await?.dyn_into::<Blob>()?;
             drop(thumb_canvas);
-            drop(canvas);
 
             let thumb_url = web_sys::Url::create_object_url_with_blob(&thumb_blob).unwrap_or_default();
+            drop(thumb_blob);
             let data = JsFuture::from(main_blob.array_buffer()).await?;
-            Ok((Uint8Array::new(&data).to_vec(), w, h, thumb_url))
+            drop(main_blob);
+            let bytes = Uint8Array::new(&data).to_vec();
+            drop(data);
+            Ok((bytes, w, h, thumb_url))
         }
         .await;
         cleanup_page(&page);
