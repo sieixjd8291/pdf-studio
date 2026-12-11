@@ -2770,7 +2770,7 @@ fn detect_document_quad(
         .unwrap_or(selected);
     let mut full_quad = regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed);
     if !preserves_content(&full_quad) {
-        return camera_fallback();
+        return general_fallback();
     }
     if gutter.is_none() {
         if let Some(trimmed) = trim_partial_adjacent_page(&full_quad, &field)
@@ -2790,7 +2790,7 @@ fn detect_document_quad(
                 confident: true,
             };
         }
-        return camera_fallback();
+        return general_fallback();
     }
 
     let wf = ww as f32;
