@@ -824,25 +824,21 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
 
-                // 3. PDF documents: progressive zero-lag import (page 1 immediate, remaining pages yielded)
+                // 3. PDF documents: instant page-count + bounded on-demand page rendering (zero WASM OOM / localStorage bloat)
                 if mime == "application/pdf" || lower.ends_with(".pdf") {
-                    let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
-                        return;
-                    };
-                    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
-                    match crate::pdf_interop::open_pdf_document(&bytes).await {
-                        Ok(info) => {
-                            let count = info.num_pages.min(16);
+                    match crate::pdf_interop::open_raster_pdf_file_document(&file).await {
+                        Ok((handle, num_pages)) => {
+                            let total_pages = (num_pages as usize).max(1);
                             let Ok(first_jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                info.handle,
+                                handle,
                                 1,
-                                1.2,
-                                1100,
-                                0.80,
+                                1.15,
+                                960,
+                                0.76,
                             )
                             .await
                             else {
-                                crate::pdf_interop::close_pdf_document(info.handle);
+                                crate::pdf_interop::close_pdf_document(handle);
                                 toast.error("Could not render PDF pages.");
                                 return;
                             };
@@ -854,6 +850,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             push_history();
                             let ts = now_ms();
                             let eid = next_uid("pdfdoc");
+                            renderer::cache_pdf_page_url(&eid, 0, first_url.clone());
+                            if total_pages > 1 {
+                                renderer::register_live_pdf_handle(&eid, handle);
+                            } else {
+                                crate::pdf_interop::close_pdf_document(handle);
+                            }
                             let mut updated_nb = None;
                             let _ = notebook.try_update(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
@@ -874,6 +876,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             filename: name.clone(),
                                             pages: vec![first_url.clone()],
                                             current_page: 0,
+                                            total_pages,
                                             natural_width: 612,
                                             natural_height: 792,
                                         },
@@ -898,26 +901,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                 persist_inner(&nb);
                             }
                             toast.success(format!(
-                                "Imported PDF ({count} page{}).",
-                                if count == 1 { "" } else { "s" }
+                                "Imported PDF ({total_pages} page{}).",
+                                if total_pages == 1 { "" } else { "s" }
                             ));
-                            if count > 1 {
-                                let handle = info.handle;
-                                for page_num in 2..=count {
-                                    // Yield to the event loop between pages so canvas stays 60fps responsive
-                                    let yield_promise = js_sys::Promise::new(&mut |resolve, _| {
-                                        if let Some(w) = web_sys::window() {
-                                            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
-                                        } else {
-                                            let _ = resolve.call0(&JsValue::NULL);
-                                        }
-                                    });
-                                    let _ = JsFuture::from(yield_promise).await;
+                            // Lightweight prefetch of page 2 only (in-memory cache; never bloats signal/localStorage)
+                            if total_pages > 1 {
+                                let prefetch_eid = eid.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    crate::pdf_interop::yield_to_ui().await;
+                                    if renderer::get_cached_pdf_page_url(&prefetch_eid, 1).is_some() {
+                                        return;
+                                    }
                                     if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                         handle,
-                                        page_num,
-                                        1.1,
-                                        1024,
+                                        2,
+                                        1.15,
+                                        960,
                                         0.76,
                                     )
                                     .await
@@ -927,23 +926,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                             &jpg,
                                         );
                                         let url = format!("data:image/jpeg;base64,{b64}");
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                if let Some(el) = p.elements.iter_mut().find(|e| e.id == eid) {
-                                                    if let ElementKind::PdfDocument { pages, .. } = &mut el.kind {
-                                                        pages.push(url);
-                                                    }
-                                                }
-                                            }
-                                        });
+                                        renderer::cache_pdf_page_url(&prefetch_eid, 1, url);
                                     }
-                                }
-                                crate::pdf_interop::close_pdf_document(handle);
-                                if let Some(nb) = notebook.try_get_untracked() {
-                                    persist_inner(&nb);
-                                }
-                            } else {
-                                crate::pdf_interop::close_pdf_document(info.handle);
+                                });
                             }
                         }
                         Err(e) => toast.error(format!("PDF import failed: {e}")),
@@ -2224,22 +2209,23 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
                     // Direct canvas header click for interactive PdfDocument prev/next page navigation
-                    if let ElementKind::PdfDocument { pages, current_page, .. } = &hit.kind {
+                    if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &hit.kind {
                         let (_, y1, x2, y2) = hit.bounds();
                         let header_h = 30.0_f64.min((y2 - y1) * 0.2);
-                        if !pages.is_empty()
+                        let total = (*total_pages).max(pages.len()).max(1);
+                        if total > 1
                             && raw_wy >= y1
                             && raw_wy <= y1 + header_h
                             && raw_wx >= x2 - 96.0
                         {
-                            let total = pages.len();
                             let delta: isize = if raw_wx < x2 - 48.0 { -1 } else { 1 };
                             let next_pg = ((*current_page as isize + delta)
                                 .clamp(0, total.saturating_sub(1) as isize))
                                 as usize;
                             if next_pg != *current_page {
                                 let target_id = hit.id.clone();
-                                let preload_url = pages.get(next_pg).cloned();
+                                let preload_url = renderer::get_cached_pdf_page_url(&target_id, next_pg)
+                                    .or_else(|| pages.get(next_pg).filter(|s| !s.is_empty()).cloned());
                                 let mut updated_nb = None;
                                 let _ = notebook.try_update(|nb_mut| {
                                     if let Some(p) = nb_mut.active_page_mut() {
@@ -2257,6 +2243,52 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if let Some(u) = preload_url {
                                     preload_whiteboard_image(&u, move || {
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                    });
+                                } else if let Some(handle) = renderer::get_live_pdf_handle(&target_id) {
+                                    let render_eid = target_id.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                            handle,
+                                            (next_pg + 1) as u32,
+                                            1.15,
+                                            960,
+                                            0.76,
+                                        )
+                                        .await
+                                        {
+                                            let b64 = base64::Engine::encode(
+                                                &base64::engine::general_purpose::STANDARD,
+                                                &jpg,
+                                            );
+                                            let url = format!("data:image/jpeg;base64,{b64}");
+                                            renderer::cache_pdf_page_url(&render_eid, next_pg, url.clone());
+                                            preload_whiteboard_image(&url, move || {
+                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                            });
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        }
+                                        let prefetch_pg = next_pg + 1;
+                                        if prefetch_pg < total
+                                            && renderer::get_cached_pdf_page_url(&render_eid, prefetch_pg).is_none()
+                                        {
+                                            crate::pdf_interop::yield_to_ui().await;
+                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle,
+                                                (prefetch_pg + 1) as u32,
+                                                1.15,
+                                                960,
+                                                0.76,
+                                            )
+                                            .await
+                                            {
+                                                let b64 = base64::Engine::encode(
+                                                    &base64::engine::general_purpose::STANDARD,
+                                                    &jpg,
+                                                );
+                                                let url = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&render_eid, prefetch_pg, url);
+                                            }
+                                        }
                                     });
                                 }
                                 let mut sel_only = HashSet::new();
@@ -4645,6 +4677,360 @@ pub fn WhiteboardView() -> impl IntoView {
                     <div class="wb-ctx-toast" role="status" aria-live="polite">{msg}</div>
                 })}
 
+                // Floating PDF Card Action Bar (visible above selected PdfDocument)
+                {move || {
+                    if editing_text.get().is_some() {
+                        return None;
+                    }
+                    let sel = selected_ids.get();
+                    if sel.len() != 1 {
+                        return None;
+                    }
+                    let nb_now = notebook.get();
+                    if nb_now.view_mode {
+                        return None;
+                    }
+                    let page = nb_now.active_page()?;
+                    let el = page.elements.iter().find(|e| sel.contains(&e.id))?;
+                    let ElementKind::PdfDocument {
+                        pages,
+                        current_page,
+                        total_pages,
+                        natural_width,
+                        natural_height,
+                        ..
+                    } = &el.kind
+                    else {
+                        return None;
+                    };
+                    let total = (*total_pages).max(pages.len()).max(1);
+                    let cur = (*current_page).min(total.saturating_sub(1));
+                    let (sx, sy) = world_to_screen(&page.camera, el.x, el.y);
+                    let bar_left = sx.max(12.0);
+                    let bar_top = (sy - 44.0).max(12.0);
+                    let pdf_id = el.id.clone();
+                    let src_x = el.x;
+                    let src_y = el.y;
+                    let src_w = el.width;
+                    let src_h = el.height;
+                    let nat_w = *natural_width;
+                    let nat_h = *natural_height;
+                    let pages_snap = pages.clone();
+
+                    let id_prev = pdf_id.clone();
+                    let id_next = pdf_id.clone();
+                    let id_ext_one = pdf_id.clone();
+                    let id_ext_all = pdf_id.clone();
+                    let pages_prev = pages_snap.clone();
+                    let pages_next = pages_snap.clone();
+                    let pages_one = pages_snap.clone();
+                    let pages_all = pages_snap;
+                    let p_bar_prev = persist_notebook.clone();
+                    let p_bar_next = persist_notebook.clone();
+                    let p_bar_one = persist_notebook.clone();
+                    let p_bar_all = persist_notebook.clone();
+
+                    Some(view! {
+                        <div
+                            class="wb-pdf-float-bar"
+                            style=format!(
+                                "position:absolute;left:{bar_left:.1}px;top:{bar_top:.1}px;z-index:40;display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:10px;background:var(--surface, #ffffff);border:1px solid var(--border, #e2e8f0);box-shadow:0 4px 14px rgba(15,23,42,0.12);font-size:12px;"
+                            )
+                            on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                        >
+                            <button
+                                type="button"
+                                class="wb-seg-btn"
+                                style="padding:2px 7px;min-width:24px;"
+                                title="Previous PDF page"
+                                disabled=move || cur == 0
+                                on:click=move |_| {
+                                    if cur == 0 {
+                                        return;
+                                    }
+                                    let target_pg = cur - 1;
+                                    let mut out = None;
+                                    let _ = notebook.try_update(|nb_m| {
+                                        if let Some(p) = nb_m.active_page_mut() {
+                                            if let Some(e) = p.elements.iter_mut().find(|e| e.id == id_prev) {
+                                                if let ElementKind::PdfDocument { current_page: ref mut cp, .. } = e.kind {
+                                                    *cp = target_pg;
+                                                    e.updated_at = now_ms();
+                                                }
+                                            }
+                                            out = Some(nb_m.clone());
+                                        }
+                                    });
+                                    if let Some(u) = renderer::get_cached_pdf_page_url(&id_prev, target_pg)
+                                        .or_else(|| pages_prev.get(target_pg).filter(|s| !s.is_empty()).cloned())
+                                    {
+                                        preload_whiteboard_image(&u, move || {
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        });
+                                    } else if let Some(handle) = renderer::get_live_pdf_handle(&id_prev) {
+                                        let eid = id_prev.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                            ).await {
+                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                let url = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&eid, target_pg, url.clone());
+                                                preload_whiteboard_image(&url, move || {
+                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                });
+                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                            }
+                                        });
+                                    }
+                                    if let Some(saved) = out {
+                                        p_bar_prev(&saved);
+                                    }
+                                }
+                            >"‹"</button>
+                            <span style="font-weight:600;min-width:44px;text-align:center;user-select:none;">
+                                {format!("{} / {total}", cur + 1)}
+                            </span>
+                            <button
+                                type="button"
+                                class="wb-seg-btn"
+                                style="padding:2px 7px;min-width:24px;"
+                                title="Next PDF page"
+                                disabled=move || cur + 1 >= total
+                                on:click=move |_| {
+                                    if cur + 1 >= total {
+                                        return;
+                                    }
+                                    let target_pg = cur + 1;
+                                    let mut out = None;
+                                    let _ = notebook.try_update(|nb_m| {
+                                        if let Some(p) = nb_m.active_page_mut() {
+                                            if let Some(e) = p.elements.iter_mut().find(|e| e.id == id_next) {
+                                                if let ElementKind::PdfDocument { current_page: ref mut cp, .. } = e.kind {
+                                                    *cp = target_pg;
+                                                    e.updated_at = now_ms();
+                                                }
+                                            }
+                                            out = Some(nb_m.clone());
+                                        }
+                                    });
+                                    if let Some(u) = renderer::get_cached_pdf_page_url(&id_next, target_pg)
+                                        .or_else(|| pages_next.get(target_pg).filter(|s| !s.is_empty()).cloned())
+                                    {
+                                        preload_whiteboard_image(&u, move || {
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        });
+                                    } else if let Some(handle) = renderer::get_live_pdf_handle(&id_next) {
+                                        let eid = id_next.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                            ).await {
+                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                let url = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&eid, target_pg, url.clone());
+                                                preload_whiteboard_image(&url, move || {
+                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                });
+                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                            }
+                                        });
+                                    }
+                                    if let Some(saved) = out {
+                                        p_bar_next(&saved);
+                                    }
+                                }
+                            >"›"</button>
+                            <span style="width:1px;height:16px;background:var(--border, #e2e8f0);" />
+                            <button
+                                type="button"
+                                class="wb-seg-btn"
+                                style="padding:3px 8px;font-weight:500;"
+                                title="Extract current PDF page onto canvas"
+                                on:click=move |_| {
+                                    let eid = id_ext_one.clone();
+                                    let pages_fallback = pages_one.clone();
+                                    let persist_fn = p_bar_one.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        let cached = renderer::get_cached_pdf_page_url(&eid, cur)
+                                            .or_else(|| pages_fallback.get(cur).filter(|s| !s.is_empty()).cloned());
+                                        let url = if let Some(u) = cached {
+                                            Some(u)
+                                        } else if let Some(handle) = renderer::get_live_pdf_handle(&eid) {
+                                            crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle, (cur + 1) as u32, 1.1, 900, 0.74,
+                                            ).await.ok().map(|jpg| {
+                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                let u = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&eid, cur, u.clone());
+                                                u
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let Some(page_url) = url else {
+                                            toast.error("Re-import PDF to extract uncached pages.");
+                                            return;
+                                        };
+                                        push_history();
+                                        let mut out = None;
+                                        let mut new_id = None;
+                                        let _ = notebook.try_update(|nb_m| {
+                                            if let Some(p) = nb_m.active_page_mut() {
+                                                let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                let ts = now_ms();
+                                                let nid = next_uid("pdfpg");
+                                                new_id = Some(nid.clone());
+                                                p.elements.push(WhiteboardElement {
+                                                    id: nid,
+                                                    x: src_x + src_w + 28.0,
+                                                    y: src_y,
+                                                    width: src_w,
+                                                    height: (src_h - 30.0).max(160.0),
+                                                    angle: 0.0,
+                                                    seed: (ts as u32).max(1),
+                                                    style: ElementStyle::default(),
+                                                    kind: ElementKind::Image {
+                                                        data_url: page_url.clone(),
+                                                        natural_width: nat_w,
+                                                        natural_height: nat_h,
+                                                    },
+                                                    group_ids: Vec::new(),
+                                                    locked: false,
+                                                    z_index: max_z + 1,
+                                                    updated_at: ts,
+                                                });
+                                                p.updated_at = ts;
+                                                nb_m.updated_at = ts;
+                                                out = Some(nb_m.clone());
+                                            }
+                                        });
+                                        preload_whiteboard_image(&page_url, move || {
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        });
+                                        if let Some(nid) = new_id {
+                                            let mut s = HashSet::new();
+                                            s.insert(nid);
+                                            let _ = selected_ids.try_set(s);
+                                            toast.success(format!("Extracted page {}.", cur + 1));
+                                        }
+                                        if let Some(saved) = out {
+                                            persist_fn(&saved);
+                                        }
+                                    });
+                                }
+                            >"Extract Page"</button>
+                            <button
+                                type="button"
+                                class="wb-seg-btn wb-seg-active"
+                                style="padding:3px 9px;font-weight:600;display:inline-flex;align-items:center;gap:4px;"
+                                title="Extract PDF pages onto canvas in a grid (chunked)"
+                                on:click=move |_| {
+                                    let eid = id_ext_all.clone();
+                                    let pages_fallback = pages_all.clone();
+                                    let persist_fn = p_bar_all.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                        let max_extract = total.min(24);
+                                        push_history();
+                                        let pw = src_w.min(300.0);
+                                        let ph = (src_h - 30.0).clamp(160.0, 390.0);
+                                        let mut extracted = 0usize;
+                                        let mut batch: Vec<WhiteboardElement> = Vec::new();
+                                        let mut batch_urls: Vec<String> = Vec::new();
+                                        let ts_base = now_ms();
+                                        for i in 0..max_extract {
+                                            crate::pdf_interop::yield_to_ui().await;
+                                            let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, i)
+                                                .or_else(|| pages_fallback.get(i).filter(|s| !s.is_empty()).cloned())
+                                            {
+                                                Some(u)
+                                            } else if let Some(handle) = handle_opt {
+                                                crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                    handle, (i + 1) as u32, 0.95, 760, 0.68,
+                                                ).await.ok().map(|jpg| {
+                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                    let u = format!("data:image/jpeg;base64,{b64}");
+                                                    renderer::cache_pdf_page_url(&eid, i, u.clone());
+                                                    u
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(u) = url {
+                                                let col = (extracted % 3) as f64;
+                                                let row = (extracted / 3) as f64;
+                                                batch_urls.push(u.clone());
+                                                batch.push(WhiteboardElement {
+                                                    id: next_uid("pdfpg"),
+                                                    x: src_x + src_w + 32.0 + col * (pw + 24.0),
+                                                    y: src_y + row * (ph + 24.0),
+                                                    width: pw,
+                                                    height: ph,
+                                                    angle: 0.0,
+                                                    seed: (ts_base as u32).wrapping_add(i as u32).max(1),
+                                                    style: ElementStyle::default(),
+                                                    kind: ElementKind::Image {
+                                                        data_url: u,
+                                                        natural_width: nat_w,
+                                                        natural_height: nat_h,
+                                                    },
+                                                    group_ids: Vec::new(),
+                                                    locked: false,
+                                                    z_index: 0,
+                                                    updated_at: ts_base,
+                                                });
+                                                extracted += 1;
+                                            }
+                                            if batch.len() >= 4 || i + 1 == max_extract {
+                                                if !batch.is_empty() {
+                                                    let to_insert = std::mem::take(&mut batch);
+                                                    let urls = std::mem::take(&mut batch_urls);
+                                                    let _ = notebook.try_update(|nb_m| {
+                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                            let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                            for mut el in to_insert {
+                                                                max_z += 1;
+                                                                el.z_index = max_z;
+                                                                p.elements.push(el);
+                                                            }
+                                                            p.updated_at = now_ms();
+                                                            nb_m.updated_at = p.updated_at;
+                                                        }
+                                                    });
+                                                    for u in &urls {
+                                                        preload_whiteboard_image(u, move || {
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if extracted > 0 {
+                                            if let Some(nb_done) = notebook.try_get_untracked() {
+                                                persist_fn(&nb_done);
+                                            }
+                                            if total > max_extract {
+                                                toast.success(format!("Extracted first {extracted} of {total} PDF pages."));
+                                            } else {
+                                                toast.success(format!("Extracted {extracted} PDF pages."));
+                                            }
+                                        } else {
+                                            toast.error("Re-import PDF to extract uncached pages.");
+                                        }
+                                    });
+                                }
+                            >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <rect x="8" y="2" width="12" height="15" rx="2" />
+                                    <path d="M4 6v14a2 2 0 0 0 2 2h10" />
+                                </svg>
+                                <span>"Extract Pages"</span>
+                            </button>
+                        </div>
+                    })
+                }}
+
                 // Inline Canvas Text Editor Overlay
                 {move || {
                     let ed = editing_text.get()?;
@@ -6443,8 +6829,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let nb_now = notebook.get();
                                 let pdf_info = nb_now.active_page().and_then(|p| {
                                     p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                        if let ElementKind::PdfDocument { pages, current_page, .. } = &e.kind {
-                                            Some((e.id.clone(), *current_page, pages.len()))
+                                        if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &e.kind {
+                                            Some((e.id.clone(), *current_page, (*total_pages).max(pages.len()).max(1)))
                                         } else {
                                             None
                                         }
@@ -6471,6 +6857,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     disabled=move || cur_pg == 0
                                                     on:click=move |_| {
                                                         let mut out = None;
+                                                        let mut target_pg = None;
                                                         let mut preload_url = None;
                                                         let _ = notebook.try_update(|nb_m| {
                                                             if let Some(p) = nb_m.active_page_mut() {
@@ -6478,7 +6865,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     if let ElementKind::PdfDocument { pages, current_page, .. } = &mut el.kind {
                                                                         if *current_page > 0 {
                                                                             *current_page -= 1;
-                                                                            preload_url = pages.get(*current_page).cloned();
+                                                                            target_pg = Some(*current_page);
+                                                                            preload_url = renderer::get_cached_pdf_page_url(&id_prev, *current_page)
+                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
                                                                             el.updated_at = now_ms();
                                                                         }
                                                                     }
@@ -6489,6 +6878,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         if let Some(u) = preload_url {
                                                             preload_whiteboard_image(&u, move || {
                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        } else if let (Some(pg), Some(handle)) = (target_pg, renderer::get_live_pdf_handle(&id_prev)) {
+                                                            let eid = id_prev.clone();
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                    handle, (pg + 1) as u32, 1.15, 960, 0.76,
+                                                                ).await {
+                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                    let url = format!("data:image/jpeg;base64,{b64}");
+                                                                    renderer::cache_pdf_page_url(&eid, pg, url.clone());
+                                                                    preload_whiteboard_image(&url, move || {
+                                                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                    });
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
                                                             });
                                                         }
                                                         if let Some(saved) = out {
@@ -6502,14 +6906,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     disabled=move || cur_pg + 1 >= total_pgs
                                                     on:click=move |_| {
                                                         let mut out = None;
+                                                        let mut target_pg = None;
                                                         let mut preload_url = None;
                                                         let _ = notebook.try_update(|nb_m| {
                                                             if let Some(p) = nb_m.active_page_mut() {
                                                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_next) {
-                                                                    if let ElementKind::PdfDocument { pages, current_page, .. } = &mut el.kind {
-                                                                        if *current_page + 1 < pages.len() {
+                                                                    if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &mut el.kind {
+                                                                        let tot = (*total_pages).max(pages.len()).max(1);
+                                                                        if *current_page + 1 < tot {
                                                                             *current_page += 1;
-                                                                            preload_url = pages.get(*current_page).cloned();
+                                                                            target_pg = Some(*current_page);
+                                                                            preload_url = renderer::get_cached_pdf_page_url(&id_next, *current_page)
+                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
                                                                             el.updated_at = now_ms();
                                                                         }
                                                                     }
@@ -6520,6 +6928,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         if let Some(u) = preload_url {
                                                             preload_whiteboard_image(&u, move || {
                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        } else if let (Some(pg), Some(handle)) = (target_pg, renderer::get_live_pdf_handle(&id_next)) {
+                                                            let eid = id_next.clone();
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                    handle, (pg + 1) as u32, 1.15, 960, 0.76,
+                                                                ).await {
+                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                    let url = format!("data:image/jpeg;base64,{b64}");
+                                                                    renderer::cache_pdf_page_url(&eid, pg, url.clone());
+                                                                    preload_whiteboard_image(&url, move || {
+                                                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                    });
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
                                                             });
                                                         }
                                                         if let Some(saved) = out {
@@ -6534,127 +6957,195 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     class="wb-seg-btn"
                                                     title="Extract current page as standalone image"
                                                     on:click=move |_| {
-                                                        push_pdf();
-                                                        let mut out = None;
-                                                        let mut new_id = None;
-                                                        let _ = notebook.try_update(|nb_m| {
-                                                            if let Some(p) = nb_m.active_page_mut() {
-                                                                let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                                                                let extracted = p.elements.iter().find(|e| e.id == id_ext).and_then(|src| {
-                                                                    if let ElementKind::PdfDocument { pages, current_page, natural_width, natural_height, .. } = &src.kind {
-                                                                        pages.get(*current_page).map(|url| {
-                                                                            let ts = now_ms();
-                                                                            let eid = next_uid("pdfpg");
-                                                                            WhiteboardElement {
-                                                                                id: eid,
-                                                                                x: src.x + src.width + 28.0,
-                                                                                y: src.y,
-                                                                                width: src.width,
-                                                                                height: (src.height - 30.0).max(160.0),
-                                                                                angle: 0.0,
-                                                                                seed: (ts as u32).max(1),
-                                                                                style: ElementStyle::default(),
-                                                                                kind: ElementKind::Image {
-                                                                                    data_url: url.clone(),
-                                                                                    natural_width: *natural_width,
-                                                                                    natural_height: *natural_height,
-                                                                                },
-                                                                                group_ids: Vec::new(),
-                                                                                locked: false,
-                                                                                z_index: max_z + 1,
-                                                                                updated_at: ts,
-                                                                            }
-                                                                        })
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                });
-                                                                if let Some(img_el) = extracted {
-                                                                    new_id = Some(img_el.id.clone());
-                                                                    p.elements.push(img_el);
-                                                                    p.updated_at = now_ms();
-                                                                    nb_m.updated_at = p.updated_at;
+                                                        let eid = id_ext.clone();
+                                                        let persist_fn = p_ext.clone();
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            let meta = notebook.try_get_untracked().and_then(|nb_m| {
+                                                                nb_m.active_page().and_then(|p| {
+                                                                    p.elements.iter().find(|e| e.id == eid).and_then(|src| {
+                                                                        if let ElementKind::PdfDocument { pages, current_page, natural_width, natural_height, .. } = &src.kind {
+                                                                            let cached = renderer::get_cached_pdf_page_url(&eid, *current_page)
+                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
+                                                                            Some((src.x, src.y, src.width, src.height, *current_page, *natural_width, *natural_height, cached))
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    })
+                                                                })
+                                                            });
+                                                            let Some((sx, sy, sw, sh, pg, nw, nh, cached)) = meta else { return; };
+                                                            let url = if let Some(u) = cached {
+                                                                Some(u)
+                                                            } else if let Some(handle) = renderer::get_live_pdf_handle(&eid) {
+                                                                crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                    handle, (pg + 1) as u32, 1.1, 900, 0.74,
+                                                                ).await.ok().map(|jpg| {
+                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                    let u = format!("data:image/jpeg;base64,{b64}");
+                                                                    renderer::cache_pdf_page_url(&eid, pg, u.clone());
+                                                                    u
+                                                                })
+                                                            } else {
+                                                                None
+                                                            };
+                                                            let Some(page_url) = url else {
+                                                                toast.error("Re-import PDF to extract uncached pages.");
+                                                                return;
+                                                            };
+                                                            push_pdf();
+                                                            let mut out = None;
+                                                            let mut new_id = None;
+                                                            let _ = notebook.try_update(|nb_m| {
+                                                                if let Some(p) = nb_m.active_page_mut() {
+                                                                    let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                                    let ts = now_ms();
+                                                                    let nid = next_uid("pdfpg");
+                                                                    new_id = Some(nid.clone());
+                                                                    p.elements.push(WhiteboardElement {
+                                                                        id: nid,
+                                                                        x: sx + sw + 28.0,
+                                                                        y: sy,
+                                                                        width: sw,
+                                                                        height: (sh - 30.0).max(160.0),
+                                                                        angle: 0.0,
+                                                                        seed: (ts as u32).max(1),
+                                                                        style: ElementStyle::default(),
+                                                                        kind: ElementKind::Image {
+                                                                            data_url: page_url.clone(),
+                                                                            natural_width: nw,
+                                                                            natural_height: nh,
+                                                                        },
+                                                                        group_ids: Vec::new(),
+                                                                        locked: false,
+                                                                        z_index: max_z + 1,
+                                                                        updated_at: ts,
+                                                                    });
+                                                                    p.updated_at = ts;
+                                                                    nb_m.updated_at = ts;
                                                                     out = Some(nb_m.clone());
                                                                 }
+                                                            });
+                                                            preload_whiteboard_image(&page_url, move || {
+                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                            if let Some(nid) = new_id {
+                                                                let mut s = HashSet::new();
+                                                                s.insert(nid);
+                                                                let _ = selected_ids.try_set(s);
+                                                                toast.success("Extracted current PDF page.");
+                                                            }
+                                                            if let Some(saved) = out {
+                                                                persist_fn(&saved);
                                                             }
                                                         });
-                                                        if let Some(nid) = new_id {
-                                                            let mut s = HashSet::new();
-                                                            s.insert(nid);
-                                                            let _ = selected_ids.try_set(s);
-                                                            toast.success("Extracted current PDF page.");
-                                                        }
-                                                        if let Some(saved) = out {
-                                                            p_ext(&saved);
-                                                        }
                                                     }
                                                 >"Extract page"</button>
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
-                                                    title="Extract all pages onto canvas in a grid"
+                                                    title="Extract all pages onto canvas in a grid (chunked)"
                                                     on:click=move |_| {
-                                                        push_pdf();
-                                                        let mut out = None;
-                                                        let mut extracted_count = 0usize;
-                                                        let mut urls_to_preload = Vec::new();
-                                                        let _ = notebook.try_update(|nb_m| {
-                                                            if let Some(p) = nb_m.active_page_mut() {
-                                                                let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                                                                let clones: Vec<WhiteboardElement> = p.elements.iter().find(|e| e.id == id_all).map(|src| {
-                                                                    if let ElementKind::PdfDocument { pages, natural_width, natural_height, .. } = &src.kind {
-                                                                        let ts = now_ms();
-                                                                        let pw = src.width.min(300.0);
-                                                                        let ph = (src.height - 30.0).clamp(160.0, 390.0);
-                                                                        pages.iter().enumerate().map(|(i, url)| {
-                                                                            max_z += 1;
-                                                                            urls_to_preload.push(url.clone());
-                                                                            let col = (i % 3) as f64;
-                                                                            let row = (i / 3) as f64;
-                                                                            WhiteboardElement {
-                                                                                id: next_uid("pdfpg"),
-                                                                                x: src.x + src.width + 32.0 + col * (pw + 24.0),
-                                                                                y: src.y + row * (ph + 24.0),
-                                                                                width: pw,
-                                                                                height: ph,
-                                                                                angle: 0.0,
-                                                                                seed: (ts as u32).wrapping_add(i as u32).max(1),
-                                                                                style: ElementStyle::default(),
-                                                                                kind: ElementKind::Image {
-                                                                                    data_url: url.clone(),
-                                                                                    natural_width: *natural_width,
-                                                                                    natural_height: *natural_height,
-                                                                                },
-                                                                                group_ids: Vec::new(),
-                                                                                locked: false,
-                                                                                z_index: max_z,
-                                                                                updated_at: ts,
+                                                        let eid = id_all.clone();
+                                                        let persist_fn = p_ext_all.clone();
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            let meta = notebook.try_get_untracked().and_then(|nb_m| {
+                                                                nb_m.active_page().and_then(|p| {
+                                                                    p.elements.iter().find(|e| e.id == eid).and_then(|src| {
+                                                                        if let ElementKind::PdfDocument { pages, total_pages, natural_width, natural_height, .. } = &src.kind {
+                                                                            let tot = (*total_pages).max(pages.len()).max(1);
+                                                                            Some((src.x, src.y, src.width, src.height, tot, *natural_width, *natural_height, pages.clone()))
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    })
+                                                                })
+                                                            });
+                                                            let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb)) = meta else { return; };
+                                                            let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                                            let max_extract = tot.min(24);
+                                                            push_pdf();
+                                                            let pw = sw.min(300.0);
+                                                            let ph = (sh - 30.0).clamp(160.0, 390.0);
+                                                            let ts_base = now_ms();
+                                                            let mut extracted = 0usize;
+                                                            let mut batch = Vec::new();
+                                                            let mut batch_urls = Vec::new();
+                                                            for i in 0..max_extract {
+                                                                crate::pdf_interop::yield_to_ui().await;
+                                                                let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, i)
+                                                                    .or_else(|| pages_fb.get(i).filter(|s| !s.is_empty()).cloned())
+                                                                {
+                                                                    Some(u)
+                                                                } else if let Some(handle) = handle_opt {
+                                                                    crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                        handle, (i + 1) as u32, 0.95, 760, 0.68,
+                                                                    ).await.ok().map(|jpg| {
+                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                        let u = format!("data:image/jpeg;base64,{b64}");
+                                                                        renderer::cache_pdf_page_url(&eid, i, u.clone());
+                                                                        u
+                                                                    })
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if let Some(u) = url {
+                                                                    let col = (extracted % 3) as f64;
+                                                                    let row = (extracted / 3) as f64;
+                                                                    batch_urls.push(u.clone());
+                                                                    batch.push(WhiteboardElement {
+                                                                        id: next_uid("pdfpg"),
+                                                                        x: sx + sw + 32.0 + col * (pw + 24.0),
+                                                                        y: sy + row * (ph + 24.0),
+                                                                        width: pw,
+                                                                        height: ph,
+                                                                        angle: 0.0,
+                                                                        seed: (ts_base as u32).wrapping_add(i as u32).max(1),
+                                                                        style: ElementStyle::default(),
+                                                                        kind: ElementKind::Image {
+                                                                            data_url: u,
+                                                                            natural_width: nw,
+                                                                            natural_height: nh,
+                                                                        },
+                                                                        group_ids: Vec::new(),
+                                                                        locked: false,
+                                                                        z_index: 0,
+                                                                        updated_at: ts_base,
+                                                                    });
+                                                                    extracted += 1;
+                                                                }
+                                                                if batch.len() >= 4 || i + 1 == max_extract {
+                                                                    if !batch.is_empty() {
+                                                                        let to_insert = std::mem::take(&mut batch);
+                                                                        let urls = std::mem::take(&mut batch_urls);
+                                                                        let _ = notebook.try_update(|nb_m| {
+                                                                            if let Some(p) = nb_m.active_page_mut() {
+                                                                                let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                                                for mut el in to_insert {
+                                                                                    max_z += 1;
+                                                                                    el.z_index = max_z;
+                                                                                    p.elements.push(el);
+                                                                                }
+                                                                                p.updated_at = now_ms();
+                                                                                nb_m.updated_at = p.updated_at;
                                                                             }
-                                                                        }).collect()
-                                                                    } else {
-                                                                        Vec::new()
+                                                                        });
+                                                                        for u in &urls {
+                                                                            preload_whiteboard_image(u, move || {
+                                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                            });
+                                                                        }
                                                                     }
-                                                                }).unwrap_or_default();
-                                                                extracted_count = clones.len();
-                                                                if !clones.is_empty() {
-                                                                    p.elements.extend(clones);
-                                                                    p.updated_at = now_ms();
-                                                                    nb_m.updated_at = p.updated_at;
-                                                                    out = Some(nb_m.clone());
                                                                 }
                                                             }
+                                                            if extracted > 0 {
+                                                                if let Some(nb_done) = notebook.try_get_untracked() {
+                                                                    persist_fn(&nb_done);
+                                                                }
+                                                                toast.success(format!("Extracted {extracted} PDF pages."));
+                                                            } else {
+                                                                toast.error("Re-import PDF to extract uncached pages.");
+                                                            }
                                                         });
-                                                        for u in &urls_to_preload {
-                                                            preload_whiteboard_image(u, move || {
-                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                            });
-                                                        }
-                                                        if extracted_count > 0 {
-                                                            toast.success(format!("Extracted {extracted_count} PDF pages."));
-                                                        }
-                                                        if let Some(saved) = out {
-                                                            p_ext_all(&saved);
-                                                        }
                                                     }
                                                 >"Extract all"</button>
                                             </div>

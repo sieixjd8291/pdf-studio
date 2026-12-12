@@ -26,19 +26,16 @@ thread_local! {
 
 const MAX_CACHED_PDF_PAGES: usize = 24;
 
-#[allow(dead_code)]
 pub fn register_live_pdf_handle(element_id: &str, handle: u32) {
     LIVE_PDF_HANDLES.with(|m| {
         m.borrow_mut().insert(element_id.to_string(), handle);
     });
 }
 
-#[allow(dead_code)]
 pub fn get_live_pdf_handle(element_id: &str) -> Option<u32> {
     LIVE_PDF_HANDLES.with(|m| m.borrow().get(element_id).copied())
 }
 
-#[allow(dead_code)]
 pub fn cache_pdf_page_url(element_id: &str, page_idx: usize, data_url: String) {
     let key = (element_id.to_string(), page_idx);
     PDF_PAGE_CACHE.with(|cache| {
@@ -1186,6 +1183,7 @@ fn draw_element(
             filename,
             pages,
             current_page,
+            total_pages,
             ..
         } => {
             let (x1, y1, x2, y2) = el.bounds();
@@ -1215,7 +1213,7 @@ fn draw_element(
             ctx.fill_rect(x1, y1, w, header_h);
 
             // Filename + page indicator + inline prev/next chevrons
-            let total = pages.len().max(1);
+            let total = (*total_pages).max(pages.len()).max(1);
             let cur = (*current_page).min(total.saturating_sub(1));
             ctx.set_fill_style_str(if is_dark { "#f1f5f9" } else { "#0f172a" });
             ctx.set_font("600 11px Inter, system-ui, sans-serif");
@@ -1238,9 +1236,15 @@ fn draw_element(
             // Rendered active PDF page body
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
-            let active_url = get_cached_pdf_page_url(&el.id, cur)
-                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned())
-                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned());
+            let exact_url = get_cached_pdf_page_url(&el.id, cur)
+                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned());
+            let active_url = exact_url.clone().or_else(|| {
+                if cur == 0 {
+                    pages.first().filter(|s| !s.is_empty()).cloned()
+                } else {
+                    None
+                }
+            });
             if let Some(url) = active_url {
                 if let Some(img) = get_or_load_cached_image(&url) {
                     if img.complete() && img.natural_width() > 0 {
@@ -1252,6 +1256,18 @@ fn draw_element(
                         ctx.fill_rect(x1, body_y, w, body_h);
                     }
                 }
+            } else {
+                ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#f8fafc" });
+                ctx.fill_rect(x1, body_y, w, body_h);
+                ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
+                ctx.set_font("500 12px Inter, system-ui, sans-serif");
+                ctx.set_text_align("center");
+                ctx.set_text_baseline("middle");
+                let _ = ctx.fill_text(
+                    &format!("Loading page {} / {total}…", cur + 1),
+                    x1 + w * 0.5,
+                    body_y + body_h * 0.5,
+                );
             }
             ctx.restore();
 

@@ -253,10 +253,12 @@ pub enum ElementKind {
     },
     PdfDocument {
         filename: String,
-        /// Rendered page image data URLs (0-indexed).
+        /// Rendered page image data URLs (0-indexed; may contain only cover/cached pages).
         pages: Vec<String>,
         #[serde(default)]
         current_page: usize,
+        #[serde(default)]
+        total_pages: usize,
         #[serde(default = "default_pdf_natural_w")]
         natural_width: u32,
         #[serde(default = "default_pdf_natural_h")]
@@ -927,6 +929,7 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         filename,
                         pages,
                         current_page,
+                        total_pages,
                         natural_width,
                         natural_height,
                     } => {
@@ -938,6 +941,7 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                                     "filename": filename,
                                     "pages": pages,
                                     "currentPage": current_page,
+                                    "totalPages": (*total_pages).max(pages.len()).max(1),
                                     "naturalWidth": natural_width,
                                     "naturalHeight": natural_height
                                 }
@@ -1277,7 +1281,7 @@ pub fn import_notebook_or_excalidraw_json(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("Document.pdf")
                                     .to_string();
-                                let pages = pdf_doc
+                                let pages: Vec<String> = pdf_doc
                                     .get("pages")
                                     .and_then(|v| v.as_array())
                                     .map(|arr| {
@@ -1291,6 +1295,11 @@ pub fn import_notebook_or_excalidraw_json(
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(0)
                                     as usize;
+                                let total_pages = pdf_doc
+                                    .get("totalPages")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as usize)
+                                    .unwrap_or_else(|| pages.len().max(1));
                                 let nw = pdf_doc
                                     .get("naturalWidth")
                                     .and_then(|v| v.as_u64())
@@ -1303,6 +1312,7 @@ pub fn import_notebook_or_excalidraw_json(
                                     filename,
                                     pages,
                                     current_page,
+                                    total_pages,
                                     natural_width: nw,
                                     natural_height: nh,
                                 }
