@@ -2225,7 +2225,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
                     // Direct canvas header click for interactive PdfDocument prev/next page navigation
                     if let ElementKind::PdfDocument { pages, current_page, .. } = &hit.kind {
-                        let (x1, y1, x2, y2) = hit.bounds();
+                        let (_, y1, x2, y2) = hit.bounds();
                         let header_h = 30.0_f64.min((y2 - y1) * 0.2);
                         if !pages.is_empty()
                             && raw_wy >= y1
@@ -5334,6 +5334,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     let upd_ff = update_selected_elements.clone();
                     let upd_align = update_selected_elements.clone();
                     let upd_wrap = update_selected_elements.clone();
+                    let update_background = update_selected_elements.clone();
+                    let update_stroke = update_selected_elements.clone();
+                    let update_shape = update_selected_elements.clone();
+                    let update_arrow = update_selected_elements.clone();
+                    let update_typography = update_selected_elements.clone();
                     let p_pdf_nav = persist_notebook.clone();
                     let p_pdf_ext = persist_notebook.clone();
                     let p_pdf_ext_all = persist_notebook.clone();
@@ -5544,9 +5549,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             {move || {
                                 let (has_pen, has_shape, _, _, _, has_sticky) = prop_ctx.get();
                                 let show_bg = has_pen || has_shape || has_sticky;
-                                let u_fill = upd_fill.clone();
-                                let u_fill_pick = upd_fill_pick.clone();
-                                let u_fill_style = upd_fill_style.clone();
+                                let u_fill = update_background.clone();
+                                let u_fill_pick = update_background.clone();
+                                let u_fill_style = update_background.clone();
                                 show_bg.then(move || {
                                     let u_fill_pop = u_fill.clone();
                                     let u_fill_pick_pop = u_fill_pick.clone();
@@ -5731,10 +5736,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let (has_pen, has_shape, has_line, has_arrow, _, _) = prop_ctx.get();
                                 let show_width = has_pen || has_shape || has_line || has_arrow;
                                 let show_stroke_style = has_shape || has_line || has_arrow;
-                                let u_sw = upd_sw.clone();
+                                let u_sw = update_stroke.clone();
                                 let u_sw_slider = upd_sw_slider.clone();
                                 let u_sw_num = upd_sw_num.clone();
-                                let u_ss = upd_ss.clone();
+                                let u_ss = update_stroke.clone();
                                 show_width.then(move || view! {
                                     <div class="wb-prop-group">
                                         <div class="wb-prop-label">
@@ -5845,8 +5850,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             {move || {
                                 let (_, has_shape, has_line, has_arrow, _, _) = prop_ctx.get();
                                 let show_slop = has_shape || has_line || has_arrow;
-                                let u_rough = upd_rough.clone();
-                                let u_round = upd_round.clone();
+                                let u_rough = update_shape.clone();
+                                let u_round = update_shape.clone();
                                 show_slop.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Sloppiness & Edges"</span>
@@ -5896,9 +5901,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Arrow Routing & Start/End Arrowheads (only for Arrow tool/selection)
                             {move || {
                                 let (_, _, _, has_arrow, _, _) = prop_ctx.get();
-                                let u_route = upd_route.clone();
-                                let u_sh = upd_sh.clone();
-                                let u_eh = upd_eh.clone();
+                                let u_route = update_arrow.clone();
+                                let u_sh = update_arrow.clone();
+                                let u_eh = update_arrow.clone();
                                 has_arrow.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Arrow routing & heads"</span>
@@ -5967,10 +5972,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             {move || {
                                 let (_, _, _, _, has_text, has_sticky) = prop_ctx.get();
                                 let show_typo = has_text || has_sticky;
-                                let u_fs = upd_fs.clone();
-                                let u_ff = upd_ff.clone();
-                                let u_align = upd_align.clone();
-                                let u_wrap_outer = upd_wrap.clone();
+                                let u_fs = update_typography.clone();
+                                let u_ff = update_typography.clone();
+                                let u_align = update_typography.clone();
+                                let u_wrap_outer = update_typography.clone();
                                 show_typo.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Typography"</span>
