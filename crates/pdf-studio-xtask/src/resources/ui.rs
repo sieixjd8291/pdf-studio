@@ -5882,7 +5882,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 @font-face {
   font-family: 'Cascadia Code';
-  src: local('Cascadia Code'), url('https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.6/dist/excalidraw-assets/Cascadia.woff2') format('woff2');
+  src: local('Cascadia Code'), url('https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.6/dist/excalidraw-assets/Cascadia.woff2') format('woff');
   font-display: swap;
 }
 @media (prefers-reduced-motion: no-preference) {

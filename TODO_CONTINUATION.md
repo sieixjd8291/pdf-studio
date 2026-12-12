@@ -13,7 +13,8 @@ Upgrade PDF Studio Whiteboard Mode (`rust-branch`, Pure Rust Leptos 0.7 CSR + Ca
 - [x] Task 6a: Added reduced-motion-aware button press feedback and sidebar row transitions in `crates/pdf-studio-xtask/src/resources/ui.rs`.
 - [x] Task 6b.1: Set shared Hand/Sans/Mono font priorities in `crates/pdf-studio-core/src/whiteboard.rs`, retaining system fallbacks.
 - [x] Task 6b.2: Declared Virgil, Nunito and Cascadia Code in `ui.rs` and requested canvas redraw after each successful `document.fonts.load` in `whiteboard/mod.rs`.
-- [ ] Task 6b.3: Verify Rust compilation (`cargo check` / `-D warnings`) and font delivery when tooling permits. Task 5b live sync still pending; Google Drive deferred.
+- [x] Task 6b.3: Verified all three CDN URLs return HTTP 200 with cross-origin access and font signatures. Corrected Cascadia format in `ui.rs` to WOFF despite its .woff2 filename. Browser rendering not tested.
+- [ ] Rust verification (`cargo check` / `-D warnings`) blocked: Cargo unavailable. Task 5b still blocked: workspace inventory only lists a Supabase redirect URL. Google Drive deferred.
 
 ## Changes & Status
 - Completed Task 2 in `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`: cleared `selected_ids` on `DragAction::Create` start; on pointer-up, `Pencil` keeps active tool with empty selection (no bounding box), shapes select new element & switch to `Select` when `!tool_locked`, and stay on tool with empty selection when `tool_locked`.
