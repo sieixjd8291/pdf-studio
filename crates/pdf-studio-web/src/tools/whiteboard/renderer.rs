@@ -18,6 +18,46 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
 thread_local! {
     static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
+    static LIVE_PDF_HANDLES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+    static PDF_PAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
+    static PDF_PAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(String, usize)>> =
+        RefCell::new(std::collections::VecDeque::new());
+}
+
+const MAX_CACHED_PDF_PAGES: usize = 24;
+
+pub fn register_live_pdf_handle(element_id: &str, handle: u32) {
+    LIVE_PDF_HANDLES.with(|m| {
+        m.borrow_mut().insert(element_id.to_string(), handle);
+    });
+}
+
+pub fn get_live_pdf_handle(element_id: &str) -> Option<u32> {
+    LIVE_PDF_HANDLES.with(|m| m.borrow().get(element_id).copied())
+}
+
+pub fn cache_pdf_page_url(element_id: &str, page_idx: usize, data_url: String) {
+    let key = (element_id.to_string(), page_idx);
+    PDF_PAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let existed = map.contains_key(&key);
+        map.insert(key.clone(), data_url);
+        if !existed {
+            PDF_PAGE_CACHE_ORDER.with(|order| {
+                let mut q = order.borrow_mut();
+                q.push_back(key);
+                while q.len() > MAX_CACHED_PDF_PAGES {
+                    if let Some(evict) = q.pop_front() {
+                        map.remove(&evict);
+                    }
+                }
+            });
+        }
+    });
+}
+
+pub fn get_cached_pdf_page_url(element_id: &str, page_idx: usize) -> Option<String> {
+    PDF_PAGE_CACHE.with(|cache| cache.borrow().get(&(element_id.to_string(), page_idx)).cloned())
 }
 
 /// Fast O(1) cache key for large data URLs (avoids hashing megabytes of base64 every frame).
@@ -207,9 +247,14 @@ pub fn render_page_to_canvas(
         );
     }
 
-    // Selection chrome
+    // Selection chrome (hidden while inline text editor is active for the selected text element)
     if !overlay.selected_ids.is_empty() {
-        draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+        let hide_for_text_edit = overlay.editing_text_id.is_some_and(|edit_id| {
+            overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(edit_id)
+        });
+        if !hide_for_text_edit {
+            draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+        }
     }
 
     // Excalidraw-style element snap-binding highlight (when snapping arrow <-> element/text)
@@ -358,6 +403,7 @@ fn hex_to_rgb_tuple(hex: &str) -> (u8, u8, u8) {
 }
 
 fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>, is_dark: bool) {
+    let _ = cur.is_stylus;
     ctx.save();
     if cur.is_laser {
         let (r, g, b) = hex_to_rgb_tuple(cur.color);
@@ -373,22 +419,21 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         return;
     }
 
-    let rad = cur.radius_px.clamp(3.0, 64.0);
-    // Outer contrast halo so cursor is readable over any background
-    ctx.begin_path();
-    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 0.8, 0.0, std::f64::consts::TAU);
-    ctx.set_stroke_style_str(if is_dark {
-        "rgba(0, 0, 0, 0.65)"
-    } else {
-        "rgba(255, 255, 255, 0.85)"
-    });
-    ctx.set_line_width(2.0);
-    ctx.stroke();
-
-    // Inner crisp ring
-    ctx.begin_path();
-    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
     if cur.is_eraser {
+        let rad = cur.radius_px.clamp(3.0, 64.0);
+        // Outer contrast halo so eraser ring is readable over any background
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 0.8, 0.0, std::f64::consts::TAU);
+        ctx.set_stroke_style_str(if is_dark {
+            "rgba(0, 0, 0, 0.65)"
+        } else {
+            "rgba(255, 255, 255, 0.85)"
+        });
+        ctx.set_line_width(2.0);
+        ctx.stroke();
+
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
         ctx.set_fill_style_str(if is_dark {
             "rgba(248, 250, 252, 0.10)"
         } else {
@@ -399,21 +444,28 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         ctx.set_line_width(1.3);
         ctx.stroke();
     } else {
-        let stroke_col = if cur.color == "transparent" {
-            if is_dark { "#e2e8f0" } else { "#1e1e1e" }
+        // Single clean filled circular dot matching selected stroke color & proportional to brush width * zoom
+        let rad = cur.radius_px.clamp(2.0, 64.0);
+        let fill_col = if cur.color == "transparent" {
+            if is_dark {
+                "#e2e8f0".to_string()
+            } else {
+                "#1e1e1e".to_string()
+            }
         } else {
-            cur.color
+            resolve_theme_stroke(cur.color, is_dark)
         };
-        ctx.set_stroke_style_str(stroke_col);
-        ctx.set_line_width(1.4);
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&fill_col);
+        ctx.fill();
+        ctx.set_stroke_style_str(if is_dark {
+            "rgba(255, 255, 255, 0.35)"
+        } else {
+            "rgba(0, 0, 0, 0.25)"
+        });
+        ctx.set_line_width(1.0);
         ctx.stroke();
-        // Stylus hover center nib indicator
-        if cur.is_stylus || rad >= 7.0 {
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.4, 0.0, std::f64::consts::TAU);
-            ctx.set_fill_style_str(stroke_col);
-            ctx.fill();
-        }
     }
     ctx.restore();
 }
@@ -1143,6 +1195,7 @@ fn draw_element(
             filename,
             pages,
             current_page,
+            total_pages,
             ..
         } => {
             let (x1, y1, x2, y2) = el.bounds();
@@ -1172,7 +1225,7 @@ fn draw_element(
             ctx.fill_rect(x1, y1, w, header_h);
 
             // Filename + page indicator + inline prev/next chevrons
-            let total = pages.len().max(1);
+            let total = (*total_pages).max(pages.len()).max(1);
             let cur = (*current_page).min(total.saturating_sub(1));
             ctx.set_fill_style_str(if is_dark { "#f1f5f9" } else { "#0f172a" });
             ctx.set_font("600 11px Inter, system-ui, sans-serif");
@@ -1195,8 +1248,17 @@ fn draw_element(
             // Rendered active PDF page body
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
-            if let Some(url) = pages.get(cur) {
-                if let Some(img) = get_or_load_cached_image(url) {
+            let exact_url = get_cached_pdf_page_url(&el.id, cur)
+                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned());
+            let active_url = exact_url.clone().or_else(|| {
+                if cur == 0 {
+                    pages.first().filter(|s| !s.is_empty()).cloned()
+                } else {
+                    None
+                }
+            });
+            if let Some(url) = active_url {
+                if let Some(img) = get_or_load_cached_image(&url) {
                     if img.complete() && img.natural_width() > 0 {
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, x1, body_y, w, body_h,
@@ -1206,6 +1268,18 @@ fn draw_element(
                         ctx.fill_rect(x1, body_y, w, body_h);
                     }
                 }
+            } else {
+                ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#f8fafc" });
+                ctx.fill_rect(x1, body_y, w, body_h);
+                ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
+                ctx.set_font("500 12px Inter, system-ui, sans-serif");
+                ctx.set_text_align("center");
+                ctx.set_text_baseline("middle");
+                let _ = ctx.fill_text(
+                    &format!("Loading page {} / {total}…", cur + 1),
+                    x1 + w * 0.5,
+                    body_y + body_h * 0.5,
+                );
             }
             ctx.restore();
 

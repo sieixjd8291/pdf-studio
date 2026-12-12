@@ -54,6 +54,8 @@ enum DragAction {
         start_sy: f64,
         orig_cx: f64,
         orig_cy: f64,
+        is_right_button: bool,
+        moved: bool,
     },
     Pinch {
         start_dist: f64,
@@ -245,6 +247,74 @@ fn is_input_focused() -> bool {
         .dyn_ref::<HtmlElement>()
         .map(|el| el.is_content_editable())
         .unwrap_or(false)
+}
+
+/// Iterative Ramer-Douglas-Peucker decimation for freehand strokes, keeping
+/// matching pressure samples so strokes stay smooth while cutting point count.
+fn decimate_freehand_points(points: &mut Vec<[f64; 2]>, pressures: &mut Vec<f64>, eps: f64) {
+    let n = points.len();
+    if n <= 6 || eps <= 0.0 {
+        return;
+    }
+    let eps_sq = eps * eps;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = points[start];
+        let b = points[end];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let ab_len_sq = abx * abx + aby * aby;
+        let mut max_d_sq = -1.0f64;
+        let mut max_idx = start;
+        for (i, p) in points.iter().enumerate().take(end).skip(start + 1) {
+            let d_sq = if ab_len_sq < 1e-12 {
+                let dx = p[0] - a[0];
+                let dy = p[1] - a[1];
+                dx * dx + dy * dy
+            } else {
+                let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / ab_len_sq).clamp(0.0, 1.0);
+                let proj_x = a[0] + t * abx;
+                let proj_y = a[1] + t * aby;
+                let dx = p[0] - proj_x;
+                let dy = p[1] - proj_y;
+                dx * dx + dy * dy
+            };
+            if d_sq > max_d_sq {
+                max_d_sq = d_sq;
+                max_idx = i;
+            }
+        }
+        if max_d_sq > eps_sq {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+    let has_pressures = pressures.len() == n;
+    let mut new_pts = Vec::with_capacity(n / 2 + 2);
+    let mut new_prs = if has_pressures {
+        Vec::with_capacity(n / 2 + 2)
+    } else {
+        Vec::new()
+    };
+    for i in 0..n {
+        if keep[i] {
+            new_pts.push(points[i]);
+            if has_pressures {
+                new_prs.push(pressures[i]);
+            }
+        }
+    }
+    *points = new_pts;
+    if has_pressures {
+        *pressures = new_prs;
+    }
 }
 
 fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
@@ -454,6 +524,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let suppress_next_context_menu: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let persist_timer = StoredValue::new(Option::<i32>::None);
+    let wheel_sync_timer = StoredValue::new(Option::<i32>::None);
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
@@ -464,15 +537,36 @@ pub fn WhiteboardView() -> impl IntoView {
     let json_input_ref = NodeRef::<leptos::html::Input>::new();
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
 
-    // Persist locally and enqueue cloud sync when signed in
-    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
-        Arc::new(move |nb: &NotebookWorkspace| {
-        save_local_notebook(nb);
-        if let Some(u) = auth.user.try_get_untracked().flatten() {
-            let tombs = page_tombstones.get_value();
-            enqueue_cloud_notebook_save(u.uid, nb.clone(), tombs);
+    // Debounced local + cloud persistence so rapid pen strokes and erases never
+    // block the pointerup frame with synchronous JSON serialization / localStorage writes.
+    let schedule_persist = move || {
+        if let Some(win) = web_sys::window() {
+            if let Some(prev) = persist_timer.get_value() {
+                win.clear_timeout_with_handle(prev);
+            }
+            let cb = Closure::once(move || {
+                persist_timer.set_value(None);
+                let _ = notebook.try_with_untracked(|latest| {
+                    save_local_notebook(latest);
+                    if let Some(u) = auth.user.try_get_untracked().flatten() {
+                        let tombs = page_tombstones.get_value();
+                        enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
+                    }
+                });
+            });
+            if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                320,
+            ) {
+                persist_timer.set_value(Some(handle));
+            }
+            cb.forget();
         }
-    });
+    };
+    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
+        Arc::new(move |_nb: &NotebookWorkspace| {
+            schedule_persist();
+        });
 
     // Cloud notebook load when authenticated
     {
@@ -543,151 +637,160 @@ pub fn WhiteboardView() -> impl IntoView {
                         .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
                         .unwrap_or(1.0);
 
-                    let Some(nb) = notebook.try_get_untracked() else {
-                        return;
-                    };
-                    let Some(page) = nb.active_page() else {
-                        return;
-                    };
-                    let sel = selected_ids.try_get_untracked().unwrap_or_default();
-                    let dark = is_dark.try_get_untracked().unwrap_or(false);
-                    let edit_id = editing_text
-                        .try_get_untracked()
-                        .flatten()
-                        .map(|e| e.element_id);
-                    let now = now_ms() as f64;
-                    let cur_laser_style = laser_style.try_get_untracked().unwrap_or(LaserStyle::Beam);
-                    let cur_laser_color = laser_color
-                        .try_get_untracked()
-                        .unwrap_or_else(|| "#ef4444".to_string());
-                    let laser_ttl = match cur_laser_style {
-                        LaserStyle::Dot => 200.0,
-                        LaserStyle::Beam => 900.0,
-                        LaserStyle::Trail => 1650.0,
-                    };
-                    laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
-                    eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
-                    let laser_snap = laser_inner.borrow().clone();
-                    let eraser_snap = eraser_inner.borrow().clone();
-                    let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
-                    let cur_style = default_style.try_get_untracked().unwrap_or_default();
-                    let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
-                    let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
-                    let is_space = space_down.try_get_untracked().unwrap_or(false);
-                    let brush_cursor = if !nb.view_mode && !is_space {
-                        hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
-                            WhiteboardTool::Pencil => Some(BrushCursorOverlay {
-                                screen_x: hx,
-                                screen_y: hy,
-                                radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5).max(3.0),
-                                color: &cur_style.stroke_color,
-                                is_eraser: false,
-                                is_laser: false,
-                                is_stylus,
-                            }),
-                            WhiteboardTool::Eraser => Some(BrushCursorOverlay {
-                                screen_x: hx,
-                                screen_y: hy,
-                                radius_px: if cur_eraser_mode == EraserMode::Point {
-                                    cur_eraser_rad
-                                } else {
-                                    10.0
-                                },
-                                color: "#64748b",
-                                is_eraser: true,
-                                is_laser: false,
-                                is_stylus,
-                            }),
-                            WhiteboardTool::Laser => Some(BrushCursorOverlay {
-                                screen_x: hx,
-                                screen_y: hy,
-                                radius_px: 6.0,
-                                color: &cur_laser_color,
-                                is_eraser: false,
-                                is_laser: true,
-                                is_stylus,
-                            }),
-                            _ => None,
-                        })
-                    } else {
-                        None
-                    };
-                    let (marquee, lasso_snap, lasso_cands, binding_hi) = match &*drag_inner.borrow()
-                    {
-                        DragAction::Marquee {
-                            start_wx,
-                            start_wy,
-                            curr_wx,
-                            curr_wy,
-                        } => (
-                            Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
-                            None,
-                            None,
-                            None,
-                        ),
-                        DragAction::Create {
-                            element_id,
-                            binding_highlight,
-                            ..
-                        } => {
-                            let text_preview =
-                                page.elements.iter().find(|e| e.id == *element_id).and_then(|el| {
-                                    if matches!(el.kind, ElementKind::Text { .. })
-                                        && (el.width.abs() > 2.0 || el.height.abs() > 2.0)
-                                    {
-                                        Some((el.x, el.y, el.x + el.width, el.y + el.height))
+                    let _ = notebook.try_with_untracked(|nb| {
+                        let Some(page) = nb.active_page() else {
+                            return;
+                        };
+                        let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                        let dark = is_dark.try_get_untracked().unwrap_or(false);
+                        let edit_id = editing_text
+                            .try_get_untracked()
+                            .flatten()
+                            .map(|e| e.element_id);
+                        let now = now_ms() as f64;
+                        let cur_laser_style =
+                            laser_style.try_get_untracked().unwrap_or(LaserStyle::Beam);
+                        let cur_laser_color = laser_color
+                            .try_get_untracked()
+                            .unwrap_or_else(|| "#ef4444".to_string());
+                        let laser_ttl = match cur_laser_style {
+                            LaserStyle::Dot => 200.0,
+                            LaserStyle::Beam => 900.0,
+                            LaserStyle::Trail => 1650.0,
+                        };
+                        laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
+                        eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
+                        let laser_snap = laser_inner.borrow().clone();
+                        let eraser_snap = eraser_inner.borrow().clone();
+                        let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+                        let cur_style = default_style.try_get_untracked().unwrap_or_default();
+                        let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
+                        let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
+                        let is_space = space_down.try_get_untracked().unwrap_or(false);
+                        let brush_cursor = if !nb.view_mode && !is_space {
+                            hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
+                                WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                                    screen_x: hx,
+                                    screen_y: hy,
+                                    radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5)
+                                        .clamp(2.0, 64.0),
+                                    color: &cur_style.stroke_color,
+                                    is_eraser: false,
+                                    is_laser: false,
+                                    is_stylus,
+                                }),
+                                WhiteboardTool::Eraser => Some(BrushCursorOverlay {
+                                    screen_x: hx,
+                                    screen_y: hy,
+                                    radius_px: if cur_eraser_mode == EraserMode::Point {
+                                        cur_eraser_rad
                                     } else {
-                                        None
-                                    }
-                                });
-                            (text_preview, None, None, binding_highlight.clone())
-                        }
-                        DragAction::EditLinearPoint {
-                            binding_highlight, ..
-                        } => (None, None, None, binding_highlight.clone()),
-                        DragAction::Move {
-                            pending_arrow_snap, ..
-                        } => (
-                            None,
-                            None,
-                            None,
-                            pending_arrow_snap
-                                .as_ref()
-                                .map(|(_, _, cand)| cand.element_id.clone()),
-                        ),
-                        DragAction::Lasso {
-                            points, candidates, ..
-                        } => (None, Some(points.clone()), Some(candidates.clone()), None),
-                        _ => (None, None, None, None),
-                    };
+                                        10.0
+                                    },
+                                    color: "#64748b",
+                                    is_eraser: true,
+                                    is_laser: false,
+                                    is_stylus,
+                                }),
+                                WhiteboardTool::Laser => Some(BrushCursorOverlay {
+                                    screen_x: hx,
+                                    screen_y: hy,
+                                    radius_px: 6.0,
+                                    color: &cur_laser_color,
+                                    is_eraser: false,
+                                    is_laser: true,
+                                    is_stylus,
+                                }),
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        };
+                        let (marquee, lasso_snap, lasso_cands, binding_hi) =
+                            match &*drag_inner.borrow() {
+                                DragAction::Marquee {
+                                    start_wx,
+                                    start_wy,
+                                    curr_wx,
+                                    curr_wy,
+                                } => (
+                                    Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                                DragAction::Create {
+                                    element_id,
+                                    binding_highlight,
+                                    ..
+                                } => {
+                                    let text_preview = page
+                                        .elements
+                                        .iter()
+                                        .find(|e| e.id == *element_id)
+                                        .and_then(|el| {
+                                            if matches!(el.kind, ElementKind::Text { .. })
+                                                && (el.width.abs() > 2.0 || el.height.abs() > 2.0)
+                                            {
+                                                Some((
+                                                    el.x,
+                                                    el.y,
+                                                    el.x + el.width,
+                                                    el.y + el.height,
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    (text_preview, None, None, binding_highlight.clone())
+                                }
+                                DragAction::EditLinearPoint {
+                                    binding_highlight, ..
+                                } => (None, None, None, binding_highlight.clone()),
+                                DragAction::Move {
+                                    pending_arrow_snap, ..
+                                } => (
+                                    None,
+                                    None,
+                                    None,
+                                    pending_arrow_snap
+                                        .as_ref()
+                                        .map(|(_, _, cand)| cand.element_id.clone()),
+                                ),
+                                DragAction::Lasso {
+                                    points, candidates, ..
+                                } => (None, Some(points.clone()), Some(candidates.clone()), None),
+                                _ => (None, None, None, None),
+                            };
 
-                    let canvas_el: &HtmlCanvasElement = &canvas;
-                    let overlay = RenderOverlay {
-                        selected_ids: &sel,
-                        marquee,
-                        lasso_points: lasso_snap.as_deref(),
-                        lasso_candidates: lasso_cands.as_ref(),
-                        laser_trail: &laser_snap,
-                        laser_color: &cur_laser_color,
-                        laser_style: cur_laser_style,
-                        eraser_trail: &eraser_snap,
-                        brush_cursor,
-                        now_ms: now,
-                        editing_text_id: edit_id.as_deref(),
-                        binding_highlight_id: binding_hi.as_deref(),
-                        is_dark: dark,
-                        on_image_loaded: None,
-                    };
-                    render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                    if minimap_open.try_get_untracked().unwrap_or(false) {
-                        if let Some(mm_canvas) = minimap_ref.get_untracked() {
-                            let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
-                            *mm_tf_inner.borrow_mut() = tf;
+                        let canvas_el: &HtmlCanvasElement = &canvas;
+                        let overlay = RenderOverlay {
+                            selected_ids: &sel,
+                            marquee,
+                            lasso_points: lasso_snap.as_deref(),
+                            lasso_candidates: lasso_cands.as_ref(),
+                            laser_trail: &laser_snap,
+                            laser_color: &cur_laser_color,
+                            laser_style: cur_laser_style,
+                            eraser_trail: &eraser_snap,
+                            brush_cursor,
+                            now_ms: now,
+                            editing_text_id: edit_id.as_deref(),
+                            binding_highlight_id: binding_hi.as_deref(),
+                            is_dark: dark,
+                            on_image_loaded: None,
+                        };
+                        render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                        if minimap_open.try_get_untracked().unwrap_or(false) {
+                            if let Some(mm_canvas) = minimap_ref.get_untracked() {
+                                let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
+                                *mm_tf_inner.borrow_mut() = tf;
+                            }
                         }
-                    }
-                    if !laser_snap.is_empty() || !eraser_snap.is_empty() {
-                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                    }
+                        if !laser_snap.is_empty() || !eraser_snap.is_empty() {
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        }
+                    });
                 });
                 let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
                 cb.forget();
@@ -711,16 +814,16 @@ pub fn WhiteboardView() -> impl IntoView {
     }
 
     let push_history = move || {
-        if let Some(nb) = notebook.try_get_untracked() {
+        let _ = notebook.try_with_untracked(|nb| {
             if let Some(page) = nb.active_page() {
                 history_map.update_value(|map| {
                     map.entry(page.id.clone())
                         .or_default()
-                        .push(page.elements.clone());
+                        .push(&page.elements);
                 });
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
             }
-        }
+        });
     };
 
     // Universal file / PDF / image / JSON importer (used by file picker, drag-drop, & Ctrl+V paste)
@@ -824,25 +927,21 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
 
-                // 3. PDF documents: progressive zero-lag import (page 1 immediate, remaining pages yielded)
+                // 3. PDF documents: instant page-count + bounded on-demand page rendering (zero WASM OOM / localStorage bloat)
                 if mime == "application/pdf" || lower.ends_with(".pdf") {
-                    let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
-                        return;
-                    };
-                    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
-                    match crate::pdf_interop::open_pdf_document(&bytes).await {
-                        Ok(info) => {
-                            let count = info.num_pages.min(16);
+                    match crate::pdf_interop::open_raster_pdf_file_document(&file).await {
+                        Ok((handle, num_pages)) => {
+                            let total_pages = (num_pages as usize).max(1);
                             let Ok(first_jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                info.handle,
+                                handle,
                                 1,
-                                1.2,
-                                1100,
-                                0.80,
+                                1.15,
+                                960,
+                                0.76,
                             )
                             .await
                             else {
-                                crate::pdf_interop::close_pdf_document(info.handle);
+                                crate::pdf_interop::close_pdf_document(handle);
                                 toast.error("Could not render PDF pages.");
                                 return;
                             };
@@ -854,6 +953,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             push_history();
                             let ts = now_ms();
                             let eid = next_uid("pdfdoc");
+                            renderer::cache_pdf_page_url(&eid, 0, first_url.clone());
+                            if total_pages > 1 {
+                                renderer::register_live_pdf_handle(&eid, handle);
+                            } else {
+                                crate::pdf_interop::close_pdf_document(handle);
+                            }
                             let mut updated_nb = None;
                             let _ = notebook.try_update(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
@@ -874,6 +979,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             filename: name.clone(),
                                             pages: vec![first_url.clone()],
                                             current_page: 0,
+                                            total_pages,
                                             natural_width: 612,
                                             natural_height: 792,
                                         },
@@ -898,26 +1004,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                 persist_inner(&nb);
                             }
                             toast.success(format!(
-                                "Imported PDF ({count} page{}).",
-                                if count == 1 { "" } else { "s" }
+                                "Imported PDF ({total_pages} page{}).",
+                                if total_pages == 1 { "" } else { "s" }
                             ));
-                            if count > 1 {
-                                let handle = info.handle;
-                                for page_num in 2..=count {
-                                    // Yield to the event loop between pages so canvas stays 60fps responsive
-                                    let yield_promise = js_sys::Promise::new(&mut |resolve, _| {
-                                        if let Some(w) = web_sys::window() {
-                                            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
-                                        } else {
-                                            let _ = resolve.call0(&JsValue::NULL);
-                                        }
-                                    });
-                                    let _ = JsFuture::from(yield_promise).await;
+                            // Lightweight prefetch of page 2 only (in-memory cache; never bloats signal/localStorage)
+                            if total_pages > 1 {
+                                let prefetch_eid = eid.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    crate::pdf_interop::yield_to_ui().await;
+                                    if renderer::get_cached_pdf_page_url(&prefetch_eid, 1).is_some() {
+                                        return;
+                                    }
                                     if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                         handle,
-                                        page_num,
-                                        1.1,
-                                        1024,
+                                        2,
+                                        1.15,
+                                        960,
                                         0.76,
                                     )
                                     .await
@@ -927,23 +1029,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                             &jpg,
                                         );
                                         let url = format!("data:image/jpeg;base64,{b64}");
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                if let Some(el) = p.elements.iter_mut().find(|e| e.id == eid) {
-                                                    if let ElementKind::PdfDocument { pages, .. } = &mut el.kind {
-                                                        pages.push(url);
-                                                    }
-                                                }
-                                            }
-                                        });
+                                        renderer::cache_pdf_page_url(&prefetch_eid, 1, url);
                                     }
-                                }
-                                crate::pdf_interop::close_pdf_document(handle);
-                                if let Some(nb) = notebook.try_get_untracked() {
-                                    persist_inner(&nb);
-                                }
-                            } else {
-                                crate::pdf_interop::close_pdf_document(info.handle);
+                                });
                             }
                         }
                         Err(e) => toast.error(format!("PDF import failed: {e}")),
@@ -1021,28 +1109,28 @@ pub fn WhiteboardView() -> impl IntoView {
     let do_undo = {
         let persist = persist_notebook.clone();
         move || {
-            let mut updated_nb = None;
+            let mut did_change = false;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     let prev = history_map
                         .try_update_value(|map| {
                             map.entry(page.id.clone())
                                 .or_default()
-                                .undo(page.elements.clone())
+                                .undo(&page.elements)
                         })
                         .flatten();
                     if let Some(prev) = prev {
                         page.elements = prev;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
-                        updated_nb = Some(nb.clone());
+                        did_change = true;
                     }
                 }
             });
-            if let Some(nb) = updated_nb {
+            if did_change {
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
-                persist(&nb);
+                let _ = notebook.try_with_untracked(|nb| persist(nb));
             }
         }
     };
@@ -1050,28 +1138,28 @@ pub fn WhiteboardView() -> impl IntoView {
     let do_redo = {
         let persist = persist_notebook.clone();
         move || {
-            let mut updated_nb = None;
+            let mut did_change = false;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     let next = history_map
                         .try_update_value(|map| {
                             map.entry(page.id.clone())
                                 .or_default()
-                                .redo(page.elements.clone())
+                                .redo(&page.elements)
                         })
                         .flatten();
                     if let Some(next) = next {
                         page.elements = next;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
-                        updated_nb = Some(nb.clone());
+                        did_change = true;
                     }
                 }
             });
-            if let Some(nb) = updated_nb {
+            if did_change {
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
-                persist(&nb);
+                let _ = notebook.try_with_untracked(|nb| persist(nb));
             }
         }
     };
@@ -1846,12 +1934,15 @@ pub fn WhiteboardView() -> impl IntoView {
         let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
         let last_erase_rc = last_erase_world.clone();
+        let suppress_ctx_rc = suppress_next_context_menu.clone();
         let redraw = schedule_redraw.clone();
         let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
         move |ev: web_sys::PointerEvent| {
-            if ev.button() != 2 {
+            if ev.button() == 2 {
+                *suppress_ctx_rc.borrow_mut() = false;
+            } else {
                 let _ = context_menu.try_set(None);
                 let _ = ctx_toast.try_set(None);
             }
@@ -1962,6 +2053,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     start_sy: sy,
                     orig_cx: page.camera.x,
                     orig_cy: page.camera.y,
+                    is_right_button: ev.button() == 2,
+                    moved: false,
                 };
                 return;
             }
@@ -2224,22 +2317,23 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
                     // Direct canvas header click for interactive PdfDocument prev/next page navigation
-                    if let ElementKind::PdfDocument { pages, current_page, .. } = &hit.kind {
+                    if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &hit.kind {
                         let (_, y1, x2, y2) = hit.bounds();
                         let header_h = 30.0_f64.min((y2 - y1) * 0.2);
-                        if !pages.is_empty()
+                        let total = (*total_pages).max(pages.len()).max(1);
+                        if total > 1
                             && raw_wy >= y1
                             && raw_wy <= y1 + header_h
                             && raw_wx >= x2 - 96.0
                         {
-                            let total = pages.len();
                             let delta: isize = if raw_wx < x2 - 48.0 { -1 } else { 1 };
                             let next_pg = ((*current_page as isize + delta)
                                 .clamp(0, total.saturating_sub(1) as isize))
                                 as usize;
                             if next_pg != *current_page {
                                 let target_id = hit.id.clone();
-                                let preload_url = pages.get(next_pg).cloned();
+                                let preload_url = renderer::get_cached_pdf_page_url(&target_id, next_pg)
+                                    .or_else(|| pages.get(next_pg).filter(|s| !s.is_empty()).cloned());
                                 let mut updated_nb = None;
                                 let _ = notebook.try_update(|nb_mut| {
                                     if let Some(p) = nb_mut.active_page_mut() {
@@ -2257,6 +2351,52 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if let Some(u) = preload_url {
                                     preload_whiteboard_image(&u, move || {
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                    });
+                                } else if let Some(handle) = renderer::get_live_pdf_handle(&target_id) {
+                                    let render_eid = target_id.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                            handle,
+                                            (next_pg + 1) as u32,
+                                            1.15,
+                                            960,
+                                            0.76,
+                                        )
+                                        .await
+                                        {
+                                            let b64 = base64::Engine::encode(
+                                                &base64::engine::general_purpose::STANDARD,
+                                                &jpg,
+                                            );
+                                            let url = format!("data:image/jpeg;base64,{b64}");
+                                            renderer::cache_pdf_page_url(&render_eid, next_pg, url.clone());
+                                            preload_whiteboard_image(&url, move || {
+                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                            });
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        }
+                                        let prefetch_pg = next_pg + 1;
+                                        if prefetch_pg < total
+                                            && renderer::get_cached_pdf_page_url(&render_eid, prefetch_pg).is_none()
+                                        {
+                                            crate::pdf_interop::yield_to_ui().await;
+                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle,
+                                                (prefetch_pg + 1) as u32,
+                                                1.15,
+                                                960,
+                                                0.76,
+                                            )
+                                            .await
+                                            {
+                                                let b64 = base64::Engine::encode(
+                                                    &base64::engine::general_purpose::STANDARD,
+                                                    &jpg,
+                                                );
+                                                let url = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&render_eid, prefetch_pg, url);
+                                            }
+                                        }
                                     });
                                 }
                                 let mut sel_only = HashSet::new();
@@ -2534,16 +2674,18 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     });
                 }
-                if let Some(nb) = notebook.try_get_untracked() {
+                let _ = notebook.try_with_untracked(|nb| {
                     if let Some(p) = nb.active_page() {
                         *drag_rc.borrow_mut() = DragAction::Pan {
                             start_sx: sx,
                             start_sy: sy,
                             orig_cx: p.camera.x,
                             orig_cy: p.camera.y,
+                            is_right_button: false,
+                            moved: true,
                         };
                     }
-                }
+                });
             }
 
             let action = drag_rc.borrow().clone();
@@ -2569,13 +2711,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mid_y = (pts[0].1 + pts[1].1) * 0.5;
                             let new_z = (orig_zoom * (curr_dist / start_dist)).clamp(0.1, 6.0);
                             let ratio = new_z / orig_zoom;
-                            let _ = notebook.try_update(|nb| {
+                            notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
                                     p.camera.zoom = new_z;
                                     p.camera.x = mid_x - (start_mid_x - orig_cx) * ratio;
                                     p.camera.y = mid_y - (start_mid_y - orig_cy) * ratio;
                                 }
                             });
+                            redraw();
                         }
                     }
                 }
@@ -2584,13 +2727,29 @@ pub fn WhiteboardView() -> impl IntoView {
                     start_sy,
                     orig_cx,
                     orig_cy,
+                    is_right_button,
+                    moved,
                 } => {
-                    let _ = notebook.try_update(|nb| {
+                    let dx = sx - start_sx;
+                    let dy = sy - start_sy;
+                    if is_right_button && !moved {
+                        if dx.hypot(dy) <= 4.0 {
+                            return;
+                        }
+                        if let DragAction::Pan {
+                            moved: ref mut m, ..
+                        } = &mut *drag_rc.borrow_mut()
+                        {
+                            *m = true;
+                        }
+                    }
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
-                            p.camera.x = orig_cx + (sx - start_sx);
-                            p.camera.y = orig_cy + (sy - start_sy);
+                            p.camera.x = orig_cx + dx;
+                            p.camera.y = orig_cy + dy;
                         }
                     });
+                    redraw();
                 }
                 DragAction::Create {
                     element_id,
@@ -2603,7 +2762,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let is_pen = ptype == "pen";
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                     let mut arrow_binding_hi: Option<Option<String>> = None;
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let cam = p.camera.clone();
                             let snap = p.snap_to_grid;
@@ -2746,6 +2905,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             *binding_highlight = hi;
                         }
                     }
+                    redraw();
                 }
                 DragAction::EditLinearPoint {
                     element_id,
@@ -2755,7 +2915,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let shift = ev.shift_key();
                     let alt = ev.alt_key();
                     let mut new_binding_hi: Option<String> = None;
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let cam = p.camera.clone();
                             let snap = p.snap_to_grid;
@@ -2884,6 +3044,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     {
                         *binding_highlight = new_binding_hi;
                     }
+                    redraw();
                 }
                 DragAction::Move {
                     start_wx,
@@ -2893,7 +3054,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } => {
                     let alt = ev.alt_key();
                     let mut new_pending_snap: Option<(String, bool, SnapBindingCandidate)> = None;
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
@@ -2926,6 +3087,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     {
                         *pending_arrow_snap = new_pending_snap;
                     }
+                    redraw();
                 }
                 DragAction::Resize {
                     handle,
@@ -2934,7 +3096,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     originals,
                 } => {
                     let keep_aspect = ev.shift_key();
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
@@ -2949,6 +3111,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             update_bound_arrows(&mut p.elements, &moved_ids);
                         }
                     });
+                    redraw();
                 }
                 DragAction::Rotate {
                     cx,
@@ -2957,7 +3120,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     originals,
                 } => {
                     let snap_15 = ev.shift_key();
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let mut delta = (raw_wy - cy).atan2(raw_wx - cx) - start_angle;
@@ -2975,11 +3138,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             update_bound_arrows(&mut p.elements, &moved_ids);
                         }
                     });
+                    redraw();
                 }
                 DragAction::Marquee {
                     start_wx, start_wy, ..
                 } => {
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             *drag_rc.borrow_mut() = DragAction::Marquee {
@@ -2992,14 +3156,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = selected_ids.try_set(ids);
                             redraw();
                         }
-                    }
+                    });
                 }
                 DragAction::Lasso {
                     mut points,
                     base_selection,
                     ..
                 } => {
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let min_d = (2.5 / p.camera.zoom.max(0.25)).clamp(1.0, 6.0);
@@ -3019,10 +3183,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             };
                             redraw();
                         }
-                    }
+                    });
                 }
                 DragAction::Laser => {
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
                             let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                             let t_now = now_ms() as f64;
@@ -3040,7 +3204,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             drop(tr);
                             redraw();
                         }
-                    }
+                    });
                 }
                 DragAction::Erase => {
                     let emode = eraser_mode.try_get_untracked().unwrap_or_default();
@@ -3048,8 +3212,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                     let t_now = now_ms() as f64;
                     let cam_opt = notebook
-                        .try_get_untracked()
-                        .and_then(|nb| nb.active_page().map(|p| p.camera.clone()));
+                        .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
+                        .flatten();
                     let Some(cam) = cam_opt else {
                         return;
                     };
@@ -3071,7 +3235,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         *last_erase_rc.borrow_mut() = Some(last_pt);
                     }
 
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             match emode {
                                 EraserMode::Stroke => {
@@ -3122,6 +3286,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
         let last_erase_rc = last_erase_world.clone();
+        let suppress_ctx_rc = suppress_next_context_menu.clone();
         let persist = persist_notebook.clone();
         let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
@@ -3133,11 +3298,26 @@ pub fn WhiteboardView() -> impl IntoView {
                 let _ = canvas.release_pointer_capture(ev.pointer_id());
             }
             match action {
+                DragAction::Pan {
+                    is_right_button,
+                    moved,
+                    ..
+                } => {
+                    if is_right_button && moved {
+                        *suppress_ctx_rc.borrow_mut() = true;
+                    }
+                    if moved || !is_right_button {
+                        let _ = notebook.try_update(|_| {});
+                    }
+                }
+                DragAction::Pinch { .. } => {
+                    let _ = notebook.try_update(|_| {});
+                }
                 DragAction::Create { element_id, .. } => {
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
                     let convert_shape = curr_tool == WhiteboardTool::Pencil
-                                && draw_to_shape.try_get_untracked().unwrap_or(false);
-                    let mut updated_nb = None;
+                        && draw_to_shape.try_get_untracked().unwrap_or(false);
+                    let mut did_update = false;
                     let mut open_editor: Option<TextEditState> = None;
                     let dark_now = is_dark.try_get_untracked().unwrap_or(false);
                     let _ = notebook.try_update(|nb| {
@@ -3157,6 +3337,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }
                                 }
+                                if let ElementKind::Freehand {
+                                    ref mut points,
+                                    ref mut pressures,
+                                } = el.kind
+                                {
+                                    let eps = (0.85 / cam.zoom.max(0.5)).clamp(0.45, 1.2);
+                                    decimate_freehand_points(points, pressures, eps);
+                                }
                                 normalize_element_bounds(el);
                                 match &mut el.kind {
                                     ElementKind::Text {
@@ -3170,11 +3358,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let w = el.width.max(80.0);
                                             *wrap_width = Some(w);
                                             el.width = w;
-                                            el.height = el.height.max(*font_size * 1.5);
+                                            el.height = el.height.max(*font_size * 1.4);
                                         } else {
                                             *wrap_width = None;
-                                            el.width = 180.0;
-                                            el.height = *font_size * 1.4;
+                                            el.width = (*font_size * 1.6).max(24.0);
+                                            el.height = *font_size * 1.35;
                                         }
                                         let (esx, esy) = world_to_screen(&cam, el.x, el.y);
                                         open_editor = Some(TextEditState {
@@ -3182,8 +3370,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                             text: String::new(),
                                             screen_x: esx,
                                             screen_y: esy,
-                                            width: (el.width * cam.zoom).max(160.0),
-                                            height: (el.height * cam.zoom).max(*font_size * 1.8 * cam.zoom),
+                                            width: (el.width * cam.zoom).max(24.0),
+                                            height: (el.height * cam.zoom)
+                                                .max(*font_size * 1.35 * cam.zoom),
                                             font_size: *font_size * cam.zoom,
                                             font_family: *font_family,
                                             align: *align,
@@ -3244,11 +3433,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             p.updated_at = now_ms();
                             nb.updated_at = p.updated_at;
-                            updated_nb = Some(nb.clone());
+                            did_update = true;
                         }
                     });
-                    if let Some(nb) = updated_nb {
-                        persist(&nb);
+                    if did_update {
+                        let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                     if let Some(ed) = open_editor {
                         let _ = editing_text.try_set(Some(ed));
@@ -3268,7 +3457,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 DragAction::Move {
                     pending_arrow_snap, ..
                 } => {
-                    let mut updated_nb = None;
+                    let mut did_update = false;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             if let Some((arrow_id, is_start, cand)) = pending_arrow_snap {
@@ -3322,11 +3511,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             p.updated_at = now_ms();
                             nb.updated_at = p.updated_at;
-                            updated_nb = Some(nb.clone());
+                            did_update = true;
                         }
                     });
-                    if let Some(nb) = updated_nb {
-                        persist(&nb);
+                    if did_update {
+                        let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                     redraw();
                 }
@@ -3334,16 +3523,16 @@ pub fn WhiteboardView() -> impl IntoView {
                 | DragAction::Resize { .. }
                 | DragAction::Rotate { .. }
                 | DragAction::Erase => {
-                    let mut updated_nb = None;
+                    let mut did_update = false;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             p.updated_at = now_ms();
                             nb.updated_at = p.updated_at;
-                            updated_nb = Some(nb.clone());
+                            did_update = true;
                         }
                     });
-                    if let Some(nb) = updated_nb {
-                        persist(&nb);
+                    if did_update {
+                        let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                 }
                 DragAction::Lasso {
@@ -3399,8 +3588,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             text: text.clone(),
                             screen_x: esx,
                             screen_y: esy,
-                            width: (hit.width * page.camera.zoom).max(200.0),
-                            height: (hit.height * page.camera.zoom).max(40.0),
+                            width: (hit.width * page.camera.zoom).max(24.0),
+                            height: (hit.height * page.camera.zoom)
+                                .max(font_size * 1.35 * page.camera.zoom),
                             font_size: font_size * page.camera.zoom,
                             font_family: *font_family,
                             align: *align,
@@ -3464,35 +3654,55 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     // Smooth cursor-centered wheel zoom & trackpad two-finger pan
-    let on_wheel = move |ev: web_sys::WheelEvent| {
-        ev.prevent_default();
-        let Some(canvas) = canvas_ref.get_untracked() else {
-            return;
-        };
-        let rect = canvas.get_bounding_client_rect();
-        let sx = ev.client_x() as f64 - rect.left();
-        let sy = ev.client_y() as f64 - rect.top();
-        let dx = ev.delta_x();
-        let dy = ev.delta_y();
-        let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
+    let on_wheel = {
+        let redraw = schedule_redraw.clone();
+        move |ev: web_sys::WheelEvent| {
+            ev.prevent_default();
+            let Some(canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = canvas.get_bounding_client_rect();
+            let sx = ev.client_x() as f64 - rect.left();
+            let sy = ev.client_y() as f64 - rect.top();
+            let dx = ev.delta_x();
+            let dy = ev.delta_y();
+            let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
 
-        let _ = notebook.try_update(|nb| {
-            if let Some(page) = nb.active_page_mut() {
-                if zoom_gesture {
-                    let step = (-dy * 0.0022).clamp(-0.22, 0.22);
-                    let factor = step.exp();
-                    let old_z = page.camera.zoom;
-                    let new_z = (old_z * factor).clamp(0.1, 6.0);
-                    let ratio = new_z / old_z;
-                    page.camera.x = sx - (sx - page.camera.x) * ratio;
-                    page.camera.y = sy - (sy - page.camera.y) * ratio;
-                    page.camera.zoom = new_z;
-                } else {
-                    page.camera.x -= dx;
-                    page.camera.y -= dy;
+            notebook.update_untracked(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    if zoom_gesture {
+                        let step = (-dy * 0.0022).clamp(-0.22, 0.22);
+                        let factor = step.exp();
+                        let old_z = page.camera.zoom;
+                        let new_z = (old_z * factor).clamp(0.1, 6.0);
+                        let ratio = new_z / old_z;
+                        page.camera.x = sx - (sx - page.camera.x) * ratio;
+                        page.camera.y = sy - (sy - page.camera.y) * ratio;
+                        page.camera.zoom = new_z;
+                    } else {
+                        page.camera.x -= dx;
+                        page.camera.y -= dy;
+                    }
                 }
+            });
+            redraw();
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = wheel_sync_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                }
+                let cb = Closure::once(move || {
+                    wheel_sync_timer.set_value(None);
+                    let _ = notebook.try_update(|_| {});
+                });
+                if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    140,
+                ) {
+                    wheel_sync_timer.set_value(Some(handle));
+                }
+                cb.forget();
             }
-        });
+        }
     };
 
     // Image insertion
@@ -3909,49 +4119,61 @@ pub fn WhiteboardView() -> impl IntoView {
                             redraw();
                         }
                     }
-                    on:contextmenu=move |ev: web_sys::MouseEvent| {
-                        ev.prevent_default();
-                        let _ = show_menu.try_set(false);
-                        let _ = show_more_tools.try_set(false);
-                        let _ = show_zoom_menu.try_set(false);
-                        let _ = open_color_popover.try_set(None);
-                        let Some(canvas) = canvas_ref.get_untracked() else {
-                            return;
-                        };
-                        let rect = canvas.get_bounding_client_rect();
-                        let sx = ev.client_x() as f64 - rect.left();
-                        let sy = ev.client_y() as f64 - rect.top();
-                        let Some(nb) = notebook.try_get_untracked() else {
-                            return;
-                        };
-                        let Some(page) = nb.active_page() else {
-                            return;
-                        };
-                        let (wx, wy) = screen_to_world(&page.camera, sx, sy);
-                        let cur_sel = selected_ids.try_get_untracked().unwrap_or_default();
-                        if let Some(hit) = hit_test_page(page, wx, wy) {
-                            if !cur_sel.contains(&hit.id) {
-                                let mut next_sel = HashSet::new();
-                                next_sel.insert(hit.id.clone());
-                                expand_group_selection(page, &mut next_sel);
-                                let _ = selected_ids.try_set(next_sel);
+                    on:contextmenu={
+                        let suppress_ctx_rc = suppress_next_context_menu.clone();
+                        move |ev: web_sys::MouseEvent| {
+                            ev.prevent_default();
+                            if *suppress_ctx_rc.borrow() {
+                                *suppress_ctx_rc.borrow_mut() = false;
+                                return;
                             }
+                            let _ = show_menu.try_set(false);
+                            let _ = show_more_tools.try_set(false);
+                            let _ = show_zoom_menu.try_set(false);
+                            let _ = open_color_popover.try_set(None);
+                            let Some(canvas) = canvas_ref.get_untracked() else {
+                                return;
+                            };
+                            let rect = canvas.get_bounding_client_rect();
+                            let sx = ev.client_x() as f64 - rect.left();
+                            let sy = ev.client_y() as f64 - rect.top();
+                            let _ = notebook.try_with_untracked(|nb| {
+                                let Some(page) = nb.active_page() else {
+                                    return;
+                                };
+                                let (wx, wy) = screen_to_world(&page.camera, sx, sy);
+                                let cur_sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                let has_sel = if let Some(hit) = hit_test_page(page, wx, wy) {
+                                    if !cur_sel.contains(&hit.id) {
+                                        let mut next_sel = HashSet::new();
+                                        next_sel.insert(hit.id.clone());
+                                        expand_group_selection(page, &mut next_sel);
+                                        let _ = selected_ids.try_set(next_sel);
+                                    }
+                                    true
+                                } else {
+                                    if !cur_sel.is_empty() {
+                                        let _ = selected_ids.try_set(HashSet::new());
+                                    }
+                                    false
+                                };
+                                let menu_w = 248.0;
+                                let menu_h = if has_sel { 490.0 } else { 156.0 };
+                                let stage_w = rect.width().max(menu_w + 16.0);
+                                let stage_h = rect.height().max(menu_h + 16.0);
+                                let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
+                                let clamped_y = sy.clamp(8.0, (stage_h - menu_h - 8.0).max(8.0));
+                                let flip_sub_left = clamped_x + menu_w + 186.0 > stage_w;
+                                let _ = context_menu.try_set(Some(ContextMenuState {
+                                    screen_x: clamped_x,
+                                    screen_y: clamped_y,
+                                    world_x: wx,
+                                    world_y: wy,
+                                    arrange_open: false,
+                                    flip_sub_left,
+                                }));
+                            });
                         }
-                        let menu_w = 248.0;
-                        let menu_h = 490.0;
-                        let stage_w = rect.width().max(menu_w + 16.0);
-                        let stage_h = rect.height().max(menu_h + 16.0);
-                        let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
-                        let clamped_y = sy.clamp(8.0, (stage_h - menu_h - 8.0).max(8.0));
-                        let flip_sub_left = clamped_x + menu_w + 186.0 > stage_w;
-                        let _ = context_menu.try_set(Some(ContextMenuState {
-                            screen_x: clamped_x,
-                            screen_y: clamped_y,
-                            world_x: wx,
-                            world_y: wy,
-                            arrange_open: false,
-                            flip_sub_left,
-                        }));
                     }
                     on:dblclick=on_dblclick
                     on:wheel=on_wheel
@@ -3965,9 +4187,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let can_group = sel.len() >= 2;
                     let has_clip = clipboard.with(|items| !items.is_empty());
                     let has_copied_style = copied_style.get().is_some();
-                    let (all_grouped, all_locked, has_text_sel) = notebook
-                        .try_get_untracked()
-                        .and_then(|nb| {
+                    let (all_grouped, all_locked, has_text_sel, show_grid_now) = notebook
+                        .try_with_untracked(|nb| {
                             let p = nb.active_page()?;
                             let items: Vec<&WhiteboardElement> =
                                 p.elements.iter().filter(|e| sel.contains(&e.id)).collect();
@@ -3977,12 +4198,15 @@ pub fn WhiteboardView() -> impl IntoView {
                             let ht = items
                                 .iter()
                                 .any(|e| matches!(e.kind, ElementKind::Text { .. }));
-                            Some((ag, al, ht))
+                            Some((ag, al, ht, p.show_grid))
                         })
-                        .unwrap_or((false, false, false));
+                        .flatten()
+                        .unwrap_or((false, false, false, false));
 
                     let del_cut = del_for_ctx.clone();
                     let persist_paste = persist_for_ctx.clone();
+                    let persist_paste_blank = persist_for_ctx.clone();
+                    let persist_grid_blank = persist_for_ctx.clone();
                     let persist_frame = persist_for_ctx.clone();
                     let persist_style = persist_for_ctx.clone();
                     let persist_wrap = persist_for_ctx.clone();
@@ -4007,11 +4231,119 @@ pub fn WhiteboardView() -> impl IntoView {
                         <div
                             class="wb-ctx-menu"
                             role="menu"
-                            aria-label="Selection context menu"
+                            aria-label=if has_sel { "Selection context menu" } else { "Canvas context menu" }
                             style:left=format!("{:.0}px", cm.screen_x)
                             style:top=format!("{:.0}px", cm.screen_y)
                             on:contextmenu=move |ev: web_sys::MouseEvent| ev.prevent_default()
                         >
+                            {(!has_sel).then(move || {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        disabled=!has_clip
+                                        on:click=move |_| {
+                                            let items = clipboard.try_get_untracked().unwrap_or_default();
+                                            if !items.is_empty() {
+                                                push_history();
+                                                let mut min_x = f64::INFINITY;
+                                                let mut min_y = f64::INFINITY;
+                                                for el in &items {
+                                                    let (x1, y1, _, _) = el.bounds();
+                                                    min_x = min_x.min(x1);
+                                                    min_y = min_y.min(y1);
+                                                }
+                                                let dx = if min_x.is_finite() { wx_paste - min_x } else { 20.0 };
+                                                let dy = if min_y.is_finite() { wy_paste - min_y } else { 20.0 };
+                                                let ts = now_ms();
+                                                let mut new_sel = HashSet::new();
+                                                let _ = notebook.try_update(|nb| {
+                                                    if let Some(p) = nb.active_page_mut() {
+                                                        let mut z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                        for item in items {
+                                                            z += 1;
+                                                            let mut c = item;
+                                                            c.id = next_uid("el");
+                                                            c.x += dx;
+                                                            c.y += dy;
+                                                            c.z_index = z;
+                                                            c.updated_at = ts;
+                                                            new_sel.insert(c.id.clone());
+                                                            p.elements.push(c);
+                                                        }
+                                                        p.updated_at = ts;
+                                                        nb.updated_at = ts;
+                                                    }
+                                                });
+                                                let _ = selected_ids.try_set(new_sel);
+                                                let _ = notebook.try_with_untracked(|nb| persist_paste_blank(nb));
+                                            }
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>"Paste"</span>
+                                        <span class="wb-menu-kbd">"Ctrl+V"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_with_untracked(|nb| {
+                                                if let Some(p) = nb.active_page() {
+                                                    let all: HashSet<String> = p
+                                                        .elements
+                                                        .iter()
+                                                        .filter(|e| !e.locked)
+                                                        .map(|e| e.id.clone())
+                                                        .collect();
+                                                    let _ = selected_ids.try_set(all);
+                                                }
+                                            });
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>"Select all"</span>
+                                        <span class="wb-menu-kbd">"Ctrl+A"</span>
+                                    </button>
+                                    <div class="wb-menu-sep" />
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    p.camera.zoom = 1.0;
+                                                    p.camera.x = 0.0;
+                                                    p.camera.y = 0.0;
+                                                }
+                                            });
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>"Reset view"</span>
+                                        <span class="wb-menu-kbd">"100%"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    p.show_grid = !p.show_grid;
+                                                    p.updated_at = now_ms();
+                                                    nb.updated_at = p.updated_at;
+                                                }
+                                            });
+                                            let _ = notebook.try_with_untracked(|nb| persist_grid_blank(nb));
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>{if show_grid_now { "Hide grid" } else { "Show grid" }}</span>
+                                        <span class="wb-menu-kbd">"Ctrl+'"</span>
+                                    </button>
+                                }
+                            })}
+                            {has_sel.then(move || view! {
                             // Group 1: Cut / Copy / Paste
                             <button
                                 type="button"
@@ -4637,6 +4969,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 <span>"Delete"</span>
                                 <span class="wb-menu-kbd">"Delete"</span>
                             </button>
+                            })}
                         </div>
                     })
                 }}
@@ -4645,25 +4978,403 @@ pub fn WhiteboardView() -> impl IntoView {
                     <div class="wb-ctx-toast" role="status" aria-live="polite">{msg}</div>
                 })}
 
+                // Floating PDF Card Action Bar (visible above selected PdfDocument)
+                {move || {
+                    if editing_text.get().is_some() {
+                        return None;
+                    }
+                    let sel = selected_ids.get();
+                    if sel.len() != 1 {
+                        return None;
+                    }
+                    let nb_now = notebook.get();
+                    if nb_now.view_mode {
+                        return None;
+                    }
+                    let page = nb_now.active_page()?;
+                    let el = page.elements.iter().find(|e| sel.contains(&e.id))?;
+                    let ElementKind::PdfDocument {
+                        pages,
+                        current_page,
+                        total_pages,
+                        natural_width,
+                        natural_height,
+                        ..
+                    } = &el.kind
+                    else {
+                        return None;
+                    };
+                    let total = (*total_pages).max(pages.len()).max(1);
+                    let cur = (*current_page).min(total.saturating_sub(1));
+                    let (sx, sy) = world_to_screen(&page.camera, el.x, el.y);
+                    let bar_left = sx.max(12.0);
+                    let bar_top = (sy - 44.0).max(12.0);
+                    let pdf_id = el.id.clone();
+                    let src_x = el.x;
+                    let src_y = el.y;
+                    let src_w = el.width;
+                    let src_h = el.height;
+                    let nat_w = *natural_width;
+                    let nat_h = *natural_height;
+                    let pages_snap = pages.clone();
+
+                    let id_prev = pdf_id.clone();
+                    let id_next = pdf_id.clone();
+                    let id_ext_one = pdf_id.clone();
+                    let id_ext_all = pdf_id.clone();
+                    let pages_prev = pages_snap.clone();
+                    let pages_next = pages_snap.clone();
+                    let pages_one = pages_snap.clone();
+                    let pages_all = pages_snap;
+                    let p_bar_prev = persist_notebook.clone();
+                    let p_bar_next = persist_notebook.clone();
+                    let p_bar_one = persist_notebook.clone();
+                    let p_bar_all = persist_notebook.clone();
+
+                    Some(view! {
+                        <div
+                            class="wb-pdf-float-bar"
+                            style=format!(
+                                "position:absolute;left:{bar_left:.1}px;top:{bar_top:.1}px;z-index:40;display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:10px;background:var(--surface, #ffffff);border:1px solid var(--border, #e2e8f0);box-shadow:0 4px 14px rgba(15,23,42,0.12);font-size:12px;"
+                            )
+                            on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                        >
+                            <button
+                                type="button"
+                                class="wb-seg-btn"
+                                style="padding:2px 7px;min-width:24px;"
+                                title="Previous PDF page"
+                                disabled=move || cur == 0
+                                on:click=move |_| {
+                                    if cur == 0 {
+                                        return;
+                                    }
+                                    let target_pg = cur - 1;
+                                    let mut out = None;
+                                    let _ = notebook.try_update(|nb_m| {
+                                        if let Some(p) = nb_m.active_page_mut() {
+                                            if let Some(e) = p.elements.iter_mut().find(|e| e.id == id_prev) {
+                                                if let ElementKind::PdfDocument { current_page: ref mut cp, .. } = e.kind {
+                                                    *cp = target_pg;
+                                                    e.updated_at = now_ms();
+                                                }
+                                            }
+                                            out = Some(nb_m.clone());
+                                        }
+                                    });
+                                    if let Some(u) = renderer::get_cached_pdf_page_url(&id_prev, target_pg)
+                                        .or_else(|| pages_prev.get(target_pg).filter(|s| !s.is_empty()).cloned())
+                                    {
+                                        preload_whiteboard_image(&u, move || {
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        });
+                                    } else if let Some(handle) = renderer::get_live_pdf_handle(&id_prev) {
+                                        let eid = id_prev.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                            ).await {
+                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                let url = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&eid, target_pg, url.clone());
+                                                preload_whiteboard_image(&url, move || {
+                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                });
+                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                            }
+                                        });
+                                    }
+                                    if let Some(saved) = out {
+                                        p_bar_prev(&saved);
+                                    }
+                                }
+                            >"‹"</button>
+                            <span style="font-weight:600;min-width:44px;text-align:center;user-select:none;">
+                                {format!("{} / {total}", cur + 1)}
+                            </span>
+                            <button
+                                type="button"
+                                class="wb-seg-btn"
+                                style="padding:2px 7px;min-width:24px;"
+                                title="Next PDF page"
+                                disabled=move || cur + 1 >= total
+                                on:click=move |_| {
+                                    if cur + 1 >= total {
+                                        return;
+                                    }
+                                    let target_pg = cur + 1;
+                                    let mut out = None;
+                                    let _ = notebook.try_update(|nb_m| {
+                                        if let Some(p) = nb_m.active_page_mut() {
+                                            if let Some(e) = p.elements.iter_mut().find(|e| e.id == id_next) {
+                                                if let ElementKind::PdfDocument { current_page: ref mut cp, .. } = e.kind {
+                                                    *cp = target_pg;
+                                                    e.updated_at = now_ms();
+                                                }
+                                            }
+                                            out = Some(nb_m.clone());
+                                        }
+                                    });
+                                    if let Some(u) = renderer::get_cached_pdf_page_url(&id_next, target_pg)
+                                        .or_else(|| pages_next.get(target_pg).filter(|s| !s.is_empty()).cloned())
+                                    {
+                                        preload_whiteboard_image(&u, move || {
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        });
+                                    } else if let Some(handle) = renderer::get_live_pdf_handle(&id_next) {
+                                        let eid = id_next.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                            ).await {
+                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                let url = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&eid, target_pg, url.clone());
+                                                preload_whiteboard_image(&url, move || {
+                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                });
+                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                            }
+                                        });
+                                    }
+                                    if let Some(saved) = out {
+                                        p_bar_next(&saved);
+                                    }
+                                }
+                            >"›"</button>
+                            <span style="width:1px;height:16px;background:var(--border, #e2e8f0);" />
+                            <button
+                                type="button"
+                                class="wb-seg-btn"
+                                style="padding:3px 8px;font-weight:500;"
+                                title="Extract current PDF page onto canvas"
+                                on:click=move |_| {
+                                    let eid = id_ext_one.clone();
+                                    let pages_fallback = pages_one.clone();
+                                    let persist_fn = p_bar_one.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        let cached = renderer::get_cached_pdf_page_url(&eid, cur)
+                                            .or_else(|| pages_fallback.get(cur).filter(|s| !s.is_empty()).cloned());
+                                        let url = if let Some(u) = cached {
+                                            Some(u)
+                                        } else if let Some(handle) = renderer::get_live_pdf_handle(&eid) {
+                                            crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle, (cur + 1) as u32, 1.1, 900, 0.74,
+                                            ).await.ok().map(|jpg| {
+                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                let u = format!("data:image/jpeg;base64,{b64}");
+                                                renderer::cache_pdf_page_url(&eid, cur, u.clone());
+                                                u
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let Some(page_url) = url else {
+                                            toast.error("Re-import PDF to extract uncached pages.");
+                                            return;
+                                        };
+                                        push_history();
+                                        let mut out = None;
+                                        let mut new_id = None;
+                                        let _ = notebook.try_update(|nb_m| {
+                                            if let Some(p) = nb_m.active_page_mut() {
+                                                let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                let ts = now_ms();
+                                                let nid = next_uid("pdfpg");
+                                                new_id = Some(nid.clone());
+                                                p.elements.push(WhiteboardElement {
+                                                    id: nid,
+                                                    x: src_x + src_w + 28.0,
+                                                    y: src_y,
+                                                    width: src_w,
+                                                    height: (src_h - 30.0).max(160.0),
+                                                    angle: 0.0,
+                                                    seed: (ts as u32).max(1),
+                                                    style: ElementStyle::default(),
+                                                    kind: ElementKind::Image {
+                                                        data_url: page_url.clone(),
+                                                        natural_width: nat_w,
+                                                        natural_height: nat_h,
+                                                    },
+                                                    group_ids: Vec::new(),
+                                                    locked: false,
+                                                    z_index: max_z + 1,
+                                                    updated_at: ts,
+                                                });
+                                                p.updated_at = ts;
+                                                nb_m.updated_at = ts;
+                                                out = Some(nb_m.clone());
+                                            }
+                                        });
+                                        preload_whiteboard_image(&page_url, move || {
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        });
+                                        if let Some(nid) = new_id {
+                                            let mut s = HashSet::new();
+                                            s.insert(nid);
+                                            let _ = selected_ids.try_set(s);
+                                            toast.success(format!("Extracted page {}.", cur + 1));
+                                        }
+                                        if let Some(saved) = out {
+                                            persist_fn(&saved);
+                                        }
+                                    });
+                                }
+                            >"Extract Page"</button>
+                            <button
+                                type="button"
+                                class="wb-seg-btn wb-seg-active"
+                                style="padding:3px 9px;font-weight:600;display:inline-flex;align-items:center;gap:4px;"
+                                title="Extract PDF pages onto canvas in a grid (chunked)"
+                                on:click=move |_| {
+                                    let eid = id_ext_all.clone();
+                                    let pages_fallback = pages_all.clone();
+                                    let persist_fn = p_bar_all.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                        let max_extract = total.min(24);
+                                        push_history();
+                                        let pw = src_w.min(300.0);
+                                        let ph = (src_h - 30.0).clamp(160.0, 390.0);
+                                        let mut extracted = 0usize;
+                                        let mut batch: Vec<WhiteboardElement> = Vec::new();
+                                        let mut batch_urls: Vec<String> = Vec::new();
+                                        let ts_base = now_ms();
+                                        for i in 0..max_extract {
+                                            crate::pdf_interop::yield_to_ui().await;
+                                            let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, i)
+                                                .or_else(|| pages_fallback.get(i).filter(|s| !s.is_empty()).cloned())
+                                            {
+                                                Some(u)
+                                            } else if let Some(handle) = handle_opt {
+                                                crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                    handle, (i + 1) as u32, 0.95, 760, 0.68,
+                                                ).await.ok().map(|jpg| {
+                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                    let u = format!("data:image/jpeg;base64,{b64}");
+                                                    renderer::cache_pdf_page_url(&eid, i, u.clone());
+                                                    u
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(u) = url {
+                                                let col = (extracted % 3) as f64;
+                                                let row = (extracted / 3) as f64;
+                                                batch_urls.push(u.clone());
+                                                batch.push(WhiteboardElement {
+                                                    id: next_uid("pdfpg"),
+                                                    x: src_x + src_w + 32.0 + col * (pw + 24.0),
+                                                    y: src_y + row * (ph + 24.0),
+                                                    width: pw,
+                                                    height: ph,
+                                                    angle: 0.0,
+                                                    seed: (ts_base as u32).wrapping_add(i as u32).max(1),
+                                                    style: ElementStyle::default(),
+                                                    kind: ElementKind::Image {
+                                                        data_url: u,
+                                                        natural_width: nat_w,
+                                                        natural_height: nat_h,
+                                                    },
+                                                    group_ids: Vec::new(),
+                                                    locked: false,
+                                                    z_index: 0,
+                                                    updated_at: ts_base,
+                                                });
+                                                extracted += 1;
+                                            }
+                                            if batch.len() >= 4 || i + 1 == max_extract {
+                                                if !batch.is_empty() {
+                                                    let to_insert = std::mem::take(&mut batch);
+                                                    let urls = std::mem::take(&mut batch_urls);
+                                                    let _ = notebook.try_update(|nb_m| {
+                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                            let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                            for mut el in to_insert {
+                                                                max_z += 1;
+                                                                el.z_index = max_z;
+                                                                p.elements.push(el);
+                                                            }
+                                                            p.updated_at = now_ms();
+                                                            nb_m.updated_at = p.updated_at;
+                                                        }
+                                                    });
+                                                    for u in &urls {
+                                                        preload_whiteboard_image(u, move || {
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if extracted > 0 {
+                                            if let Some(nb_done) = notebook.try_get_untracked() {
+                                                persist_fn(&nb_done);
+                                            }
+                                            if total > max_extract {
+                                                toast.success(format!("Extracted first {extracted} of {total} PDF pages."));
+                                            } else {
+                                                toast.success(format!("Extracted {extracted} PDF pages."));
+                                            }
+                                        } else {
+                                            toast.error("Re-import PDF to extract uncached pages.");
+                                        }
+                                    });
+                                }
+                            >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <rect x="8" y="2" width="12" height="15" rx="2" />
+                                    <path d="M4 6v14a2 2 0 0 0 2 2h10" />
+                                </svg>
+                                <span>"Extract Pages"</span>
+                            </button>
+                        </div>
+                    })
+                }}
+
                 // Inline Canvas Text Editor Overlay
                 {move || {
                     let ed = editing_text.get()?;
                     let commit_blur = commit_text_edit.clone();
                     let commit_key = commit_text_edit.clone();
+                    let line_h = (ed.font_size * 1.32).max(16.0);
+                    let (box_w, box_h) = if ed.is_sticky {
+                        (ed.wrap_width.unwrap_or(ed.width), ed.height)
+                    } else if let Some(ww) = ed.wrap_width {
+                        let wrapped = wrap_text_lines(&ed.text, ww.max(40.0), ed.font_size);
+                        let h = ((wrapped.len().max(1) as f64) * line_h + 6.0).max(ed.height);
+                        (ww.max(40.0), h)
+                    } else {
+                        let lines: Vec<&str> = ed.text.split('\n').collect();
+                        let max_chars = lines
+                            .iter()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0);
+                        let w = ((max_chars as f64) * ed.font_size * 0.62 + 20.0)
+                            .max(ed.font_size * 1.8)
+                            .max(28.0);
+                        let h = ((lines.len().max(1) as f64) * line_h + 6.0)
+                            .max(line_h + 6.0);
+                        (w, h)
+                    };
+                    let pad_x = if ed.is_sticky { 0.0 } else { 4.5 };
+                    let pad_y = if ed.is_sticky { 0.0 } else { 2.5 };
                     Some(view! {
                         <textarea
                             node_ref=text_editor_ref
                             autofocus=true
                             class=if ed.is_sticky { "wb-text-editor wb-sticky-editor" } else { "wb-text-editor" }
-                            style:left=format!("{}px", ed.screen_x)
-                            style:top=format!("{}px", ed.screen_y)
-                            style:width=ed.wrap_width.map(|w| format!("{w}px")).unwrap_or_default()
-                            style:min-width=format!("{}px", ed.width)
-                            style:min-height=format!("{}px", ed.height)
+                            style:left=format!("{}px", ed.screen_x - pad_x)
+                            style:top=format!("{}px", ed.screen_y - pad_y)
+                            style:width=format!("{box_w}px")
+                            style:height=format!("{box_h}px")
+                            style:min-width=if ed.is_sticky { format!("{}px", ed.width) } else { "24px".to_string() }
+                            style:min-height=if ed.is_sticky { format!("{}px", ed.height) } else { format!("{}px", line_h + 4.0) }
                             style:background=if ed.is_sticky { "transparent" } else { "" }
-                            style:border=if ed.is_sticky { "none" } else { "" }
-                            style:box-shadow=if ed.is_sticky { "none" } else { "" }
-                            style:padding=if ed.is_sticky { "0" } else { "" }
+                            style:border=if ed.is_sticky { "none" } else { "1.5px dashed rgba(99, 102, 241, 0.85)" }
+                            style:box-shadow="none"
+                            style:padding=if ed.is_sticky { "0" } else { "1px 3px" }
                             style:white-space=if ed.wrap_width.is_some() { "pre-wrap" } else { "pre" }
                             style:font-size=format!("{}px", ed.font_size)
                             style:font-family=ed.font_family.css_stack()
@@ -5319,21 +6030,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 {move || show_properties.get().then(|| {
                     let upd_stroke = update_selected_elements.clone();
                     let upd_stroke_pick = update_selected_elements.clone();
-                    let upd_fill = update_selected_elements.clone();
-                    let upd_fill_pick = update_selected_elements.clone();
-                    let upd_fill_style = update_selected_elements.clone();
-                    let upd_sw = update_selected_elements.clone();
-                    let upd_ss = update_selected_elements.clone();
-                    let upd_rough = update_selected_elements.clone();
-                    let upd_round = update_selected_elements.clone();
                     let upd_op = update_selected_elements.clone();
-                    let upd_route = update_selected_elements.clone();
-                    let upd_sh = update_selected_elements.clone();
-                    let upd_eh = update_selected_elements.clone();
-                    let upd_fs = update_selected_elements.clone();
-                    let upd_ff = update_selected_elements.clone();
-                    let upd_align = update_selected_elements.clone();
-                    let upd_wrap = update_selected_elements.clone();
                     let update_background = update_selected_elements.clone();
                     let update_stroke = update_selected_elements.clone();
                     let update_shape = update_selected_elements.clone();
@@ -5547,8 +6244,8 @@ pub fn WhiteboardView() -> impl IntoView {
 
                             // Background Fill (+ Fill Style only for shapes)
                             {move || {
-                                let (has_pen, has_shape, _, _, _, has_sticky) = prop_ctx.get();
-                                let show_bg = has_pen || has_shape || has_sticky;
+                                let (_, has_shape, _, _, _, has_sticky) = prop_ctx.get();
+                                let show_bg = has_shape || has_sticky;
                                 let u_fill = update_background.clone();
                                 let u_fill_pick = update_background.clone();
                                 let u_fill_style = update_background.clone();
@@ -6106,345 +6803,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                 })
                             }}
 
-                            // Background Fill + Fill Style
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Background"</span>
-                                <div class="wb-swatches">
-                                    {FILL_SWATCHES.into_iter().map(|c| {
-                                        let u = upd_fill.clone();
-                                        let is_tr = c == "transparent";
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || {
-                                                    let active = default_style.get().fill_color == c;
-                                                    match (active, is_tr) {
-                                                        (true, true) => "wb-swatch transparent active",
-                                                        (true, false) => "wb-swatch active",
-                                                        (false, true) => "wb-swatch transparent",
-                                                        (false, false) => "wb-swatch",
-                                                    }
-                                                }
-                                                style:background-color=if is_tr { "" } else { c }
-                                                title=c
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.fill_color = c.to_string());
-                                                    u(Rc::new(move |el| el.style.fill_color = c.to_string()));
-                                                }
-                                            />
-                                        }
-                                    }).collect_view()}
-                                    <input
-                                        type="color"
-                                        class="wb-color-picker"
-                                        title="Custom fill color"
-                                        prop:value=move || {
-                                            let fc = default_style.get().fill_color;
-                                            if fc == "transparent" { "#ffffff".to_string() } else { fc }
-                                        }
-                                        on:input=move |ev| {
-                                            let c = event_target_value(&ev);
-                                            let c2 = c.clone();
-                                            let _ = default_style.try_update(|s| s.fill_color = c.clone());
-                                            upd_fill_pick(Rc::new(move |el| el.style.fill_color = c2.clone()));
-                                        }
-                                    />
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(FillStyle::Hachure, "Hachure"), (FillStyle::CrossHatch, "Cross"), (FillStyle::Solid, "Solid")].into_iter().map(|(fs, lbl)| {
-                                        let u = upd_fill_style.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.fill_style = fs);
-                                                    u(Rc::new(move |el| el.style.fill_style = fs));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Stroke Width & Style
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Stroke width & style"</span>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(1.5, "Thin", IconKind::StrokeThin), (2.5, "Bold", IconKind::StrokeBold), (4.5, "Extra bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
-                                        let u = upd_sw.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if (default_style.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                    u(Rc::new(move |el| el.style.stroke_width = w));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
-                                        let u = upd_ss.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.stroke_style = ss);
-                                                    u(Rc::new(move |el| el.style.stroke_style = ss));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Sloppiness & Edges
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Sloppiness & Edges"</span>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(0u8, "Architect", IconKind::RoughArchitect), (1u8, "Artist", IconKind::RoughArtist), (2u8, "Cartoonist", IconKind::RoughCartoon)].into_iter().map(|(r, lbl, icon)| {
-                                        let u = upd_rough.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.roughness = r);
-                                                    u(Rc::new(move |el| el.style.roughness = r));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-2">
-                                    {[(0.0, "Sharp corners", IconKind::EdgeSharp), (10.0, "Round corners", IconKind::EdgeRound)].into_iter().map(|(rd, lbl, icon)| {
-                                        let u = upd_round.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if (default_style.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.roundness = rd);
-                                                    u(Rc::new(move |el| el.style.roundness = rd));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Arrow Routing & Start/End Arrowheads
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Arrow routing & heads"</span>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(ArrowRouting::Straight, "Straight"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
-                                        let u = upd_route.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_routing.get() == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_routing.try_set(rt);
-                                                    u(Rc::new(move |el| {
-                                                        if let ElementKind::Arrow { routing, .. } = &mut el.kind {
-                                                            *routing = rt;
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-5" title="Start arrowhead">
-                                    {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "←"), (Arrowhead::Triangle, "◀"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
-                                        let u = upd_sh.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_start_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=format!("Start head: {ah:?}")
-                                                on:click=move |_| {
-                                                    let _ = default_start_head.try_set(ah);
-                                                    u(Rc::new(move |el| {
-                                                        if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
-                                                            *start_head = ah;
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-5" title="End arrowhead">
-                                    {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "→"), (Arrowhead::Triangle, "▶"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
-                                        let u = upd_eh.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_end_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=format!("End head: {ah:?}")
-                                                on:click=move |_| {
-                                                    let _ = default_end_head.try_set(ah);
-                                                    u(Rc::new(move |el| {
-                                                        if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
-                                                            *end_head = ah;
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Typography
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Typography"</span>
-                                <div class="wb-seg wb-seg-4">
-                                    {[(16.0, "S"), (22.0, "M"), (30.0, "L"), (42.0, "XL")].into_iter().map(|(fs, lbl)| {
-                                        let u = upd_fs.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if (default_font_size.get() - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_font_size.try_set(fs);
-                                                    u(Rc::new(move |el| {
-                                                        match &mut el.kind {
-                                                            ElementKind::Text { font_size, .. }
-                                                            | ElementKind::StickyNote { font_size, .. } => {
-                                                                *font_size = fs;
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(FontFamily::Hand, "Hand"), (FontFamily::Sans, "Sans"), (FontFamily::Mono, "Mono")].into_iter().map(|(ff, lbl)| {
-                                        let u = upd_ff.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_font_family.get() == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_font_family.try_set(ff);
-                                                    u(Rc::new(move |el| {
-                                                        match &mut el.kind {
-                                                            ElementKind::Text { font_family, .. }
-                                                            | ElementKind::StickyNote { font_family, .. } => {
-                                                                *font_family = ff;
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(TextAlign::Left, IconKind::AlignLeft), (TextAlign::Center, IconKind::AlignCenter), (TextAlign::Right, IconKind::AlignRight)].into_iter().map(|(al, ic)| {
-                                        let u = upd_align.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_text_align.get() == al { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_text_align.try_set(al);
-                                                    u(Rc::new(move |el| {
-                                                        match &mut el.kind {
-                                                            ElementKind::Text { align, .. }
-                                                            | ElementKind::StickyNote { align, .. } => {
-                                                                *align = al;
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    }));
-                                                }
-                                            ><Icon kind=ic size=13 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                {move || {
-                                    let sel = selected_ids.get();
-                                    let nb_now = notebook.get();
-                                    let text_wrap_state = nb_now.active_page().and_then(|p| {
-                                        p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                            if let ElementKind::Text { wrap_width, .. } = &e.kind {
-                                                Some(wrap_width.is_some())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    });
-                                    let u_wrap = upd_wrap.clone();
-                                    text_wrap_state.map(|is_wrapped| {
-                                        let u1 = u_wrap.clone();
-                                        let u2 = u_wrap;
-                                        view! {
-                                            <div class="wb-seg wb-seg-2" style="margin-top: 6px;">
-                                                <button
-                                                    type="button"
-                                                    class=if is_wrapped { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                    title="Wrap text to box width"
-                                                    on:click=move |_| {
-                                                        u1(Rc::new(|el| {
-                                                            let cur_w = el.width.max(180.0);
-                                                            if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
-                                                                *wrap_width = Some(cur_w);
-                                                                let lines = wrap_text_lines(text, cur_w, *font_size);
-                                                                el.width = cur_w;
-                                                                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(28.0);
-                                                            }
-                                                        }));
-                                                    }
-                                                >"Wrap"</button>
-                                                <button
-                                                    type="button"
-                                                    class=if !is_wrapped { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                    title="Single-line / auto-width text"
-                                                    on:click=move |_| {
-                                                        u2(Rc::new(|el| {
-                                                            if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
-                                                                *wrap_width = None;
-                                                                let lines: Vec<&str> = text.split('\n').collect();
-                                                                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-                                                                el.width = ((max_chars as f64) * (*font_size) * 0.62).max(60.0);
-                                                                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.35).max(28.0);
-                                                            }
-                                                        }));
-                                                    }
-                                                >"Single-line"</button>
-                                            </div>
-                                        }
-                                    })
-                                }}
-                            </div>
-
                             // Interactive Multi-Page PDF Container Controls
                             {move || {
                                 let sel = selected_ids.get();
                                 let nb_now = notebook.get();
                                 let pdf_info = nb_now.active_page().and_then(|p| {
                                     p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                        if let ElementKind::PdfDocument { pages, current_page, .. } = &e.kind {
-                                            Some((e.id.clone(), *current_page, pages.len()))
+                                        if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &e.kind {
+                                            Some((e.id.clone(), *current_page, (*total_pages).max(pages.len()).max(1)))
                                         } else {
                                             None
                                         }
@@ -6471,6 +6837,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     disabled=move || cur_pg == 0
                                                     on:click=move |_| {
                                                         let mut out = None;
+                                                        let mut target_pg = None;
                                                         let mut preload_url = None;
                                                         let _ = notebook.try_update(|nb_m| {
                                                             if let Some(p) = nb_m.active_page_mut() {
@@ -6478,7 +6845,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     if let ElementKind::PdfDocument { pages, current_page, .. } = &mut el.kind {
                                                                         if *current_page > 0 {
                                                                             *current_page -= 1;
-                                                                            preload_url = pages.get(*current_page).cloned();
+                                                                            target_pg = Some(*current_page);
+                                                                            preload_url = renderer::get_cached_pdf_page_url(&id_prev, *current_page)
+                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
                                                                             el.updated_at = now_ms();
                                                                         }
                                                                     }
@@ -6489,6 +6858,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         if let Some(u) = preload_url {
                                                             preload_whiteboard_image(&u, move || {
                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        } else if let (Some(pg), Some(handle)) = (target_pg, renderer::get_live_pdf_handle(&id_prev)) {
+                                                            let eid = id_prev.clone();
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                    handle, (pg + 1) as u32, 1.15, 960, 0.76,
+                                                                ).await {
+                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                    let url = format!("data:image/jpeg;base64,{b64}");
+                                                                    renderer::cache_pdf_page_url(&eid, pg, url.clone());
+                                                                    preload_whiteboard_image(&url, move || {
+                                                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                    });
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
                                                             });
                                                         }
                                                         if let Some(saved) = out {
@@ -6502,14 +6886,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     disabled=move || cur_pg + 1 >= total_pgs
                                                     on:click=move |_| {
                                                         let mut out = None;
+                                                        let mut target_pg = None;
                                                         let mut preload_url = None;
                                                         let _ = notebook.try_update(|nb_m| {
                                                             if let Some(p) = nb_m.active_page_mut() {
                                                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_next) {
-                                                                    if let ElementKind::PdfDocument { pages, current_page, .. } = &mut el.kind {
-                                                                        if *current_page + 1 < pages.len() {
+                                                                    if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &mut el.kind {
+                                                                        let tot = (*total_pages).max(pages.len()).max(1);
+                                                                        if *current_page + 1 < tot {
                                                                             *current_page += 1;
-                                                                            preload_url = pages.get(*current_page).cloned();
+                                                                            target_pg = Some(*current_page);
+                                                                            preload_url = renderer::get_cached_pdf_page_url(&id_next, *current_page)
+                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
                                                                             el.updated_at = now_ms();
                                                                         }
                                                                     }
@@ -6520,6 +6908,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         if let Some(u) = preload_url {
                                                             preload_whiteboard_image(&u, move || {
                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        } else if let (Some(pg), Some(handle)) = (target_pg, renderer::get_live_pdf_handle(&id_next)) {
+                                                            let eid = id_next.clone();
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                    handle, (pg + 1) as u32, 1.15, 960, 0.76,
+                                                                ).await {
+                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                    let url = format!("data:image/jpeg;base64,{b64}");
+                                                                    renderer::cache_pdf_page_url(&eid, pg, url.clone());
+                                                                    preload_whiteboard_image(&url, move || {
+                                                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                    });
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
                                                             });
                                                         }
                                                         if let Some(saved) = out {
@@ -6534,127 +6937,195 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     class="wb-seg-btn"
                                                     title="Extract current page as standalone image"
                                                     on:click=move |_| {
-                                                        push_pdf();
-                                                        let mut out = None;
-                                                        let mut new_id = None;
-                                                        let _ = notebook.try_update(|nb_m| {
-                                                            if let Some(p) = nb_m.active_page_mut() {
-                                                                let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                                                                let extracted = p.elements.iter().find(|e| e.id == id_ext).and_then(|src| {
-                                                                    if let ElementKind::PdfDocument { pages, current_page, natural_width, natural_height, .. } = &src.kind {
-                                                                        pages.get(*current_page).map(|url| {
-                                                                            let ts = now_ms();
-                                                                            let eid = next_uid("pdfpg");
-                                                                            WhiteboardElement {
-                                                                                id: eid,
-                                                                                x: src.x + src.width + 28.0,
-                                                                                y: src.y,
-                                                                                width: src.width,
-                                                                                height: (src.height - 30.0).max(160.0),
-                                                                                angle: 0.0,
-                                                                                seed: (ts as u32).max(1),
-                                                                                style: ElementStyle::default(),
-                                                                                kind: ElementKind::Image {
-                                                                                    data_url: url.clone(),
-                                                                                    natural_width: *natural_width,
-                                                                                    natural_height: *natural_height,
-                                                                                },
-                                                                                group_ids: Vec::new(),
-                                                                                locked: false,
-                                                                                z_index: max_z + 1,
-                                                                                updated_at: ts,
-                                                                            }
-                                                                        })
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                });
-                                                                if let Some(img_el) = extracted {
-                                                                    new_id = Some(img_el.id.clone());
-                                                                    p.elements.push(img_el);
-                                                                    p.updated_at = now_ms();
-                                                                    nb_m.updated_at = p.updated_at;
+                                                        let eid = id_ext.clone();
+                                                        let persist_fn = p_ext.clone();
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            let meta = notebook.try_get_untracked().and_then(|nb_m| {
+                                                                nb_m.active_page().and_then(|p| {
+                                                                    p.elements.iter().find(|e| e.id == eid).and_then(|src| {
+                                                                        if let ElementKind::PdfDocument { pages, current_page, natural_width, natural_height, .. } = &src.kind {
+                                                                            let cached = renderer::get_cached_pdf_page_url(&eid, *current_page)
+                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
+                                                                            Some((src.x, src.y, src.width, src.height, *current_page, *natural_width, *natural_height, cached))
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    })
+                                                                })
+                                                            });
+                                                            let Some((sx, sy, sw, sh, pg, nw, nh, cached)) = meta else { return; };
+                                                            let url = if let Some(u) = cached {
+                                                                Some(u)
+                                                            } else if let Some(handle) = renderer::get_live_pdf_handle(&eid) {
+                                                                crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                    handle, (pg + 1) as u32, 1.1, 900, 0.74,
+                                                                ).await.ok().map(|jpg| {
+                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                    let u = format!("data:image/jpeg;base64,{b64}");
+                                                                    renderer::cache_pdf_page_url(&eid, pg, u.clone());
+                                                                    u
+                                                                })
+                                                            } else {
+                                                                None
+                                                            };
+                                                            let Some(page_url) = url else {
+                                                                toast.error("Re-import PDF to extract uncached pages.");
+                                                                return;
+                                                            };
+                                                            push_pdf();
+                                                            let mut out = None;
+                                                            let mut new_id = None;
+                                                            let _ = notebook.try_update(|nb_m| {
+                                                                if let Some(p) = nb_m.active_page_mut() {
+                                                                    let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                                    let ts = now_ms();
+                                                                    let nid = next_uid("pdfpg");
+                                                                    new_id = Some(nid.clone());
+                                                                    p.elements.push(WhiteboardElement {
+                                                                        id: nid,
+                                                                        x: sx + sw + 28.0,
+                                                                        y: sy,
+                                                                        width: sw,
+                                                                        height: (sh - 30.0).max(160.0),
+                                                                        angle: 0.0,
+                                                                        seed: (ts as u32).max(1),
+                                                                        style: ElementStyle::default(),
+                                                                        kind: ElementKind::Image {
+                                                                            data_url: page_url.clone(),
+                                                                            natural_width: nw,
+                                                                            natural_height: nh,
+                                                                        },
+                                                                        group_ids: Vec::new(),
+                                                                        locked: false,
+                                                                        z_index: max_z + 1,
+                                                                        updated_at: ts,
+                                                                    });
+                                                                    p.updated_at = ts;
+                                                                    nb_m.updated_at = ts;
                                                                     out = Some(nb_m.clone());
                                                                 }
+                                                            });
+                                                            preload_whiteboard_image(&page_url, move || {
+                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                            if let Some(nid) = new_id {
+                                                                let mut s = HashSet::new();
+                                                                s.insert(nid);
+                                                                let _ = selected_ids.try_set(s);
+                                                                toast.success("Extracted current PDF page.");
+                                                            }
+                                                            if let Some(saved) = out {
+                                                                persist_fn(&saved);
                                                             }
                                                         });
-                                                        if let Some(nid) = new_id {
-                                                            let mut s = HashSet::new();
-                                                            s.insert(nid);
-                                                            let _ = selected_ids.try_set(s);
-                                                            toast.success("Extracted current PDF page.");
-                                                        }
-                                                        if let Some(saved) = out {
-                                                            p_ext(&saved);
-                                                        }
                                                     }
                                                 >"Extract page"</button>
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
-                                                    title="Extract all pages onto canvas in a grid"
+                                                    title="Extract all pages onto canvas in a grid (chunked)"
                                                     on:click=move |_| {
-                                                        push_pdf();
-                                                        let mut out = None;
-                                                        let mut extracted_count = 0usize;
-                                                        let mut urls_to_preload = Vec::new();
-                                                        let _ = notebook.try_update(|nb_m| {
-                                                            if let Some(p) = nb_m.active_page_mut() {
-                                                                let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                                                                let clones: Vec<WhiteboardElement> = p.elements.iter().find(|e| e.id == id_all).map(|src| {
-                                                                    if let ElementKind::PdfDocument { pages, natural_width, natural_height, .. } = &src.kind {
-                                                                        let ts = now_ms();
-                                                                        let pw = src.width.min(300.0);
-                                                                        let ph = (src.height - 30.0).clamp(160.0, 390.0);
-                                                                        pages.iter().enumerate().map(|(i, url)| {
-                                                                            max_z += 1;
-                                                                            urls_to_preload.push(url.clone());
-                                                                            let col = (i % 3) as f64;
-                                                                            let row = (i / 3) as f64;
-                                                                            WhiteboardElement {
-                                                                                id: next_uid("pdfpg"),
-                                                                                x: src.x + src.width + 32.0 + col * (pw + 24.0),
-                                                                                y: src.y + row * (ph + 24.0),
-                                                                                width: pw,
-                                                                                height: ph,
-                                                                                angle: 0.0,
-                                                                                seed: (ts as u32).wrapping_add(i as u32).max(1),
-                                                                                style: ElementStyle::default(),
-                                                                                kind: ElementKind::Image {
-                                                                                    data_url: url.clone(),
-                                                                                    natural_width: *natural_width,
-                                                                                    natural_height: *natural_height,
-                                                                                },
-                                                                                group_ids: Vec::new(),
-                                                                                locked: false,
-                                                                                z_index: max_z,
-                                                                                updated_at: ts,
+                                                        let eid = id_all.clone();
+                                                        let persist_fn = p_ext_all.clone();
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            let meta = notebook.try_get_untracked().and_then(|nb_m| {
+                                                                nb_m.active_page().and_then(|p| {
+                                                                    p.elements.iter().find(|e| e.id == eid).and_then(|src| {
+                                                                        if let ElementKind::PdfDocument { pages, total_pages, natural_width, natural_height, .. } = &src.kind {
+                                                                            let tot = (*total_pages).max(pages.len()).max(1);
+                                                                            Some((src.x, src.y, src.width, src.height, tot, *natural_width, *natural_height, pages.clone()))
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    })
+                                                                })
+                                                            });
+                                                            let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb)) = meta else { return; };
+                                                            let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                                            let max_extract = tot.min(24);
+                                                            push_pdf();
+                                                            let pw = sw.min(300.0);
+                                                            let ph = (sh - 30.0).clamp(160.0, 390.0);
+                                                            let ts_base = now_ms();
+                                                            let mut extracted = 0usize;
+                                                            let mut batch = Vec::new();
+                                                            let mut batch_urls = Vec::new();
+                                                            for i in 0..max_extract {
+                                                                crate::pdf_interop::yield_to_ui().await;
+                                                                let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, i)
+                                                                    .or_else(|| pages_fb.get(i).filter(|s| !s.is_empty()).cloned())
+                                                                {
+                                                                    Some(u)
+                                                                } else if let Some(handle) = handle_opt {
+                                                                    crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                                        handle, (i + 1) as u32, 0.95, 760, 0.68,
+                                                                    ).await.ok().map(|jpg| {
+                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
+                                                                        let u = format!("data:image/jpeg;base64,{b64}");
+                                                                        renderer::cache_pdf_page_url(&eid, i, u.clone());
+                                                                        u
+                                                                    })
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if let Some(u) = url {
+                                                                    let col = (extracted % 3) as f64;
+                                                                    let row = (extracted / 3) as f64;
+                                                                    batch_urls.push(u.clone());
+                                                                    batch.push(WhiteboardElement {
+                                                                        id: next_uid("pdfpg"),
+                                                                        x: sx + sw + 32.0 + col * (pw + 24.0),
+                                                                        y: sy + row * (ph + 24.0),
+                                                                        width: pw,
+                                                                        height: ph,
+                                                                        angle: 0.0,
+                                                                        seed: (ts_base as u32).wrapping_add(i as u32).max(1),
+                                                                        style: ElementStyle::default(),
+                                                                        kind: ElementKind::Image {
+                                                                            data_url: u,
+                                                                            natural_width: nw,
+                                                                            natural_height: nh,
+                                                                        },
+                                                                        group_ids: Vec::new(),
+                                                                        locked: false,
+                                                                        z_index: 0,
+                                                                        updated_at: ts_base,
+                                                                    });
+                                                                    extracted += 1;
+                                                                }
+                                                                if batch.len() >= 4 || i + 1 == max_extract {
+                                                                    if !batch.is_empty() {
+                                                                        let to_insert = std::mem::take(&mut batch);
+                                                                        let urls = std::mem::take(&mut batch_urls);
+                                                                        let _ = notebook.try_update(|nb_m| {
+                                                                            if let Some(p) = nb_m.active_page_mut() {
+                                                                                let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                                                for mut el in to_insert {
+                                                                                    max_z += 1;
+                                                                                    el.z_index = max_z;
+                                                                                    p.elements.push(el);
+                                                                                }
+                                                                                p.updated_at = now_ms();
+                                                                                nb_m.updated_at = p.updated_at;
                                                                             }
-                                                                        }).collect()
-                                                                    } else {
-                                                                        Vec::new()
+                                                                        });
+                                                                        for u in &urls {
+                                                                            preload_whiteboard_image(u, move || {
+                                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                            });
+                                                                        }
                                                                     }
-                                                                }).unwrap_or_default();
-                                                                extracted_count = clones.len();
-                                                                if !clones.is_empty() {
-                                                                    p.elements.extend(clones);
-                                                                    p.updated_at = now_ms();
-                                                                    nb_m.updated_at = p.updated_at;
-                                                                    out = Some(nb_m.clone());
                                                                 }
                                                             }
+                                                            if extracted > 0 {
+                                                                if let Some(nb_done) = notebook.try_get_untracked() {
+                                                                    persist_fn(&nb_done);
+                                                                }
+                                                                toast.success(format!("Extracted {extracted} PDF pages."));
+                                                            } else {
+                                                                toast.error("Re-import PDF to extract uncached pages.");
+                                                            }
                                                         });
-                                                        for u in &urls_to_preload {
-                                                            preload_whiteboard_image(u, move || {
-                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                            });
-                                                        }
-                                                        if extracted_count > 0 {
-                                                            toast.success(format!("Extracted {extracted_count} PDF pages."));
-                                                        }
-                                                        if let Some(saved) = out {
-                                                            p_ext_all(&saved);
-                                                        }
                                                     }
                                                 >"Extract all"</button>
                                             </div>
