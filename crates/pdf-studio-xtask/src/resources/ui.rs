@@ -5859,9 +5859,11 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   position: absolute;
   z-index: 35;
   background: transparent;
-  border: 1.5px solid var(--accent);
-  border-radius: 4px;
-  padding: 2px 4px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 3px;
+  padding: 1px 3px;
+  margin: 0;
+  box-sizing: border-box;
   outline: none;
   resize: none;
   overflow: hidden;

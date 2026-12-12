@@ -579,7 +579,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             WhiteboardTool::Pencil => Some(BrushCursorOverlay {
                                 screen_x: hx,
                                 screen_y: hy,
-                                radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5).max(3.0),
+                                radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5)
+                                    .clamp(2.0, 64.0),
                                 color: &cur_style.stroke_color,
                                 is_eraser: false,
                                 is_laser: false,
@@ -3202,11 +3203,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let w = el.width.max(80.0);
                                             *wrap_width = Some(w);
                                             el.width = w;
-                                            el.height = el.height.max(*font_size * 1.5);
+                                            el.height = el.height.max(*font_size * 1.4);
                                         } else {
                                             *wrap_width = None;
-                                            el.width = 180.0;
-                                            el.height = *font_size * 1.4;
+                                            el.width = (*font_size * 1.6).max(24.0);
+                                            el.height = *font_size * 1.35;
                                         }
                                         let (esx, esy) = world_to_screen(&cam, el.x, el.y);
                                         open_editor = Some(TextEditState {
@@ -3214,8 +3215,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                             text: String::new(),
                                             screen_x: esx,
                                             screen_y: esy,
-                                            width: (el.width * cam.zoom).max(160.0),
-                                            height: (el.height * cam.zoom).max(*font_size * 1.8 * cam.zoom),
+                                            width: (el.width * cam.zoom).max(24.0),
+                                            height: (el.height * cam.zoom)
+                                                .max(*font_size * 1.35 * cam.zoom),
                                             font_size: *font_size * cam.zoom,
                                             font_family: *font_family,
                                             align: *align,
@@ -3431,8 +3433,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             text: text.clone(),
                             screen_x: esx,
                             screen_y: esy,
-                            width: (hit.width * page.camera.zoom).max(200.0),
-                            height: (hit.height * page.camera.zoom).max(40.0),
+                            width: (hit.width * page.camera.zoom).max(24.0),
+                            height: (hit.height * page.camera.zoom)
+                                .max(font_size * 1.35 * page.camera.zoom),
                             font_size: font_size * page.camera.zoom,
                             font_family: *font_family,
                             align: *align,
@@ -5036,20 +5039,44 @@ pub fn WhiteboardView() -> impl IntoView {
                     let ed = editing_text.get()?;
                     let commit_blur = commit_text_edit.clone();
                     let commit_key = commit_text_edit.clone();
+                    let line_h = (ed.font_size * 1.32).max(16.0);
+                    let (box_w, box_h) = if ed.is_sticky {
+                        (ed.wrap_width.unwrap_or(ed.width), ed.height)
+                    } else if let Some(ww) = ed.wrap_width {
+                        let wrapped = wrap_text_lines(&ed.text, ww.max(40.0), ed.font_size);
+                        let h = ((wrapped.len().max(1) as f64) * line_h + 6.0).max(ed.height);
+                        (ww.max(40.0), h)
+                    } else {
+                        let lines: Vec<&str> = ed.text.split('\n').collect();
+                        let max_chars = lines
+                            .iter()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0);
+                        let w = ((max_chars as f64) * ed.font_size * 0.62 + 20.0)
+                            .max(ed.font_size * 1.8)
+                            .max(28.0);
+                        let h = ((lines.len().max(1) as f64) * line_h + 6.0)
+                            .max(line_h + 6.0);
+                        (w, h)
+                    };
+                    let pad_x = if ed.is_sticky { 0.0 } else { 4.5 };
+                    let pad_y = if ed.is_sticky { 0.0 } else { 2.5 };
                     Some(view! {
                         <textarea
                             node_ref=text_editor_ref
                             autofocus=true
                             class=if ed.is_sticky { "wb-text-editor wb-sticky-editor" } else { "wb-text-editor" }
-                            style:left=format!("{}px", ed.screen_x)
-                            style:top=format!("{}px", ed.screen_y)
-                            style:width=ed.wrap_width.map(|w| format!("{w}px")).unwrap_or_default()
-                            style:min-width=format!("{}px", ed.width)
-                            style:min-height=format!("{}px", ed.height)
+                            style:left=format!("{}px", ed.screen_x - pad_x)
+                            style:top=format!("{}px", ed.screen_y - pad_y)
+                            style:width=format!("{box_w}px")
+                            style:height=format!("{box_h}px")
+                            style:min-width=if ed.is_sticky { format!("{}px", ed.width) } else { "24px".to_string() }
+                            style:min-height=if ed.is_sticky { format!("{}px", ed.height) } else { format!("{}px", line_h + 4.0) }
                             style:background=if ed.is_sticky { "transparent" } else { "" }
-                            style:border=if ed.is_sticky { "none" } else { "" }
-                            style:box-shadow=if ed.is_sticky { "none" } else { "" }
-                            style:padding=if ed.is_sticky { "0" } else { "" }
+                            style:border=if ed.is_sticky { "none" } else { "1.5px dashed rgba(99, 102, 241, 0.85)" }
+                            style:box-shadow="none"
+                            style:padding=if ed.is_sticky { "0" } else { "1px 3px" }
                             style:white-space=if ed.wrap_width.is_some() { "pre-wrap" } else { "pre" }
                             style:font-size=format!("{}px", ed.font_size)
                             style:font-family=ed.font_family.css_stack()
@@ -5705,21 +5732,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 {move || show_properties.get().then(|| {
                     let upd_stroke = update_selected_elements.clone();
                     let upd_stroke_pick = update_selected_elements.clone();
-                    let upd_fill = update_selected_elements.clone();
-                    let upd_fill_pick = update_selected_elements.clone();
-                    let upd_fill_style = update_selected_elements.clone();
-                    let upd_sw = update_selected_elements.clone();
-                    let upd_ss = update_selected_elements.clone();
-                    let upd_rough = update_selected_elements.clone();
-                    let upd_round = update_selected_elements.clone();
                     let upd_op = update_selected_elements.clone();
-                    let upd_route = update_selected_elements.clone();
-                    let upd_sh = update_selected_elements.clone();
-                    let upd_eh = update_selected_elements.clone();
-                    let upd_fs = update_selected_elements.clone();
-                    let upd_ff = update_selected_elements.clone();
-                    let upd_align = update_selected_elements.clone();
-                    let upd_wrap = update_selected_elements.clone();
                     let update_background = update_selected_elements.clone();
                     let update_stroke = update_selected_elements.clone();
                     let update_shape = update_selected_elements.clone();
@@ -5933,8 +5946,8 @@ pub fn WhiteboardView() -> impl IntoView {
 
                             // Background Fill (+ Fill Style only for shapes)
                             {move || {
-                                let (has_pen, has_shape, _, _, _, has_sticky) = prop_ctx.get();
-                                let show_bg = has_pen || has_shape || has_sticky;
+                                let (_, has_shape, _, _, _, has_sticky) = prop_ctx.get();
+                                let show_bg = has_shape || has_sticky;
                                 let u_fill = update_background.clone();
                                 let u_fill_pick = update_background.clone();
                                 let u_fill_style = update_background.clone();
@@ -6491,337 +6504,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                     </div>
                                 })
                             }}
-
-                            // Background Fill + Fill Style
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Background"</span>
-                                <div class="wb-swatches">
-                                    {FILL_SWATCHES.into_iter().map(|c| {
-                                        let u = upd_fill.clone();
-                                        let is_tr = c == "transparent";
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || {
-                                                    let active = default_style.get().fill_color == c;
-                                                    match (active, is_tr) {
-                                                        (true, true) => "wb-swatch transparent active",
-                                                        (true, false) => "wb-swatch active",
-                                                        (false, true) => "wb-swatch transparent",
-                                                        (false, false) => "wb-swatch",
-                                                    }
-                                                }
-                                                style:background-color=if is_tr { "" } else { c }
-                                                title=c
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.fill_color = c.to_string());
-                                                    u(Rc::new(move |el| el.style.fill_color = c.to_string()));
-                                                }
-                                            />
-                                        }
-                                    }).collect_view()}
-                                    <input
-                                        type="color"
-                                        class="wb-color-picker"
-                                        title="Custom fill color"
-                                        prop:value=move || {
-                                            let fc = default_style.get().fill_color;
-                                            if fc == "transparent" { "#ffffff".to_string() } else { fc }
-                                        }
-                                        on:input=move |ev| {
-                                            let c = event_target_value(&ev);
-                                            let c2 = c.clone();
-                                            let _ = default_style.try_update(|s| s.fill_color = c.clone());
-                                            upd_fill_pick(Rc::new(move |el| el.style.fill_color = c2.clone()));
-                                        }
-                                    />
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(FillStyle::Hachure, "Hachure"), (FillStyle::CrossHatch, "Cross"), (FillStyle::Solid, "Solid")].into_iter().map(|(fs, lbl)| {
-                                        let u = upd_fill_style.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.fill_style = fs);
-                                                    u(Rc::new(move |el| el.style.fill_style = fs));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Stroke Width & Style
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Stroke width & style"</span>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(1.5, "Thin", IconKind::StrokeThin), (2.5, "Bold", IconKind::StrokeBold), (4.5, "Extra bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
-                                        let u = upd_sw.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if (default_style.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                    u(Rc::new(move |el| el.style.stroke_width = w));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
-                                        let u = upd_ss.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.stroke_style = ss);
-                                                    u(Rc::new(move |el| el.style.stroke_style = ss));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Sloppiness & Edges
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Sloppiness & Edges"</span>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(0u8, "Architect", IconKind::RoughArchitect), (1u8, "Artist", IconKind::RoughArtist), (2u8, "Cartoonist", IconKind::RoughCartoon)].into_iter().map(|(r, lbl, icon)| {
-                                        let u = upd_rough.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.roughness = r);
-                                                    u(Rc::new(move |el| el.style.roughness = r));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-2">
-                                    {[(0.0, "Sharp corners", IconKind::EdgeSharp), (10.0, "Round corners", IconKind::EdgeRound)].into_iter().map(|(rd, lbl, icon)| {
-                                        let u = upd_round.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if (default_style.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=lbl
-                                                aria-label=lbl
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.roundness = rd);
-                                                    u(Rc::new(move |el| el.style.roundness = rd));
-                                                }
-                                            ><Icon kind=icon size=16 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Arrow Routing & Start/End Arrowheads
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Arrow routing & heads"</span>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(ArrowRouting::Straight, "Straight"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
-                                        let u = upd_route.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_routing.get() == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_routing.try_set(rt);
-                                                    u(Rc::new(move |el| {
-                                                        if let ElementKind::Arrow { routing, .. } = &mut el.kind {
-                                                            *routing = rt;
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-5" title="Start arrowhead">
-                                    {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "←"), (Arrowhead::Triangle, "◀"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
-                                        let u = upd_sh.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_start_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=format!("Start head: {ah:?}")
-                                                on:click=move |_| {
-                                                    let _ = default_start_head.try_set(ah);
-                                                    u(Rc::new(move |el| {
-                                                        if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
-                                                            *start_head = ah;
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-5" title="End arrowhead">
-                                    {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "→"), (Arrowhead::Triangle, "▶"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
-                                        let u = upd_eh.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_end_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                title=format!("End head: {ah:?}")
-                                                on:click=move |_| {
-                                                    let _ = default_end_head.try_set(ah);
-                                                    u(Rc::new(move |el| {
-                                                        if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
-                                                            *end_head = ah;
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-
-                            // Typography
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Typography"</span>
-                                <div class="wb-seg wb-seg-4">
-                                    {[(16.0, "S"), (22.0, "M"), (30.0, "L"), (42.0, "XL")].into_iter().map(|(fs, lbl)| {
-                                        let u = upd_fs.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if (default_font_size.get() - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_font_size.try_set(fs);
-                                                    u(Rc::new(move |el| {
-                                                        match &mut el.kind {
-                                                            ElementKind::Text { font_size, .. }
-                                                            | ElementKind::StickyNote { font_size, .. } => {
-                                                                *font_size = fs;
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(FontFamily::Hand, "Hand"), (FontFamily::Sans, "Sans"), (FontFamily::Mono, "Mono")].into_iter().map(|(ff, lbl)| {
-                                        let u = upd_ff.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_font_family.get() == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_font_family.try_set(ff);
-                                                    u(Rc::new(move |el| {
-                                                        match &mut el.kind {
-                                                            ElementKind::Text { font_family, .. }
-                                                            | ElementKind::StickyNote { font_family, .. } => {
-                                                                *font_family = ff;
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    }));
-                                                }
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="wb-seg wb-seg-3">
-                                    {[(TextAlign::Left, IconKind::AlignLeft), (TextAlign::Center, IconKind::AlignCenter), (TextAlign::Right, IconKind::AlignRight)].into_iter().map(|(al, ic)| {
-                                        let u = upd_align.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_text_align.get() == al { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| {
-                                                    let _ = default_text_align.try_set(al);
-                                                    u(Rc::new(move |el| {
-                                                        match &mut el.kind {
-                                                            ElementKind::Text { align, .. }
-                                                            | ElementKind::StickyNote { align, .. } => {
-                                                                *align = al;
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    }));
-                                                }
-                                            ><Icon kind=ic size=13 /></button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                {move || {
-                                    let sel = selected_ids.get();
-                                    let nb_now = notebook.get();
-                                    let text_wrap_state = nb_now.active_page().and_then(|p| {
-                                        p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                            if let ElementKind::Text { wrap_width, .. } = &e.kind {
-                                                Some(wrap_width.is_some())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    });
-                                    let u_wrap = upd_wrap.clone();
-                                    text_wrap_state.map(|is_wrapped| {
-                                        let u1 = u_wrap.clone();
-                                        let u2 = u_wrap;
-                                        view! {
-                                            <div class="wb-seg wb-seg-2" style="margin-top: 6px;">
-                                                <button
-                                                    type="button"
-                                                    class=if is_wrapped { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                    title="Wrap text to box width"
-                                                    on:click=move |_| {
-                                                        u1(Rc::new(|el| {
-                                                            let cur_w = el.width.max(180.0);
-                                                            if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
-                                                                *wrap_width = Some(cur_w);
-                                                                let lines = wrap_text_lines(text, cur_w, *font_size);
-                                                                el.width = cur_w;
-                                                                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(28.0);
-                                                            }
-                                                        }));
-                                                    }
-                                                >"Wrap"</button>
-                                                <button
-                                                    type="button"
-                                                    class=if !is_wrapped { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                    title="Single-line / auto-width text"
-                                                    on:click=move |_| {
-                                                        u2(Rc::new(|el| {
-                                                            if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
-                                                                *wrap_width = None;
-                                                                let lines: Vec<&str> = text.split('\n').collect();
-                                                                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-                                                                el.width = ((max_chars as f64) * (*font_size) * 0.62).max(60.0);
-                                                                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.35).max(28.0);
-                                                            }
-                                                        }));
-                                                    }
-                                                >"Single-line"</button>
-                                            </div>
-                                        }
-                                    })
-                                }}
-                            </div>
 
                             // Interactive Multi-Page PDF Container Controls
                             {move || {
