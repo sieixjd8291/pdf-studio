@@ -4273,6 +4273,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
+    let persist_for_pdf_bar = persist_notebook.clone();
     let del_for_ctx = delete_selected.clone();
     let dup_for_ctx = duplicate_selected.clone();
     let grp_for_ctx = toggle_group.clone();
@@ -5482,10 +5483,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     let pages_next = pages_snap.clone();
                     let pages_one = pages_snap.clone();
                     let pages_all = pages_snap;
-                    let p_bar_prev = persist_notebook.clone();
-                    let p_bar_next = persist_notebook.clone();
-                    let p_bar_one = persist_notebook.clone();
-                    let p_bar_all = persist_notebook.clone();
+                    let p_bar_prev = persist_for_pdf_bar.clone();
+                    let p_bar_next = persist_for_pdf_bar.clone();
+                    let p_bar_one = persist_for_pdf_bar.clone();
+                    let p_bar_all = persist_for_pdf_bar.clone();
 
                     Some(view! {
                         <div
