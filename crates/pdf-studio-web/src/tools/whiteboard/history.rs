@@ -5,7 +5,7 @@
 //! every pen stroke or erase never clones multi-megabyte base64 strings.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use pdf_studio_core::whiteboard::{ElementKind, WhiteboardElement};
 
@@ -19,20 +19,20 @@ enum StoredBlob {
 
 #[derive(Debug, Clone, Default)]
 pub struct HistoryStack {
-    past: Vec<Vec<Rc<WhiteboardElement>>>,
-    future: Vec<Vec<Rc<WhiteboardElement>>>,
+    past: Vec<Vec<Arc<WhiteboardElement>>>,
+    future: Vec<Vec<Arc<WhiteboardElement>>>,
     blobs: HashMap<String, StoredBlob>,
     /// Reusable stripped element cache keyed by (id, updated_at) so pushing a
     /// snapshot after a pen stroke only clones newly modified elements in O(1).
-    cache: HashMap<(String, u64), Rc<WhiteboardElement>>,
+    cache: HashMap<(String, u64), Arc<WhiteboardElement>>,
 }
 
 impl HistoryStack {
-    fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Rc<WhiteboardElement>> {
+    fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Arc<WhiteboardElement>> {
         let mut out = Vec::with_capacity(elements.len());
         for el in elements {
             if let Some(cached) = self.cache.get(&(el.id.clone(), el.updated_at)) {
-                out.push(Rc::clone(cached));
+                out.push(Arc::clone(cached));
                 continue;
             }
             let stripped = match &el.kind {
@@ -116,20 +116,20 @@ impl HistoryStack {
                 }
                 _ => el.clone(),
             };
-            let rc = Rc::new(stripped);
+            let arc = Arc::new(stripped);
             if self.cache.len() > 4096 {
                 self.cache.clear();
             }
-            self.cache.insert((el.id.clone(), el.updated_at), Rc::clone(&rc));
-            out.push(rc);
+            self.cache.insert((el.id.clone(), el.updated_at), Arc::clone(&arc));
+            out.push(arc);
         }
         out
     }
 
-    fn restore_blobs(&self, elements: Vec<Rc<WhiteboardElement>>) -> Vec<WhiteboardElement> {
+    fn restore_blobs(&self, elements: Vec<Arc<WhiteboardElement>>) -> Vec<WhiteboardElement> {
         let mut out = Vec::with_capacity(elements.len());
-        for rc in elements {
-            let mut el = (*rc).clone();
+        for arc in elements {
+            let mut el = (*arc).clone();
             match &mut el.kind {
                 ElementKind::Image { data_url, .. } if data_url.is_empty() => {
                     if let Some(StoredBlob::Image(saved)) = self.blobs.get(&el.id) {
