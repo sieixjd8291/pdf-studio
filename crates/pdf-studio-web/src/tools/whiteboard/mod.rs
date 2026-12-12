@@ -22,7 +22,7 @@ use geometry::{
     fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids, hit_test_handle,
     hit_test_linear_handle, hit_test_page, is_straight_two_point_linear, normalize_element_bounds,
     rotate_point, screen_to_world, selection_bounds, snap_coord,
-    try_recognize_drawn_shape, unrotate_point, update_bound_arrows, world_to_screen,
+    try_recognize_drawn_shape, update_bound_arrows, world_to_screen,
     wrap_text_lines, LinearHandle, ResizeHandle, SnapBindingCandidate,
 };
 use history::HistoryStack;
@@ -530,14 +530,9 @@ pub fn WhiteboardView() -> impl IntoView {
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once(move || {
                     *flag_inner.borrow_mut() = false;
-            if ev.button() == 2 {
-                return;
-            }
-            let _ = context_menu.try_set(None);
-            let _ = ctx_toast.try_set(None);
-            let Some(canvas) = canvas_ref.get_untracked() else {
-                return;
-            };
+                    let Some(canvas) = canvas_ref.get_untracked() else {
+                        return;
+                    };
                     let Some(stage) = stage_ref.get_untracked() else {
                         return;
                     };
@@ -1425,6 +1420,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                                 return;
                             }
+                            "c" if shift => {
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if !sel.is_empty() {
+                                    ev.prevent_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(page) = nb.active_page() {
+                                            let mut temp = page.clone();
+                                            temp.elements.retain(|e| sel.contains(&e.id));
+                                            if let Ok(url) = export_page_png_data_url(
+                                                &temp,
+                                                is_dark.try_get_untracked().unwrap_or(false),
+                                            ) {
+                                                copy_png_data_url_to_clipboard(&url);
+                                                let _ = ctx_toast.try_set(Some(
+                                                    "Copied selection as PNG".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                             _ => {}
                         }
                     }
@@ -1835,6 +1852,10 @@ pub fn WhiteboardView() -> impl IntoView {
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
         move |ev: web_sys::PointerEvent| {
+            if ev.button() != 2 {
+                let _ = context_menu.try_set(None);
+                let _ = ctx_toast.try_set(None);
+            }
             let _ = show_menu.try_set(false);
             let _ = show_more_tools.try_set(false);
             let _ = show_zoom_menu.try_set(false);
@@ -2135,32 +2156,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             points.insert(1, [mx, my]);
                                                             *routing = ArrowRouting::Curved;
                                                         }
-                            "c" if shift => {
-                                ev.prevent_default();
-                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
-                                if !sel.is_empty() {
-                                    if let Some(nb) = notebook.try_get_untracked() {
-                                        if let Some(page) = nb.active_page() {
-                                            let mut temp = page.clone();
-                                            temp.elements.retain(|e| sel.contains(&e.id));
-                                            if let Some(url) = export_page_png_data_url(
-                                                &temp,
-                                                is_dark.try_get_untracked().unwrap_or(false),
-                                                2.0,
-                                            ) {
-                                                copy_png_data_url_to_clipboard(&url);
-                                                let _ = ctx_toast.try_set(Some(
-                                                    "Copied selection as PNG".to_string(),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
+                                                        _ => {}
+                                                    }
+                                                }
                                             }
                                         });
                                         1
@@ -4179,7 +4177,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         seed: (ts as u32).max(1),
                                                         style: ElementStyle::default(),
                                                         kind: ElementKind::Frame {
-                                                            name: format!("Frame {frame_n}"),
+                                                            label: format!("Frame {frame_n}"),
+                                                            clip_content: true,
                                                         },
                                                         group_ids: Vec::new(),
                                                         locked: false,
@@ -4218,10 +4217,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                         if let Some(p) = nb.active_page() {
                                             let mut temp = p.clone();
                                             temp.elements.retain(|e| s.contains(&e.id));
-                                            if let Some(url) = export_page_png_data_url(
+                                            if let Ok(url) = export_page_png_data_url(
                                                 &temp,
                                                 is_dark.try_get_untracked().unwrap_or(false),
-                                                2.0,
                                             ) {
                                                 copy_png_data_url_to_clipboard(&url);
                                                 let _ = ctx_toast.try_set(Some(
@@ -4282,10 +4280,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     {
                                                         Some((e.y, e.x, text.clone()))
                                                     }
-                                                    ElementKind::Frame { name }
-                                                        if !name.trim().is_empty() =>
+                                                    ElementKind::Frame { label, .. }
+                                                        if !label.trim().is_empty() =>
                                                     {
-                                                        Some((e.y, e.x, name.clone()))
+                                                        Some((e.y, e.x, label.clone()))
                                                     }
                                                     _ => None,
                                                 })
@@ -6107,7 +6105,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                     </div>
                                 })
                             }}
-                            </div>
 
                             // Background Fill + Fill Style
                             <div class="wb-prop-group">
