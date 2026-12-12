@@ -6117,8 +6117,71 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-size: 10.5px;
   font-weight: 600;
   color: var(--secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+}
+.wb-ctx-menu {
+  position: absolute;
+  width: 244px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 65;
+  font-size: 12px;
+  user-select: none;
+}
+.wb-ctx-menu .wb-menu-item {
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  gap: 9px;
+}
+.wb-ctx-menu .wb-menu-item:disabled,
+.wb-ctx-menu .wb-menu-item.disabled {
+  opacity: 0.42;
+  cursor: default;
+  pointer-events: none;
+}
+.wb-ctx-submenu-wrap {
+  position: relative;
+}
+.wb-ctx-submenu {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 4px);
+  width: 176px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 70;
+}
+.wb-ctx-submenu.flip-left {
+  left: auto;
+  right: calc(100% + 4px);
+}
+.wb-ctx-toast {
+  position: absolute;
+  bottom: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  font-size: 12px;
+  font-weight: 500;
+  z-index: 75;
+  pointer-events: none;
 }
 .wb-bg-swatches {
   display: flex;

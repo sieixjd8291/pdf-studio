@@ -309,6 +309,80 @@ fn resolve_brush_pressure(raw_pressure: f64, dist_world: f64, is_pen: bool) -> f
     (0.76 - (dist_world / 42.0).min(0.42)).clamp(0.28, 0.85)
 }
 
+#[derive(Clone, Debug)]
+struct ContextMenuState {
+    screen_x: f64,
+    screen_y: f64,
+    world_x: f64,
+    world_y: f64,
+    arrange_open: bool,
+    flip_sub_left: bool,
+}
+
+fn copy_text_to_clipboard(text: &str) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let Ok(nav) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("navigator")) else {
+        return;
+    };
+    let Ok(clip) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) else {
+        return;
+    };
+    if let Some(write_fn) = js_sys::Reflect::get(&clip, &JsValue::from_str("writeText"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+    {
+        let _ = write_fn.call1(&clip, &JsValue::from_str(text));
+    }
+}
+
+fn copy_png_data_url_to_clipboard(data_url: &str) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let Some(b64) = data_url.split(',').nth(1) else {
+        return;
+    };
+    let Ok(binary) = win.atob(b64) else {
+        return;
+    };
+    let bytes: Vec<u8> = binary.bytes().collect();
+    let arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let parts = js_sys::Array::new();
+    parts.push(&arr.buffer());
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type("image/png");
+    let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
+        return;
+    };
+    let Ok(nav) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("navigator")) else {
+        return;
+    };
+    let Ok(clip) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) else {
+        return;
+    };
+    let item_ctor = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("ClipboardItem"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+    let write_fn = js_sys::Reflect::get(&clip, &JsValue::from_str("write"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+    if let (Some(ctor), Some(write_fn)) = (item_ctor, write_fn) {
+        let map = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&map, &JsValue::from_str("image/png"), &blob);
+        let args = js_sys::Array::new();
+        args.push(&map);
+        if let Ok(item) = js_sys::Reflect::construct(&ctor, &args) {
+            let items = js_sys::Array::new();
+            items.push(&item);
+            let _ = write_fn.call1(&clip, &items);
+            return;
+        }
+    }
+    copy_text_to_clipboard(data_url);
+}
+
 #[component]
 pub fn WhiteboardView() -> impl IntoView {
     let toast = use_toast();
@@ -332,6 +406,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
+    let context_menu = RwSignal::new(Option::<ContextMenuState>::None);
+    let copied_style = RwSignal::new(Option::<ElementStyle>::None);
+    let ctx_toast = RwSignal::new(Option::<String>::None);
     let open_color_popover = RwSignal::new(Option::<&'static str>::None);
     let draw_to_shape = RwSignal::new(false);
     let pen_mode = RwSignal::new(false);
@@ -453,9 +530,14 @@ pub fn WhiteboardView() -> impl IntoView {
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once(move || {
                     *flag_inner.borrow_mut() = false;
-                    let Some(canvas) = canvas_ref.get_untracked() else {
-                        return;
-                    };
+            if ev.button() == 2 {
+                return;
+            }
+            let _ = context_menu.try_set(None);
+            let _ = ctx_toast.try_set(None);
+            let Some(canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
                     let Some(stage) = stage_ref.get_untracked() else {
                         return;
                     };
@@ -1312,6 +1394,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = show_menu.try_set(false);
                         let _ = show_more_tools.try_set(false);
                         let _ = show_zoom_menu.try_set(false);
+                        let _ = context_menu.try_set(None);
                         return;
                     }
 
@@ -1388,6 +1471,68 @@ pub fn WhiteboardView() -> impl IntoView {
                             "d" => {
                                 ev.prevent_default();
                                 dup_kb();
+                            }
+                            "c" if alt => {
+                                ev.prevent_default();
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if let Some(nb) = notebook.try_get_untracked() {
+                                    if let Some(page) = nb.active_page() {
+                                        if let Some(first) =
+                                            page.elements.iter().find(|e| sel.contains(&e.id))
+                                        {
+                                            let _ = copied_style.try_set(Some(first.style.clone()));
+                                            let _ = ctx_toast
+                                                .try_set(Some("Copied styles".to_string()));
+                                        }
+                                    }
+                                }
+                            }
+                            "v" if alt => {
+                                ev.prevent_default();
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if let Some(st) = copied_style.try_get_untracked().flatten() {
+                                    if !sel.is_empty() {
+                                        push_kb();
+                                        let mut updated_nb = None;
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(page) = nb.active_page_mut() {
+                                                let ts = now_ms();
+                                                for el in &mut page.elements {
+                                                    if sel.contains(&el.id) && !el.locked {
+                                                        el.style = st.clone();
+                                                        el.updated_at = ts;
+                                                    }
+                                                }
+                                                page.updated_at = ts;
+                                                nb.updated_at = ts;
+                                                updated_nb = Some(nb.clone());
+                                            }
+                                        });
+                                        if let Some(nb) = updated_nb {
+                                            persist_kb(&nb);
+                                        }
+                                        let _ =
+                                            ctx_toast.try_set(Some("Pasted styles".to_string()));
+                                    }
+                                }
+                            }
+                            "x" => {
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if !sel.is_empty() {
+                                    ev.prevent_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(page) = nb.active_page() {
+                                            let copied: Vec<WhiteboardElement> = page
+                                                .elements
+                                                .iter()
+                                                .filter(|e| sel.contains(&e.id))
+                                                .cloned()
+                                                .collect();
+                                            *clip_kb.borrow_mut() = copied;
+                                        }
+                                    }
+                                    del_kb();
+                                }
                             }
                             "c" => {
                                 let sel = selected_ids.try_get_untracked().unwrap_or_default();
@@ -1477,7 +1622,13 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = active_tool.try_set(WhiteboardTool::Hand);
                         }
                         "v" | "1" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Select);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            let next = if cur == WhiteboardTool::Select {
+                                WhiteboardTool::Lasso
+                            } else {
+                                WhiteboardTool::Select
+                            };
+                            let _ = active_tool.try_set(next);
                         }
                         "r" | "2" => {
                             let _ = active_tool.try_set(WhiteboardTool::Rectangle);
@@ -1812,22 +1963,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             }
 
-            if tool == WhiteboardTool::Lasso {
-                let base_selection = if ev.shift_key() {
-                    selected_ids.try_get_untracked().unwrap_or_default()
-                } else {
-                    let _ = selected_ids.try_set(HashSet::new());
-                    HashSet::new()
-                };
-                *drag_rc.borrow_mut() = DragAction::Lasso {
-                    points: vec![[raw_wx, raw_wy]],
-                    base_selection,
-                    candidates: HashSet::new(),
-                };
-                redraw();
-                return;
-            }
-
             if tool == WhiteboardTool::BucketFill {
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
                     if !hit.locked {
@@ -1960,7 +2095,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             }
 
-            if tool == WhiteboardTool::Select {
+            if matches!(tool, WhiteboardTool::Select | WhiteboardTool::Lasso) {
                 let sel = selected_ids.try_get_untracked().unwrap_or_default();
                 if !sel.is_empty() {
                     let single_el = if sel.len() == 1 {
@@ -2000,9 +2135,32 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             points.insert(1, [mx, my]);
                                                             *routing = ArrowRouting::Curved;
                                                         }
-                                                        _ => {}
-                                                    }
-                                                }
+                            "c" if shift => {
+                                ev.prevent_default();
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if !sel.is_empty() {
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(page) = nb.active_page() {
+                                            let mut temp = page.clone();
+                                            temp.elements.retain(|e| sel.contains(&e.id));
+                                            if let Some(url) = export_page_png_data_url(
+                                                &temp,
+                                                is_dark.try_get_untracked().unwrap_or(false),
+                                                2.0,
+                                            ) {
+                                                copy_png_data_url_to_clipboard(&url);
+                                                let _ = ctx_toast.try_set(Some(
+                                                    "Copied selection as PNG".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                                             }
                                         });
                                         1
@@ -2155,6 +2313,19 @@ pub fn WhiteboardView() -> impl IntoView {
                             pending_arrow_snap: None,
                         };
                     }
+                } else if tool == WhiteboardTool::Lasso {
+                    let base_selection = if ev.shift_key() {
+                        selected_ids.try_get_untracked().unwrap_or_default()
+                    } else {
+                        let _ = selected_ids.try_set(HashSet::new());
+                        HashSet::new()
+                    };
+                    *drag_rc.borrow_mut() = DragAction::Lasso {
+                        points: vec![[raw_wx, raw_wy]],
+                        base_selection,
+                        candidates: HashSet::new(),
+                    };
+                    redraw();
                 } else {
                     if !ev.shift_key() {
                         let _ = selected_ids.try_set(HashSet::new());
@@ -3184,11 +3355,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     ..
                 } => {
                     base_selection.extend(candidates);
-                    let has_sel = !base_selection.is_empty();
                     let _ = selected_ids.try_set(base_selection);
-                    if has_sel && !tool_locked.try_get_untracked().unwrap_or(false) {
-                        let _ = active_tool.try_set(WhiteboardTool::Select);
-                    }
                     redraw();
                 }
                 DragAction::Marquee { .. } | DragAction::Laser => {
@@ -3636,6 +3803,13 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_sidebar = persist_notebook.clone();
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
+    let persist_for_ctx = persist_notebook.clone();
+    let clip_for_ctx = clipboard.clone();
+    let del_for_ctx = delete_selected.clone();
+    let dup_for_ctx = duplicate_selected.clone();
+    let grp_for_ctx = toggle_group.clone();
+    let lck_for_ctx = toggle_lock.clone();
+    let z_for_ctx = adjust_z_order.clone();
 
     view! {
         <div class="wb-shell">
@@ -3739,10 +3913,744 @@ pub fn WhiteboardView() -> impl IntoView {
                             redraw();
                         }
                     }
-                    on:contextmenu=move |ev: web_sys::MouseEvent| ev.prevent_default()
+                    on:contextmenu=move |ev: web_sys::MouseEvent| {
+                        ev.prevent_default();
+                        let _ = show_menu.try_set(false);
+                        let _ = show_more_tools.try_set(false);
+                        let _ = show_zoom_menu.try_set(false);
+                        let _ = open_color_popover.try_set(None);
+                        let Some(canvas) = canvas_ref.get_untracked() else {
+                            return;
+                        };
+                        let rect = canvas.get_bounding_client_rect();
+                        let sx = ev.client_x() as f64 - rect.left();
+                        let sy = ev.client_y() as f64 - rect.top();
+                        let Some(nb) = notebook.try_get_untracked() else {
+                            return;
+                        };
+                        let Some(page) = nb.active_page() else {
+                            return;
+                        };
+                        let (wx, wy) = screen_to_world(&page.camera, sx, sy);
+                        let cur_sel = selected_ids.try_get_untracked().unwrap_or_default();
+                        if let Some(hit) = hit_test_page(page, wx, wy) {
+                            if !cur_sel.contains(&hit.id) {
+                                let mut next_sel = HashSet::new();
+                                next_sel.insert(hit.id.clone());
+                                expand_group_selection(page, &mut next_sel);
+                                let _ = selected_ids.try_set(next_sel);
+                            }
+                        }
+                        let menu_w = 248.0;
+                        let menu_h = 490.0;
+                        let stage_w = rect.width().max(menu_w + 16.0);
+                        let stage_h = rect.height().max(menu_h + 16.0);
+                        let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
+                        let clamped_y = sy.clamp(8.0, (stage_h - menu_h - 8.0).max(8.0));
+                        let flip_sub_left = clamped_x + menu_w + 186.0 > stage_w;
+                        let _ = context_menu.try_set(Some(ContextMenuState {
+                            screen_x: clamped_x,
+                            screen_y: clamped_y,
+                            world_x: wx,
+                            world_y: wy,
+                            arrange_open: false,
+                            flip_sub_left,
+                        }));
+                    }
                     on:dblclick=on_dblclick
                     on:wheel=on_wheel
                 />
+
+                // Excalidraw-style Right-Click Contextual Menu
+                {move || {
+                    let cm = context_menu.get()?;
+                    let sel = selected_ids.get();
+                    let has_sel = !sel.is_empty();
+                    let can_group = sel.len() >= 2;
+                    let has_clip = !clip_for_ctx.borrow().is_empty();
+                    let has_copied_style = copied_style.get().is_some();
+                    let (all_grouped, all_locked, has_text_sel) = notebook
+                        .try_get_untracked()
+                        .and_then(|nb| {
+                            let p = nb.active_page()?;
+                            let items: Vec<&WhiteboardElement> =
+                                p.elements.iter().filter(|e| sel.contains(&e.id)).collect();
+                            let ag = !items.is_empty()
+                                && items.iter().all(|e| !e.group_ids.is_empty());
+                            let al = !items.is_empty() && items.iter().all(|e| e.locked);
+                            let ht = items
+                                .iter()
+                                .any(|e| matches!(e.kind, ElementKind::Text { .. }));
+                            Some((ag, al, ht))
+                        })
+                        .unwrap_or((false, false, false));
+
+                    let clip_cut = clip_for_ctx.clone();
+                    let del_cut = del_for_ctx.clone();
+                    let clip_copy = clip_for_ctx.clone();
+                    let clip_paste = clip_for_ctx.clone();
+                    let persist_paste = persist_for_ctx.clone();
+                    let persist_frame = persist_for_ctx.clone();
+                    let persist_style = persist_for_ctx.clone();
+                    let persist_wrap = persist_for_ctx.clone();
+                    let grp_act = grp_for_ctx.clone();
+                    let z_front = z_for_ctx.clone();
+                    let z_fwd = z_for_ctx.clone();
+                    let z_bwd = z_for_ctx.clone();
+                    let z_back = z_for_ctx.clone();
+                    let dup_act = dup_for_ctx.clone();
+                    let lck_act = lck_for_ctx.clone();
+                    let del_act = del_for_ctx.clone();
+                    let wx_paste = cm.world_x;
+                    let wy_paste = cm.world_y;
+                    let arrange_open = cm.arrange_open;
+                    let sub_class = if cm.flip_sub_left {
+                        "wb-ctx-submenu flip-left"
+                    } else {
+                        "wb-ctx-submenu"
+                    };
+
+                    Some(view! {
+                        <div
+                            class="wb-ctx-menu"
+                            role="menu"
+                            aria-label="Selection context menu"
+                            style:left=format!("{:.0}px", cm.screen_x)
+                            style:top=format!("{:.0}px", cm.screen_y)
+                            on:contextmenu=move |ev: web_sys::MouseEvent| ev.prevent_default()
+                        >
+                            // Group 1: Cut / Copy / Paste
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            let copied: Vec<WhiteboardElement> = p
+                                                .elements
+                                                .iter()
+                                                .filter(|e| s.contains(&e.id))
+                                                .cloned()
+                                                .collect();
+                                            *clip_cut.borrow_mut() = copied;
+                                        }
+                                    }
+                                    del_cut();
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+                                <span>"Cut"</span>
+                                <span class="wb-menu-kbd">"Ctrl+X"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            let copied: Vec<WhiteboardElement> = p
+                                                .elements
+                                                .iter()
+                                                .filter(|e| s.contains(&e.id))
+                                                .cloned()
+                                                .collect();
+                                            *clip_copy.borrow_mut() = copied;
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                <span>"Copy"</span>
+                                <span class="wb-menu-kbd">"Ctrl+C"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_clip
+                                on:click=move |_| {
+                                    let items = clip_paste.borrow().clone();
+                                    if !items.is_empty() {
+                                        push_history();
+                                        let mut min_x = f64::INFINITY;
+                                        let mut min_y = f64::INFINITY;
+                                        let mut max_x = f64::NEG_INFINITY;
+                                        let mut max_y = f64::NEG_INFINITY;
+                                        for it in &items {
+                                            let (a, b, c, d) = it.bounds();
+                                            min_x = min_x.min(a);
+                                            min_y = min_y.min(b);
+                                            max_x = max_x.max(c);
+                                            max_y = max_y.max(d);
+                                        }
+                                        let dx = wx_paste - (min_x + max_x) * 0.5;
+                                        let dy = wy_paste - (min_y + max_y) * 0.5;
+                                        let mut new_sel = HashSet::new();
+                                        let mut updated_nb = None;
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                let mut max_z = p
+                                                    .elements
+                                                    .iter()
+                                                    .map(|e| e.z_index)
+                                                    .max()
+                                                    .unwrap_or(0);
+                                                let ts = now_ms();
+                                                for mut item in items {
+                                                    max_z += 1;
+                                                    item.id = next_uid("el");
+                                                    item.x += dx;
+                                                    item.y += dy;
+                                                    item.z_index = max_z;
+                                                    item.locked = false;
+                                                    item.updated_at = ts;
+                                                    new_sel.insert(item.id.clone());
+                                                    p.elements.push(item);
+                                                }
+                                                p.updated_at = ts;
+                                                nb.updated_at = ts;
+                                                updated_nb = Some(nb.clone());
+                                            }
+                                        });
+                                        let _ = selected_ids.try_set(new_sel);
+                                        if let Some(nb) = updated_nb {
+                                            persist_paste(&nb);
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+                                <span>"Paste"</span>
+                                <span class="wb-menu-kbd">"Ctrl+V"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 2: Wrap selection in frame
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if !s.is_empty() {
+                                        push_history();
+                                        let mut updated_nb = None;
+                                        let mut next_sel = s.clone();
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                if let Some((x1, y1, x2, y2)) =
+                                                    selection_bounds(&p.elements, &s)
+                                                {
+                                                    let pad = 24.0;
+                                                    let min_z = p
+                                                        .elements
+                                                        .iter()
+                                                        .filter(|e| s.contains(&e.id))
+                                                        .map(|e| e.z_index)
+                                                        .min()
+                                                        .unwrap_or(0);
+                                                    let frame_n = p
+                                                        .elements
+                                                        .iter()
+                                                        .filter(|e| {
+                                                            matches!(
+                                                                e.kind,
+                                                                ElementKind::Frame { .. }
+                                                            )
+                                                        })
+                                                        .count()
+                                                        + 1;
+                                                    let ts = now_ms();
+                                                    let fid = next_uid("el");
+                                                    p.elements.push(WhiteboardElement {
+                                                        id: fid.clone(),
+                                                        x: x1 - pad,
+                                                        y: y1 - pad,
+                                                        width: (x2 - x1 + pad * 2.0).max(80.0),
+                                                        height: (y2 - y1 + pad * 2.0).max(60.0),
+                                                        angle: 0.0,
+                                                        seed: (ts as u32).max(1),
+                                                        style: ElementStyle::default(),
+                                                        kind: ElementKind::Frame {
+                                                            name: format!("Frame {frame_n}"),
+                                                        },
+                                                        group_ids: Vec::new(),
+                                                        locked: false,
+                                                        z_index: min_z - 1,
+                                                        updated_at: ts,
+                                                    });
+                                                    next_sel.insert(fid);
+                                                    p.updated_at = ts;
+                                                    nb.updated_at = ts;
+                                                    updated_nb = Some(nb.clone());
+                                                }
+                                            }
+                                        });
+                                        let _ = selected_ids.try_set(next_sel);
+                                        if let Some(nb) = updated_nb {
+                                            persist_frame(&nb);
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <Icon kind=IconKind::Frame size=14 />
+                                <span>"Wrap selection in frame"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 3: Copy to clipboard as PNG / SVG / text
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            let mut temp = p.clone();
+                                            temp.elements.retain(|e| s.contains(&e.id));
+                                            if let Some(url) = export_page_png_data_url(
+                                                &temp,
+                                                is_dark.try_get_untracked().unwrap_or(false),
+                                                2.0,
+                                            ) {
+                                                copy_png_data_url_to_clipboard(&url);
+                                                let _ = ctx_toast.try_set(Some(
+                                                    "Copied selection as PNG".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <Icon kind=IconKind::Image size=14 />
+                                <span>"Copy to clipboard as PNG"</span>
+                                <span class="wb-menu-kbd">"Shift+Alt+C"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            let mut temp = p.clone();
+                                            temp.elements.retain(|e| s.contains(&e.id));
+                                            let svg = export_page_to_svg(
+                                                &temp,
+                                                is_dark.try_get_untracked().unwrap_or(false),
+                                            );
+                                            copy_text_to_clipboard(&svg);
+                                            let _ = ctx_toast.try_set(Some(
+                                                "Copied selection as SVG".to_string(),
+                                            ));
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <Icon kind=IconKind::Code2 size=14 />
+                                <span>"Copy to clipboard as SVG"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            let mut rows: Vec<(f64, f64, String)> = p
+                                                .elements
+                                                .iter()
+                                                .filter(|e| s.contains(&e.id))
+                                                .filter_map(|e| match &e.kind {
+                                                    ElementKind::Text { text, .. }
+                                                    | ElementKind::StickyNote { text, .. }
+                                                        if !text.trim().is_empty() =>
+                                                    {
+                                                        Some((e.y, e.x, text.clone()))
+                                                    }
+                                                    ElementKind::Frame { name }
+                                                        if !name.trim().is_empty() =>
+                                                    {
+                                                        Some((e.y, e.x, name.clone()))
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect();
+                                            rows.sort_by(|a, b| {
+                                                a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+                                            });
+                                            let joined = rows
+                                                .into_iter()
+                                                .map(|(_, _, t)| t)
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            copy_text_to_clipboard(&joined);
+                                            let msg = if joined.is_empty() {
+                                                "No text in selection"
+                                            } else {
+                                                "Copied text to clipboard"
+                                            };
+                                            let _ = ctx_toast.try_set(Some(msg.to_string()));
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <Icon kind=IconKind::FileText size=14 />
+                                <span>"Copy to clipboard as text"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 4: Copy styles / Paste styles
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            if let Some(first) =
+                                                p.elements.iter().find(|e| s.contains(&e.id))
+                                            {
+                                                let _ = copied_style
+                                                    .try_set(Some(first.style.clone()));
+                                                let _ = ctx_toast
+                                                    .try_set(Some("Copied styles".to_string()));
+                                            }
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="14" height="6" rx="1.5"/><path d="M17 6h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-7v3"/><rect x="10" y="15" width="4" height="6" rx="1"/></svg>
+                                <span>"Copy styles"</span>
+                                <span class="wb-menu-kbd">"Ctrl+Alt+C"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!(has_sel && has_copied_style)
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(st) = copied_style.try_get_untracked().flatten() {
+                                        if !s.is_empty() {
+                                            push_history();
+                                            let mut updated_nb = None;
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    let ts = now_ms();
+                                                    for el in &mut p.elements {
+                                                        if s.contains(&el.id) && !el.locked {
+                                                            el.style = st.clone();
+                                                            el.updated_at = ts;
+                                                        }
+                                                    }
+                                                    p.updated_at = ts;
+                                                    nb.updated_at = ts;
+                                                    updated_nb = Some(nb.clone());
+                                                }
+                                            });
+                                            if let Some(nb) = updated_nb {
+                                                persist_style(&nb);
+                                            }
+                                            let _ = ctx_toast
+                                                .try_set(Some("Pasted styles".to_string()));
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="14" height="6" rx="1.5"/><path d="M17 6h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-7v3"/><rect x="10" y="15" width="4" height="6" rx="1"/></svg>
+                                <span>"Paste styles"</span>
+                                <span class="wb-menu-kbd">"Ctrl+Alt+V"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 5: Group selection / Wrap text in a container
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!can_group
+                                on:click=move |_| {
+                                    grp_act();
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/><path d="M4 16v3a1 1 0 0 0 1 1h3"/><path d="M16 4h3a1 1 0 0 1 1 1v3"/></svg>
+                                <span>{if all_grouped { "Ungroup selection" } else { "Group selection" }}</span>
+                                <span class="wb-menu-kbd">"Ctrl+G"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_text_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    push_history();
+                                    let mut updated_nb = None;
+                                    let mut next_sel = s.clone();
+                                    let _ = notebook.try_update(|nb| {
+                                        if let Some(p) = nb.active_page_mut() {
+                                            let ts = now_ms();
+                                            let mut added = Vec::new();
+                                            for el in &mut p.elements {
+                                                if s.contains(&el.id)
+                                                    && matches!(el.kind, ElementKind::Text { .. })
+                                                {
+                                                    let (x1, y1, x2, y2) = el.bounds();
+                                                    let pad_x = 18.0;
+                                                    let pad_y = 12.0;
+                                                    let gid = next_uid("grp");
+                                                    el.group_ids.push(gid.clone());
+                                                    let cid = next_uid("el");
+                                                    let mut cstyle = el.style.clone();
+                                                    cstyle.roundness = 10.0;
+                                                    added.push(WhiteboardElement {
+                                                        id: cid.clone(),
+                                                        x: x1 - pad_x,
+                                                        y: y1 - pad_y,
+                                                        width: (x2 - x1 + pad_x * 2.0).max(60.0),
+                                                        height: (y2 - y1 + pad_y * 2.0).max(36.0),
+                                                        angle: el.angle,
+                                                        seed: (ts as u32).max(1),
+                                                        style: cstyle,
+                                                        kind: ElementKind::Rectangle,
+                                                        group_ids: vec![gid],
+                                                        locked: false,
+                                                        z_index: el.z_index - 1,
+                                                        updated_at: ts,
+                                                    });
+                                                    next_sel.insert(cid);
+                                                }
+                                            }
+                                            if !added.is_empty() {
+                                                p.elements.extend(added);
+                                                p.updated_at = ts;
+                                                nb.updated_at = ts;
+                                                updated_nb = Some(nb.clone());
+                                            }
+                                        }
+                                    });
+                                    let _ = selected_ids.try_set(next_sel);
+                                    if let Some(nb) = updated_nb {
+                                        persist_wrap(&nb);
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 9h8"/><path d="M12 9v7"/></svg>
+                                <span>"Wrap text in a container"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 6: Add to library
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    let s = selected_ids.try_get_untracked().unwrap_or_default();
+                                    if let Some(nb) = notebook.try_get_untracked() {
+                                        if let Some(p) = nb.active_page() {
+                                            let mut items: Vec<WhiteboardElement> = p
+                                                .elements
+                                                .iter()
+                                                .filter(|e| s.contains(&e.id))
+                                                .cloned()
+                                                .collect();
+                                            if !items.is_empty() {
+                                                if let Some((x1, y1, _, _)) =
+                                                    selection_bounds(&items, &s)
+                                                {
+                                                    for it in &mut items {
+                                                        it.x -= x1;
+                                                        it.y -= y1;
+                                                    }
+                                                }
+                                                if let Some(storage) = web_sys::window()
+                                                    .and_then(|w| w.local_storage().ok())
+                                                    .flatten()
+                                                {
+                                                    let key = "pdf_studio_wb_library_v1";
+                                                    let mut lib: Vec<Vec<WhiteboardElement>> =
+                                                        storage
+                                                            .get_item(key)
+                                                            .ok()
+                                                            .flatten()
+                                                            .and_then(|raw| {
+                                                                serde_json::from_str(&raw).ok()
+                                                            })
+                                                            .unwrap_or_default();
+                                                    lib.push(items);
+                                                    if let Ok(json) = serde_json::to_string(&lib) {
+                                                        let _ = storage.set_item(key, &json);
+                                                    }
+                                                }
+                                                let _ = ctx_toast
+                                                    .try_set(Some("Added to library".to_string()));
+                                            }
+                                        }
+                                    }
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+                                <span>"Add to library"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 7: Arrange submenu
+                            <div
+                                class="wb-ctx-submenu-wrap"
+                                on:mouseenter=move |_| {
+                                    let _ = context_menu.try_update(|m| {
+                                        if let Some(st) = m.as_mut() {
+                                            st.arrange_open = true;
+                                        }
+                                    });
+                                }
+                                on:mouseleave=move |_| {
+                                    let _ = context_menu.try_update(|m| {
+                                        if let Some(st) = m.as_mut() {
+                                            st.arrange_open = false;
+                                        }
+                                    });
+                                }
+                            >
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    disabled=!has_sel
+                                    on:click=move |_| {
+                                        let _ = context_menu.try_update(|m| {
+                                            if let Some(st) = m.as_mut() {
+                                                st.arrange_open = !st.arrange_open;
+                                            }
+                                        });
+                                    }
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                                    <span>"Arrange"</span>
+                                    <span class="wb-menu-kbd">"›"</span>
+                                </button>
+                                {(arrange_open && has_sel).then(|| view! {
+                                    <div class=sub_class role="menu" aria-label="Arrange selection">
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                z_front("front");
+                                                let _ = context_menu.try_set(None);
+                                            }
+                                        >
+                                            <span>"Bring to front"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                z_fwd("forward");
+                                                let _ = context_menu.try_set(None);
+                                            }
+                                        >
+                                            <span>"Bring forward"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                z_bwd("backward");
+                                                let _ = context_menu.try_set(None);
+                                            }
+                                        >
+                                            <span>"Send backward"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                z_back("back");
+                                                let _ = context_menu.try_set(None);
+                                            }
+                                        >
+                                            <span>"Send to back"</span>
+                                        </button>
+                                    </div>
+                                })}
+                            </div>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 8: Duplicate / Lock
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    dup_act();
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/><line x1="14" y1="11" x2="14" y2="17"/><line x1="11" y1="14" x2="17" y2="14"/></svg>
+                                <span>"Duplicate"</span>
+                                <span class="wb-menu-kbd">"Ctrl+D"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="wb-menu-item"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    lck_act();
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <Icon kind=IconKind::LockKeyhole size=14 />
+                                <span>{if all_locked { "Unlock" } else { "Lock" }}</span>
+                                <span class="wb-menu-kbd">"Ctrl+Shift+L"</span>
+                            </button>
+
+                            <div class="wb-menu-sep" />
+
+                            // Group 9: Delete
+                            <button
+                                type="button"
+                                class="wb-menu-item danger"
+                                disabled=!has_sel
+                                on:click=move |_| {
+                                    del_act();
+                                    let _ = context_menu.try_set(None);
+                                }
+                            >
+                                <Icon kind=IconKind::Trash2 size=14 />
+                                <span>"Delete"</span>
+                                <span class="wb-menu-kbd">"Delete"</span>
+                            </button>
+                        </div>
+                    })
+                }}
+
+                {move || ctx_toast.get().map(|msg| view! {
+                    <div class="wb-ctx-toast" role="status" aria-live="polite">{msg}</div>
+                })}
 
                 // Inline Canvas Text Editor Overlay
                 {move || {
@@ -3856,10 +4764,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                 {tools.into_iter().map(|(tool, label, badge, shortcut_hint, icon)| {
                                     let t_check = tool.clone();
                                     let t_click = tool.clone();
+                                    let t_icon = tool.clone();
+                                    let t_tip = tool.clone();
                                     view! {
                                         <button
                                             type="button"
-                                            class=move || if active_tool.get() == t_check { "wb-dock-btn active" } else { "wb-dock-btn" }
+                                            class=move || {
+                                                let cur = active_tool.get();
+                                                let is_active = if t_check == WhiteboardTool::Select {
+                                                    matches!(cur, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                                                } else {
+                                                    cur == t_check
+                                                };
+                                                if is_active { "wb-dock-btn active" } else { "wb-dock-btn" }
+                                            }
                                             title=format!("{label} ({shortcut_hint})")
                                             aria-label=format!("{label} ({shortcut_hint})")
                                             on:click=move |_| {
@@ -3867,14 +4785,41 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Some(inp) = image_input_ref.get_untracked() {
                                                         inp.click();
                                                     }
+                                                } else if t_click == WhiteboardTool::Select {
+                                                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                                    let next = if cur == WhiteboardTool::Select {
+                                                        WhiteboardTool::Lasso
+                                                    } else {
+                                                        WhiteboardTool::Select
+                                                    };
+                                                    let _ = active_tool.try_set(next);
                                                 } else {
                                                     let _ = active_tool.try_set(t_click.clone());
                                                 }
                                             }
                                         >
-                                            <Icon kind=icon size=16 />
+                                            {move || {
+                                                let effective_icon = if t_icon == WhiteboardTool::Select
+                                                    && active_tool.get() == WhiteboardTool::Lasso
+                                                {
+                                                    IconKind::Lasso
+                                                } else {
+                                                    icon
+                                                };
+                                                view! { <Icon kind=effective_icon size=16 /> }
+                                            }}
                                             <span class="wb-dock-kbd">{badge}</span>
-                                            <span class="wb-tooltip">{format!("{label} — {shortcut_hint}")}</span>
+                                            <span class="wb-tooltip">{move || {
+                                                if t_tip == WhiteboardTool::Select {
+                                                    if active_tool.get() == WhiteboardTool::Lasso {
+                                                        "Lasso selection — click again for Selection (V/1/S)".to_string()
+                                                    } else {
+                                                        "Selection — click again for Lasso (V/1/S)".to_string()
+                                                    }
+                                                } else {
+                                                    format!("{label} — {shortcut_hint}")
+                                                }
+                                            }}</span>
                                         </button>
                                     }
                                 }).collect_view()}
@@ -3888,7 +4833,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 WhiteboardTool::Frame
                                                     | WhiteboardTool::StickyNote
                                                     | WhiteboardTool::Laser
-                                                    | WhiteboardTool::Lasso
                                                     | WhiteboardTool::BucketFill
                                             );
                                             if show_more_tools.get() || more_active {
