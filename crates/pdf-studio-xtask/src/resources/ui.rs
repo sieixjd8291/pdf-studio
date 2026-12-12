@@ -5869,33 +5869,76 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 
 /* Floating top-left sidebar opener & active file pill */
-.wb-top-left {
+/* Responsive non-overlapping top overlay bar */
+@font-face {
+  font-family: 'Virgil';
+  src: local('Virgil'), url('https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.6/dist/excalidraw-assets/Virgil.woff2') format('woff2');
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Nunito';
+  src: local('Nunito Regular'), url('https://cdn.jsdelivr.net/npm/@fontsource/nunito@5/files/nunito-latin-400-normal.woff2') format('woff2');
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Cascadia Code';
+  src: local('Cascadia Code'), url('https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.6/dist/excalidraw-assets/Cascadia.woff2') format('woff');
+  font-display: swap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wb-topbar button,
+  .wb-sidebar .wb-icon-btn,
+  .wb-tree-mini-btn {
+    transition: scale 130ms ease-out, background-color 130ms ease-out;
+  }
+  .wb-topbar button:enabled:active,
+  .wb-sidebar .wb-icon-btn:enabled:active,
+  .wb-tree-mini-btn:enabled:active {
+    scale: 0.95;
+    transition-duration: 65ms;
+  }
+  .wb-tree-row {
+    transition: background-color 140ms ease-out;
+  }
+}
+.wb-topbar {
   position: absolute;
-  top: 12px;
+  top: 10px;
   left: 12px;
-  z-index: 22;
+  right: 12px;
+  z-index: 24;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+.wb-top-left {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+  pointer-events: auto;
 }
 
 /* Floating Excalidraw-style top tool dock */
 .wb-dock {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 24;
   display: flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 4px 6px;
+  margin: 0 auto;
   border-radius: 12px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 96%, transparent);
   box-shadow: var(--shadow-md);
   backdrop-filter: blur(10px);
-  max-width: calc(100% - 24px);
+  max-width: 100%;
+  pointer-events: auto;
 }
 .wb-dock-sep {
   width: 1px;
@@ -5967,13 +6010,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 /* Top-right controls */
 .wb-top-right {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 24;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+  max-width: 100%;
+  pointer-events: auto;
 }
 .wb-pill-btn {
   display: inline-flex;
@@ -6080,12 +6125,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 /* Left floating Excalidraw properties panel */
 .wb-props {
   position: absolute;
-  top: 58px;
+  top: 62px;
   left: 12px;
   z-index: 22;
   width: 228px;
-  max-height: calc(100% - 122px);
+  max-height: min(calc(100% - 126px), calc(100dvh - 150px));
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   padding: 12px;
   border-radius: 12px;
   border: 1px solid var(--line);
@@ -6259,6 +6306,172 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-size: 11.5px;
   font-weight: 500;
   box-shadow: var(--shadow-xs);
+}
+
+/* Sidebar Quick Drafts tabs & CTA */
+.wb-sidebar-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.wb-sidebar-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-sidebar-tab:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.wb-sidebar-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.wb-draft-cta {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-draft-cta:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* More tools dropdown wrapper */
+.wb-more-wrap {
+  position: relative;
+}
+.wb-more-menu {
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 210px;
+}
+
+/* Two-mode Eraser floating sub-bar */
+.wb-eraser-bar {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-sm);
+}
+.wb-eraser-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-eraser-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.wb-eraser-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.wb-eraser-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 6px;
+  border-left: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--secondary);
+}
+.wb-eraser-size input[type="range"] {
+  width: 72px;
+}
+
+/* Drag-and-drop overlay */
+.wb-drop-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 40;
+  border-radius: 14px;
+  border: 2px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface) 82%);
+  backdrop-filter: blur(4px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.wb-drop-overlay span {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--secondary);
+}
+
+/* Interactive Minimap */
+.wb-minimap-wrap {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.wb-minimap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+.wb-minimap-canvas {
+  display: block;
+  width: 176px;
+  height: 112px;
+  cursor: pointer;
 }
 
 @media (max-width: 768px) {

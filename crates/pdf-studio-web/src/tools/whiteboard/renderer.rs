@@ -55,6 +55,10 @@ pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
 pub struct RenderOverlay<'a> {
     pub selected_ids: &'a HashSet<String>,
     pub marquee: Option<(f64, f64, f64, f64)>,
+    pub lasso_points: Option<&'a [[f64; 2]]>,
+    pub laser_trail: &'a [TrailPoint],
+    pub eraser_trail: &'a [TrailPoint],
+    pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
@@ -136,10 +140,211 @@ pub fn render_page_to_canvas(
         ctx.set_line_width(1.2 / page.camera.zoom.max(0.2));
         ctx.fill_rect(rx, ry, rw, rh);
         ctx.stroke_rect(rx, ry, rw, rh);
-        ctx.restore();
+    ctx.restore();
+}
+
+    // Lasso polygon overlay
+    if let Some(poly) = overlay.lasso_points {
+        draw_lasso_overlay(&ctx, poly, page.camera.zoom);
+    }
+
+    // Laser pointer fading trail
+    if !overlay.laser_trail.is_empty() {
+        draw_laser_trail(&ctx, overlay.laser_trail, overlay.now_ms, page.camera.zoom);
+    }
+
+    // Eraser drag trail
+    if !overlay.eraser_trail.is_empty() {
+        draw_eraser_trail(
+            &ctx,
+            overlay.eraser_trail,
+            overlay.now_ms,
+            page.camera.zoom,
+            overlay.is_dark,
+        );
     }
 
     ctx.restore();
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct TrailPoint {
+    pub x: f64,
+    pub y: f64,
+    pub t: f64,
+}
+
+#[allow(dead_code)]
+pub fn draw_lasso_overlay(ctx: &CanvasRenderingContext2d, poly: &[[f64; 2]], zoom: f64) {
+    if poly.len() < 2 {
+        return;
+    }
+    ctx.save();
+    ctx.begin_path();
+    ctx.move_to(poly[0][0], poly[0][1]);
+    for pt in &poly[1..] {
+        ctx.line_to(pt[0], pt[1]);
+    }
+    ctx.close_path();
+    ctx.set_fill_style_str("rgba(99, 102, 241, 0.10)");
+    ctx.fill();
+    ctx.set_stroke_style_str("#6366f1");
+    ctx.set_line_width(1.6 / zoom.max(0.2));
+    set_stroke_dash(ctx, StrokeStyle::Dashed, 1.4 / zoom.max(0.2));
+    ctx.stroke();
+    ctx.restore();
+}
+
+#[allow(dead_code)]
+pub fn draw_laser_trail(ctx: &CanvasRenderingContext2d, trail: &[TrailPoint], now_ms: f64, zoom: f64) {
+    if trail.len() < 2 {
+        return;
+    }
+    let inv = 1.0 / zoom.max(0.2);
+    ctx.save();
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+    for win in trail.windows(2) {
+        let age = (now_ms - win[1].t).max(0.0);
+        let life = (1.0 - age / 1000.0).clamp(0.0, 1.0);
+        if life <= 0.01 {
+            continue;
+        }
+        // Outer glow
+        ctx.begin_path();
+        ctx.move_to(win[0].x, win[0].y);
+        ctx.line_to(win[1].x, win[1].y);
+        ctx.set_stroke_style_str(&format!("rgba(239, 68, 68, {:.3})", life * 0.32));
+        ctx.set_line_width((10.0 * life + 2.0) * inv);
+        ctx.stroke();
+
+        // Core beam
+        ctx.begin_path();
+        ctx.move_to(win[0].x, win[0].y);
+        ctx.line_to(win[1].x, win[1].y);
+        ctx.set_stroke_style_str(&format!("rgba(239, 68, 68, {:.3})", life * 0.95));
+        ctx.set_line_width((4.0 * life + 1.0) * inv);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+#[allow(dead_code)]
+pub fn draw_eraser_trail(
+    ctx: &CanvasRenderingContext2d,
+    trail: &[TrailPoint],
+    now_ms: f64,
+    zoom: f64,
+    is_dark: bool,
+) {
+    if trail.len() < 2 {
+        return;
+    }
+    let inv = 1.0 / zoom.max(0.2);
+    ctx.save();
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+    for win in trail.windows(2) {
+        let age = (now_ms - win[1].t).max(0.0);
+        let life = (1.0 - age / 420.0).clamp(0.0, 1.0);
+        if life <= 0.01 {
+            continue;
+        }
+        let color = if is_dark {
+            format!("rgba(248, 250, 252, {:.3})", life * 0.35)
+        } else {
+            format!("rgba(100, 116, 139, {:.3})", life * 0.35)
+        };
+        ctx.begin_path();
+        ctx.move_to(win[0].x, win[0].y);
+        ctx.line_to(win[1].x, win[1].y);
+        ctx.set_stroke_style_str(&color);
+        ctx.set_line_width((12.0 * life + 3.0) * inv);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+/// Computes world-to-minimap transform `(min_x, min_y, scale)` and renders a lightweight minimap.
+#[allow(dead_code)]
+pub fn render_minimap(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    viewport_w: f64,
+    viewport_h: f64,
+    is_dark: bool,
+) -> (f64, f64, f64) {
+    let mw = 176.0_f64;
+    let mh = 112.0_f64;
+    if canvas.width() != mw as u32 {
+        canvas.set_width(mw as u32);
+    }
+    if canvas.height() != mh as u32 {
+        canvas.set_height(mh as u32);
+    }
+    let z = page.camera.zoom.max(0.05);
+    let vx1 = -page.camera.x / z;
+    let vy1 = -page.camera.y / z;
+    let vx2 = (viewport_w - page.camera.x) / z;
+    let vy2 = (viewport_h - page.camera.y) / z;
+
+    let mut min_x = vx1;
+    let mut min_y = vy1;
+    let mut max_x = vx2;
+    let mut max_y = vy2;
+    for el in &page.elements {
+        let (x1, y1, x2, y2) = el.bounds();
+        min_x = min_x.min(x1);
+        min_y = min_y.min(y1);
+        max_x = max_x.max(x2);
+        max_y = max_y.max(y2);
+    }
+    let pad = 160.0;
+    min_x -= pad;
+    min_y -= pad;
+    max_x += pad;
+    max_y += pad;
+
+    let world_w = (max_x - min_x).max(400.0);
+    let world_h = (max_y - min_y).max(300.0);
+    let scale = ((mw - 12.0) / world_w).min((mh - 12.0) / world_h);
+    let ox = (mw - world_w * scale) * 0.5;
+    let oy = (mh - world_h * scale) * 0.5;
+
+    if let Ok(Some(raw_ctx)) = canvas.get_context("2d") {
+        if let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() {
+            ctx.set_fill_style_str(if is_dark { "#18181b" } else { "#f8fafc" });
+            ctx.fill_rect(0.0, 0.0, mw, mh);
+
+            // Elements simplified
+            ctx.set_fill_style_str(if is_dark {
+                "rgba(148, 163, 184, 0.55)"
+            } else {
+                "rgba(71, 85, 105, 0.45)"
+            });
+            for el in &page.elements {
+                let (x1, y1, x2, y2) = el.bounds();
+                let rx = ox + (x1 - min_x) * scale;
+                let ry = oy + (y1 - min_y) * scale;
+                let rw = ((x2 - x1) * scale).max(2.0);
+                let rh = ((y2 - y1) * scale).max(2.0);
+                ctx.fill_rect(rx, ry, rw, rh);
+            }
+
+            // Viewport box
+            let bx = ox + (vx1 - min_x) * scale;
+            let by = oy + (vy1 - min_y) * scale;
+            let bw = ((vx2 - vx1) * scale).max(8.0);
+            let bh = ((vy2 - vy1) * scale).max(6.0);
+            ctx.set_fill_style_str("rgba(99, 102, 241, 0.14)");
+            ctx.set_stroke_style_str("#6366f1");
+            ctx.set_line_width(1.25);
+            ctx.fill_rect(bx, by, bw, bh);
+            ctx.stroke_rect(bx, by, bw, bh);
+        }
+    }
+    (min_x - ox / scale.max(1e-6), min_y - oy / scale.max(1e-6), scale)
 }
 
 /// Renders all elements of a page tightly into a standalone export canvas (for PNG/PDF).
@@ -511,6 +716,85 @@ fn draw_element(
                     ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
                     ctx.fill_rect(x1, y1, w, h);
                     ctx.stroke_rect(x1, y1, w, h);
+                }
+            }
+        }
+        ElementKind::Frame { label } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(20.0);
+            let h = (y2 - y1).max(20.0);
+            if el.style.fill_color != "transparent" {
+                trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
+                ctx.set_fill_style_str(&el.style.fill_color);
+                ctx.fill();
+            }
+            ctx.set_stroke_style_str(if is_dark {
+                "rgba(148, 163, 184, 0.55)"
+            } else {
+                "rgba(100, 116, 139, 0.55)"
+            });
+            ctx.set_line_width(1.5);
+            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.5);
+            trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
+            ctx.stroke();
+
+            let lbl = if label.is_empty() { "Frame" } else { label.as_str() };
+            ctx.set_font("600 12px Inter, system-ui, sans-serif");
+            ctx.set_fill_style_str(if is_dark { "#cbd5e1" } else { "#475569" });
+            ctx.set_text_baseline("bottom");
+            ctx.set_text_align("left");
+            let _ = ctx.fill_text(lbl, x1 + 4.0, y1 - 6.0);
+        }
+        ElementKind::FileCard {
+            filename,
+            mime,
+            size_bytes,
+            preview_text,
+        } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(160.0);
+            let h = (y2 - y1).max(76.0);
+            trace_rounded_rect(ctx, x1, y1, w, h, 10.0);
+            ctx.set_fill_style_str(if is_dark { "#1e2028" } else { "#ffffff" });
+            ctx.fill();
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+            ctx.set_stroke_style_str(if is_dark { "#334155" } else { "#cbd5e1" });
+            ctx.set_line_width(1.5);
+            ctx.stroke();
+
+            // Header badge
+            ctx.set_fill_style_str(if is_dark { "#e2e8f0" } else { "#0f172a" });
+            ctx.set_font("600 13px Inter, system-ui, sans-serif");
+            ctx.set_text_baseline("top");
+            ctx.set_text_align("left");
+            let _ = ctx.fill_text_with_max_width(filename, x1 + 14.0, y1 + 14.0, w - 28.0);
+
+            let size_label = if *size_bytes >= 1_048_576 {
+                format!("{:.1} MB", *size_bytes as f64 / 1_048_576.0)
+            } else if *size_bytes >= 1024 {
+                format!("{:.1} KB", *size_bytes as f64 / 1024.0)
+            } else {
+                format!("{size_bytes} B")
+            };
+            let meta = if mime.is_empty() {
+                size_label
+            } else {
+                format!("{mime} • {size_label}")
+            };
+            ctx.set_fill_style_str(if is_dark { "#94a3b8" } else { "#64748b" });
+            ctx.set_font("500 11px Inter, system-ui, sans-serif");
+            let _ = ctx.fill_text_with_max_width(&meta, x1 + 14.0, y1 + 34.0, w - 28.0);
+
+            if !preview_text.is_empty() && h > 72.0 {
+                ctx.set_fill_style_str(if is_dark { "#cbd5e1" } else { "#334155" });
+                ctx.set_font("11px ui-monospace, SFMono-Regular, monospace");
+                for (i, line) in preview_text.lines().take(3).enumerate() {
+                    let _ = ctx.fill_text_with_max_width(
+                        line,
+                        x1 + 14.0,
+                        y1 + 54.0 + (i as f64) * 15.0,
+                        w - 28.0,
+                    );
                 }
             }
         }
@@ -939,3 +1223,4 @@ fn draw_selection_chrome(
 
     ctx.restore();
 }
+

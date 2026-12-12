@@ -1034,13 +1034,36 @@ pub fn enqueue_cloud_notebook_save(
     if !is_online() || get_access_token().is_none() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(async move {
-        let payload = CloudNotebookPayload {
+    // One writer per account. While an upload runs, keep only the latest full snapshot.
+    thread_local! {
+        static PENDING: std::cell::RefCell<HashMap<String, Option<CloudNotebookPayload>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let running = PENDING.with(|queue| {
+        queue.borrow_mut().insert(uid.clone(), Some(CloudNotebookPayload {
             notebook,
             tombstones,
-        };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            let _ = upload_storage_file(&uid, CLOUD_NOTEBOOK_FILE_ID, &json).await;
+        })).is_some()
+    });
+    if running {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        while let Some(payload) = PENDING.with(|queue| {
+            let mut pending = queue.borrow_mut();
+            let next = pending.get_mut(&uid).and_then(Option::take);
+            if next.is_none() {
+                pending.remove(&uid);
+            }
+            next
+        }) {
+            if !is_online() || get_access_token().is_none() {
+                PENDING.with(|queue| { queue.borrow_mut().remove(&uid); });
+                break;
+            }
+            if let Ok(json) = serde_json::to_string(&payload) {
+                let _ = upload_storage_file(&uid, CLOUD_NOTEBOOK_FILE_ID, &json).await;
+            }
         }
     });
 }
