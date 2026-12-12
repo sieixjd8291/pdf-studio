@@ -93,20 +93,77 @@ pub fn dist_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> 
 }
 
 pub fn normalize_element_bounds(el: &mut WhiteboardElement) {
-    if matches!(
-        el.kind,
-        ElementKind::Line { .. } | ElementKind::Arrow { .. } | ElementKind::Freehand { .. }
-    ) {
-        return;
+    match &mut el.kind {
+        ElementKind::Line { points }
+        | ElementKind::Arrow { points, .. }
+        | ElementKind::Freehand { points, .. } => {
+            if points.is_empty() {
+                if el.width < 0.0 {
+                    el.x += el.width;
+                    el.width = -el.width;
+                }
+                if el.height < 0.0 {
+                    el.y += el.height;
+                    el.height = -el.height;
+                }
+                return;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for pt in points.iter() {
+                min_x = min_x.min(pt[0]);
+                min_y = min_y.min(pt[1]);
+                max_x = max_x.max(pt[0]);
+                max_y = max_y.max(pt[1]);
+            }
+            if min_x.is_finite() && min_y.is_finite() {
+                el.x += min_x;
+                el.y += min_y;
+                for pt in points.iter_mut() {
+                    pt[0] -= min_x;
+                    pt[1] -= min_y;
+                }
+                el.width = (max_x - min_x).max(0.0);
+                el.height = (max_y - min_y).max(0.0);
+            }
+        }
+        _ => {
+            if el.width < 0.0 {
+                el.x += el.width;
+                el.width = -el.width;
+            }
+            if el.height < 0.0 {
+                el.y += el.height;
+                el.height = -el.height;
+            }
+        }
     }
-    if el.width < 0.0 {
-        el.x += el.width;
-        el.width = -el.width;
+}
+
+/// Returns the axis-aligned bounding box of an element in world space,
+/// accounting for its rotation angle.
+pub fn rotated_aabb(el: &WhiteboardElement) -> (f64, f64, f64, f64) {
+    let (x1, y1, x2, y2) = el.bounds();
+    if el.angle.abs() < 1e-6 {
+        return (x1, y1, x2, y2);
     }
-    if el.height < 0.0 {
-        el.y += el.height;
-        el.height = -el.height;
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+    let corners = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (px, py) in corners {
+        let (rx, ry) = rotate_point(px, py, cx, cy, el.angle);
+        min_x = min_x.min(rx);
+        min_y = min_y.min(ry);
+        max_x = max_x.max(rx);
+        max_y = max_y.max(ry);
     }
+    (min_x, min_y, max_x, max_y)
 }
 
 pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> bool {
@@ -195,29 +252,30 @@ pub fn selection_bounds(
     elements: &[WhiteboardElement],
     selected: &HashSet<String>,
 ) -> Option<(f64, f64, f64, f64)> {
+    let mut selected_els: Vec<&WhiteboardElement> = elements
+        .iter()
+        .filter(|el| selected.contains(&el.id))
+        .collect();
+    if selected_els.is_empty() {
+        return None;
+    }
+    if selected_els.len() == 1 {
+        return Some(selected_els.remove(0).bounds());
+    }
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    let mut found = false;
 
-    for el in elements {
-        if !selected.contains(&el.id) {
-            continue;
-        }
-        found = true;
-        let (x1, y1, x2, y2) = el.bounds();
+    for el in selected_els {
+        let (x1, y1, x2, y2) = rotated_aabb(el);
         min_x = min_x.min(x1);
         min_y = min_y.min(y1);
         max_x = max_x.max(x2);
         max_y = max_y.max(y2);
     }
 
-    if found {
-        Some((min_x, min_y, max_x, max_y))
-    } else {
-        None
-    }
+    Some((min_x, min_y, max_x, max_y))
 }
 
 pub fn handle_positions(bounds: (f64, f64, f64, f64), zoom: f64) -> [(ResizeHandle, f64, f64); 9] {
@@ -287,7 +345,8 @@ pub fn apply_resize_to_element(
     keep_aspect: bool,
 ) -> WhiteboardElement {
     let mut el = orig.clone();
-    let (mut x1, mut y1, mut x2, mut y2) = orig.bounds();
+    let (ox1, oy1, ox2, oy2) = orig.bounds();
+    let (mut x1, mut y1, mut x2, mut y2) = (ox1, oy1, ox2, oy2);
     match handle {
         ResizeHandle::Nw => {
             x1 += dx;
@@ -322,17 +381,14 @@ pub fn apply_resize_to_element(
 
     let nw = (x2 - x1).max(12.0);
     let mut nh = (y2 - y1).max(12.0);
-    if keep_aspect && orig.width.abs() > 1.0 && orig.height.abs() > 1.0 {
-        let ratio = orig.width.abs() / orig.height.abs();
+    let old_w = (ox2 - ox1).max(1.0);
+    let old_h = (oy2 - oy1).max(1.0);
+    if keep_aspect && old_w > 1.0 && old_h > 1.0 {
+        let ratio = old_w / old_h;
         if (nw / nh - ratio).abs() > 1e-4 {
             nh = (nw / ratio).max(12.0);
         }
     }
-
-    let old_w = orig.width.abs().max(1.0);
-    let old_h = orig.height.abs().max(1.0);
-    let sx = nw / old_w;
-    let sy = nh / old_h;
 
     el.x = x1.min(x2 - nw);
     el.y = y1.min(y2 - nh);
@@ -350,14 +406,42 @@ pub fn apply_resize_to_element(
         | ElementKind::Arrow { points, .. }
         | ElementKind::Freehand { points, .. } => {
             for pt in points.iter_mut() {
-                pt[0] *= sx;
-                pt[1] *= sy;
+                let wx = orig.x + pt[0];
+                let wy = orig.y + pt[1];
+                let nx = el.x + ((wx - ox1) / old_w) * nw;
+                let ny = el.y + ((wy - oy1) / old_h) * nh;
+                pt[0] = nx - el.x;
+                pt[1] = ny - el.y;
             }
         }
         _ => {}
     }
 
     el
+}
+
+pub fn fit_camera_to_bounds(
+    bounds: (f64, f64, f64, f64),
+    viewport_w: f64,
+    viewport_h: f64,
+) -> CameraState {
+    if viewport_w < 10.0 || viewport_h < 10.0 {
+        return CameraState::default();
+    }
+    let (min_x, min_y, max_x, max_y) = bounds;
+    let content_w = (max_x - min_x).max(40.0);
+    let content_h = (max_y - min_y).max(40.0);
+    let pad = 80.0;
+    let zoom = ((viewport_w - pad * 2.0) / content_w)
+        .min((viewport_h - pad * 2.0) / content_h)
+        .clamp(0.15, 2.5);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    CameraState {
+        x: viewport_w * 0.5 - cx * zoom,
+        y: viewport_h * 0.5 - cy * zoom,
+        zoom,
+    }
 }
 
 pub fn fit_camera_to_page(
@@ -373,25 +457,13 @@ pub fn fit_camera_to_page(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for el in &page.elements {
-        let (x1, y1, x2, y2) = el.bounds();
+        let (x1, y1, x2, y2) = rotated_aabb(el);
         min_x = min_x.min(x1);
         min_y = min_y.min(y1);
         max_x = max_x.max(x2);
         max_y = max_y.max(y2);
     }
-    let content_w = (max_x - min_x).max(40.0);
-    let content_h = (max_y - min_y).max(40.0);
-    let pad = 80.0;
-    let zoom = ((viewport_w - pad * 2.0) / content_w)
-        .min((viewport_h - pad * 2.0) / content_h)
-        .clamp(0.15, 2.5);
-    let cx = (min_x + max_x) * 0.5;
-    let cy = (min_y + max_y) * 0.5;
-    CameraState {
-        x: viewport_w * 0.5 - cx * zoom,
-        y: viewport_h * 0.5 - cy * zoom,
-        zoom,
-    }
+    fit_camera_to_bounds((min_x, min_y, max_x, max_y), viewport_w, viewport_h)
 }
 
 #[allow(dead_code)]

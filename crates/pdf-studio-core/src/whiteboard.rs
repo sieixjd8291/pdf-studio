@@ -270,11 +270,76 @@ fn default_seed() -> u32 {
 
 impl WhiteboardElement {
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
-        let min_x = self.x.min(self.x + self.width);
-        let min_y = self.y.min(self.y + self.height);
-        let max_x = self.x.max(self.x + self.width);
-        let max_y = self.y.max(self.y + self.height);
-        (min_x, min_y, max_x, max_y)
+        match &self.kind {
+            ElementKind::Line { points } | ElementKind::Freehand { points, .. } => {
+                if points.is_empty() {
+                    let min_x = self.x.min(self.x + self.width);
+                    let min_y = self.y.min(self.y + self.height);
+                    let max_x = self.x.max(self.x + self.width);
+                    let max_y = self.y.max(self.y + self.height);
+                    return (min_x, min_y, max_x, max_y);
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for pt in points {
+                    let wx = self.x + pt[0];
+                    let wy = self.y + pt[1];
+                    min_x = min_x.min(wx);
+                    min_y = min_y.min(wy);
+                    max_x = max_x.max(wx);
+                    max_y = max_y.max(wy);
+                }
+                (min_x, min_y, max_x, max_y)
+            }
+            ElementKind::Arrow {
+                points, routing, ..
+            } => {
+                if points.is_empty() {
+                    let min_x = self.x.min(self.x + self.width);
+                    let min_y = self.y.min(self.y + self.height);
+                    let max_x = self.x.max(self.x + self.width);
+                    let max_y = self.y.max(self.y + self.height);
+                    return (min_x, min_y, max_x, max_y);
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for pt in points {
+                    let wx = self.x + pt[0];
+                    let wy = self.y + pt[1];
+                    min_x = min_x.min(wx);
+                    min_y = min_y.min(wy);
+                    max_x = max_x.max(wx);
+                    max_y = max_y.max(wy);
+                }
+                if matches!(routing, ArrowRouting::Curved) && points.len() >= 2 {
+                    let p0 = (self.x + points[0][0], self.y + points[0][1]);
+                    let pl = (
+                        self.x + points[points.len() - 1][0],
+                        self.y + points[points.len() - 1][1],
+                    );
+                    let ctrl_x = (p0.0 + pl.0) * 0.5 - (pl.1 - p0.1) * 0.22;
+                    let ctrl_y = (p0.1 + pl.1) * 0.5 + (pl.0 - p0.0) * 0.22;
+                    let bx = 0.25 * p0.0 + 0.5 * ctrl_x + 0.25 * pl.0;
+                    let by = 0.25 * p0.1 + 0.5 * ctrl_y + 0.25 * pl.1;
+                    min_x = min_x.min(bx);
+                    min_y = min_y.min(by);
+                    max_x = max_x.max(bx);
+                    max_y = max_y.max(by);
+                }
+                (min_x, min_y, max_x, max_y)
+            }
+            _ => {
+                let min_x = self.x.min(self.x + self.width);
+                let min_y = self.y.min(self.y + self.height);
+                let max_x = self.x.max(self.x + self.width);
+                let max_y = self.y.max(self.y + self.height);
+                (min_x, min_y, max_x, max_y)
+            }
+        }
     }
 
     pub fn center(&self) -> (f64, f64) {

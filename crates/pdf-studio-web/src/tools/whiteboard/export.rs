@@ -39,7 +39,13 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
     };
     let w = (max_x - min_x).max(200.0);
     let h = (max_y - min_y).max(200.0);
-    let bg = if is_dark { "#121212" } else { "#ffffff" };
+    let bg = match (page.background_color.as_deref(), is_dark) {
+        (Some(c), false) if !c.is_empty() => c,
+        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+        (Some(c), true) if !c.is_empty() => c,
+        (_, true) => "#000000",
+        (_, false) => "#ffffff",
+    };
 
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{min_x:.1} {min_y:.1} {w:.1} {h:.1}\" width=\"{w:.0}\" height=\"{h:.0}\">\n<rect x=\"{min_x:.1}\" y=\"{min_y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"{bg}\"/>\n"

@@ -3,7 +3,7 @@
 //! geometry, solid/hachure/cross-hatch fills, dashed/dotted strokes, straight/curved/elbow
 //! arrows with arrowheads, smooth freehand paths, text, cached images, and selection UI.
 
-use super::geometry::handle_positions;
+use super::geometry::{handle_positions, rotated_aabb};
 use pdf_studio_core::whiteboard::{
     ArrowRouting, Arrowhead, ElementKind, FillStyle, StrokeStyle, TextAlign, WhiteboardElement,
     WhiteboardPage,
@@ -89,16 +89,16 @@ pub fn render_page_to_canvas(
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
 
-    // Background fill synced with PDF Studio theme or per-canvas background override
+    // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
     let bg = match (page.background_color.as_deref(), overlay.is_dark) {
         (Some(c), false) if !c.is_empty() => c,
-        (Some("#ffffff" | "#f8f9fa"), true) => "#121212",
-        (Some("#f5faff"), true) => "#101720",
-        (Some("#fffce8"), true) => "#1c1a12",
-        (Some("#fdf8f6"), true) => "#1c1515",
+        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+        (Some("#f5faff"), true) => "#0a1018",
+        (Some("#fffce8"), true) => "#14120a",
+        (Some("#fdf8f6"), true) => "#140d0d",
         (Some(c), true) if !c.is_empty() => c,
-        (_, true) => "#121212",
-        (_, false) => "#fafaf9",
+        (_, true) => "#000000",
+        (_, false) => "#ffffff",
     };
     ctx.set_fill_style_str(bg);
     ctx.fill_rect(0.0, 0.0, css_w, css_h);
@@ -380,7 +380,14 @@ pub fn render_page_for_export(
     if let Ok(Some(raw)) = canvas.get_context("2d") {
         if let Ok(ctx) = raw.dyn_into::<CanvasRenderingContext2d>() {
             let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-            ctx.set_fill_style_str(if is_dark { "#121212" } else { "#ffffff" });
+            let export_bg = match (page.background_color.as_deref(), is_dark) {
+                (Some(c), false) if !c.is_empty() => c,
+                (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+                (Some(c), true) if !c.is_empty() => c,
+                (_, true) => "#000000",
+                (_, false) => "#ffffff",
+            };
+            ctx.set_fill_style_str(export_bg);
             ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
 
             ctx.save();
@@ -1156,18 +1163,39 @@ fn draw_selection_chrome(
 
     let inv = 1.0 / zoom.max(0.2);
     let pad = 6.0 * inv;
-    let single_angle = if selected.len() == 1 {
-        selected[0].angle
-    } else {
-        0.0
-    };
+    let is_single = selected.len() == 1;
+    let single_angle = if is_single { selected[0].angle } else { 0.0 };
+
+    // Per-element subtle selection outline when multiple elements are selected
+    if !is_single {
+        for el in &selected {
+            let (ex1, ey1, ex2, ey2) = el.bounds();
+            let ecx = (ex1 + ex2) * 0.5;
+            let ecy = (ey1 + ey2) * 0.5;
+            ctx.save();
+            if el.angle.abs() > 1e-5 {
+                let _ = ctx.translate(ecx, ecy);
+                let _ = ctx.rotate(el.angle);
+                let _ = ctx.translate(-ecx, -ecy);
+            }
+            ctx.set_stroke_style_str("rgba(99, 102, 241, 0.55)");
+            ctx.set_line_width(1.1 * inv);
+            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.0 * inv);
+            ctx.stroke_rect(ex1 - 2.0 * inv, ey1 - 2.0 * inv, (ex2 - ex1) + 4.0 * inv, (ey2 - ey1) + 4.0 * inv);
+            ctx.restore();
+        }
+    }
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for el in &selected {
-        let (x1, y1, x2, y2) = el.bounds();
+        let (x1, y1, x2, y2) = if is_single {
+            el.bounds()
+        } else {
+            rotated_aabb(el)
+        };
         min_x = min_x.min(x1);
         min_y = min_y.min(y1);
         max_x = max_x.max(x2);
