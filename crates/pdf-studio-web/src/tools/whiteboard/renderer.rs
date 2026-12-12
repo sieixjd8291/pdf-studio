@@ -1660,15 +1660,13 @@ fn build_pressure_ribbon(
             let mut cur_nx = -uy;
             let mut cur_ny = ux;
             if i > 0 {
-                if cur_nx * prev_nx + cur_ny * prev_ny < 0.0 {
-                    cur_nx = -cur_nx;
-                    cur_ny = -cur_ny;
+                let bx = prev_nx * 0.30 + cur_nx * 0.70;
+                let by = prev_ny * 0.30 + cur_ny * 0.70;
+                let blen = bx.hypot(by);
+                if blen > 1e-4 {
+                    cur_nx = bx / blen;
+                    cur_ny = by / blen;
                 }
-                let bx = prev_nx * 0.35 + cur_nx * 0.65;
-                let by = prev_ny * 0.35 + cur_ny * 0.65;
-                let blen = bx.hypot(by).max(1e-4);
-                cur_nx = bx / blen;
-                cur_ny = by / blen;
             }
             prev_nx = cur_nx;
             prev_ny = cur_ny;
@@ -1749,7 +1747,11 @@ pub fn freehand_to_svg_element(
         );
     }
 
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
+    if !el.style.simulate_pressure
+        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || n < 3
+        || !has_pressure_variation(pressures)
+    {
         let mut d = format!("M{:.2} {:.2}", el.x + smooth[0].0, el.y + smooth[0].1);
         for i in 1..n - 1 {
             let cx_p = el.x + smooth[i].0;
@@ -1822,7 +1824,11 @@ fn draw_smooth_freehand(
     }
 
     // Silky-smooth quadratic Bezier centerline when pressure is uniform/disabled or dashed/dotted
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
+    if !el.style.simulate_pressure
+        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || n < 3
+        || !has_pressure_variation(pressures)
+    {
         ctx.begin_path();
         ctx.move_to(el.x + smooth[0].0, el.y + smooth[0].1);
         for i in 1..n - 1 {

@@ -141,6 +141,9 @@ pub struct ElementStyle {
     /// 0.0..=1.0
     #[serde(default = "default_opacity")]
     pub opacity: f64,
+    /// Excalidraw-style freehand pressure sensitivity (true = pressure/velocity variable width, false = uniform)
+    #[serde(default = "default_simulate_pressure")]
+    pub simulate_pressure: bool,
 }
 
 fn default_roughness() -> u8 {
@@ -149,6 +152,10 @@ fn default_roughness() -> u8 {
 
 fn default_opacity() -> f64 {
     1.0
+}
+
+fn default_simulate_pressure() -> bool {
+    true
 }
 
 impl Default for ElementStyle {
@@ -162,6 +169,7 @@ impl Default for ElementStyle {
             roughness: 1,
             roundness: 8.0,
             opacity: 1.0,
+            simulate_pressure: true,
         }
     }
 }
@@ -1150,6 +1158,10 @@ pub fn import_notebook_or_excalidraw_json(
                     roughness: item.get("roughness").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
                     roundness,
                     opacity,
+                    simulate_pressure: item
+                        .get("simulatePressure")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
                 };
 
                 let parse_points = |v: Option<&serde_json::Value>| -> Vec<[f64; 2]> {

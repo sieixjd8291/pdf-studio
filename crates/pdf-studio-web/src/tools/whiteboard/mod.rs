@@ -264,6 +264,7 @@ fn is_input_focused() -> bool {
 
 /// Iterative Ramer-Douglas-Peucker decimation for freehand strokes, keeping
 /// matching pressure samples so strokes stay smooth while cutting point count.
+#[allow(dead_code)]
 fn decimate_freehand_points(points: &mut Vec<[f64; 2]>, pressures: &mut Vec<f64>, eps: f64) {
     let n = points.len();
     if n <= 6 || eps <= 0.0 {
@@ -2598,52 +2599,48 @@ pub fn WhiteboardView() -> impl IntoView {
             if tool == WhiteboardTool::Pencil {
                 let id = next_uid("el");
                 let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                let style = default_style.try_get_untracked().unwrap_or_default();
+                let mut style = default_style.try_get_untracked().unwrap_or_default();
                 let is_pen = ptype == "pen";
-                let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
-                    || pressure_enabled.try_get_untracked().unwrap_or(true);
+                let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(true);
+                style.simulate_pressure = use_pressure;
                 let init_p = if use_pressure {
                     resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, is_pen)
                 } else {
                     0.5
                 };
-                let had_selection = !selected_ids.try_get_untracked().unwrap_or_default().is_empty();
-                if had_selection {
+                if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
                     let _ = selected_ids.try_set(HashSet::new());
-                    // Invalidate cache so first frame renders clean scene without selection chrome
-                    *scene_cache_rc.borrow_mut() = None;
-                } else {
-                    // Render clean scene without brush cursor into cache once
-                    let dpr = web_sys::window()
-                        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                        .unwrap_or(1.0);
-                    let empty_sel = HashSet::new();
-                    let clean_overlay = RenderOverlay {
-                        selected_ids: &empty_sel,
-                        marquee: None,
-                        lasso_points: None,
-                        lasso_candidates: None,
-                        laser_trail: &[],
-                        laser_color: "#ef4444",
-                        laser_style: LaserStyle::Beam,
-                        eraser_trail: &[],
-                        brush_cursor: None,
-                        now_ms: ts as f64,
-                        editing_text_id: None,
-                        binding_highlight_id: None,
-                        is_dark: is_dark.try_get_untracked().unwrap_or(false),
-                        on_image_loaded: None,
-                    };
-                    render_page_to_canvas(
-                        &canvas,
-                        page,
-                        rect.width().max(1.0),
-                        rect.height().max(1.0),
-                        dpr,
-                        &clean_overlay,
-                    );
-                    snapshot_canvas_to_cache(&canvas, &mut scene_cache_rc.borrow_mut());
                 }
+                // Always render clean scene without selection chrome or brush cursor into cache once
+                let dpr = web_sys::window()
+                    .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                    .unwrap_or(1.0);
+                let empty_sel = HashSet::new();
+                let clean_overlay = RenderOverlay {
+                    selected_ids: &empty_sel,
+                    marquee: None,
+                    lasso_points: None,
+                    lasso_candidates: None,
+                    laser_trail: &[],
+                    laser_color: "#ef4444",
+                    laser_style: LaserStyle::Beam,
+                    eraser_trail: &[],
+                    brush_cursor: None,
+                    now_ms: ts as f64,
+                    editing_text_id: None,
+                    binding_highlight_id: None,
+                    is_dark: is_dark.try_get_untracked().unwrap_or(false),
+                    on_image_loaded: None,
+                };
+                render_page_to_canvas(
+                    &canvas,
+                    page,
+                    rect.width().max(1.0),
+                    rect.height().max(1.0),
+                    dpr,
+                    &clean_overlay,
+                );
+                snapshot_canvas_to_cache(&canvas, &mut scene_cache_rc.borrow_mut());
                 let el = WhiteboardElement {
                     id,
                     x: raw_wx,
@@ -2956,8 +2953,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         .flatten();
                     if let Some(cam) = cam_opt {
                         let min_dist = (1.2 / cam.zoom.max(0.25)).clamp(0.45, 2.2);
-                        let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
-                            || pressure_enabled.try_get_untracked().unwrap_or(true);
+                        let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(true);
                         let mut changed = false;
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
                             let origin_x = active.element.x;
@@ -3521,7 +3517,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         let mut did_update = false;
                         let _ = notebook.try_update(|nb| {
                             if let Some(p) = nb.active_page_mut() {
-                                let cam = p.camera.clone();
                                 if convert_shape {
                                     if let ElementKind::Freehand { ref points, .. } = el.kind {
                                         if let Some((new_kind, nx, ny, nw, nh)) =
@@ -3534,14 +3529,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             el.height = nh;
                                         }
                                     }
-                                }
-                                if let ElementKind::Freehand {
-                                    ref mut points,
-                                    ref mut pressures,
-                                } = el.kind
-                                {
-                                    let eps = (0.75 / cam.zoom.max(0.5)).clamp(0.4, 1.1);
-                                    decimate_freehand_points(points, pressures, eps);
                                 }
                                 normalize_element_bounds(&mut el);
                                 let ts = now_ms();
@@ -3597,14 +3584,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             el.height = nh;
                                         }
                                     }
-                                }
-                                if let ElementKind::Freehand {
-                                    ref mut points,
-                                    ref mut pressures,
-                                } = el.kind
-                                {
-                                    let eps = (0.85 / cam.zoom.max(0.5)).clamp(0.45, 1.2);
-                                    decimate_freehand_points(points, pressures, eps);
                                 }
                                 normalize_element_bounds(el);
                                 match &mut el.kind {
@@ -6978,22 +6957,34 @@ pub fn WhiteboardView() -> impl IntoView {
                                 })
                             }}
 
-                            // Pen Pressure Sensitivity (only shown for Pen tool when Pen Mode is enabled)
+                            // Pen Pressure Sensitivity (always shown under Pencil / Freehand properties)
                             {move || {
                                 let (has_pen, _, _, _, _, _) = prop_ctx.get();
-                                (has_pen && pen_mode.get()).then(|| view! {
+                                let u_press_on = update_stroke.clone();
+                                let u_press_off = update_stroke.clone();
+                                has_pen.then(move || view! {
                                     <div class="wb-prop-group">
-                                        <span class="wb-prop-label">"Pen pressure"</span>
+                                        <span class="wb-prop-label">"Pressure"</span>
                                         <div class="wb-seg wb-seg-2">
                                             <button
                                                 type="button"
                                                 class=move || if pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| { let _ = pressure_enabled.try_set(true); }
+                                                title="Simulate / use pen pressure sensitivity"
+                                                on:click=move |_| {
+                                                    let _ = pressure_enabled.try_set(true);
+                                                    let _ = default_style.try_update(|s| s.simulate_pressure = true);
+                                                    u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                }
                                             >"Pressure On"</button>
                                             <button
                                                 type="button"
                                                 class=move || if !pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| { let _ = pressure_enabled.try_set(false); }
+                                                title="Uniform smooth ink width"
+                                                on:click=move |_| {
+                                                    let _ = pressure_enabled.try_set(false);
+                                                    let _ = default_style.try_update(|s| s.simulate_pressure = false);
+                                                    u_press_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                }
                                             >"Uniform"</button>
                                         </div>
                                     </div>
