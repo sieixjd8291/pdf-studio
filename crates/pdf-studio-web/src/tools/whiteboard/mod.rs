@@ -26,7 +26,7 @@ use geometry::{
     fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids, hit_test_handle,
     hit_test_linear_handle, hit_test_page, is_straight_two_point_linear, normalize_element_bounds,
     rotate_point, screen_to_world, selection_bounds, snap_coord,
-    try_recognize_drawn_shape, update_bound_arrows, world_to_screen,
+    try_recognize_drawn_shape, update_bound_arrows, world_to_screen, wrap_text_lines,
     LinearHandle, ResizeHandle, SnapBindingCandidate,
 };
 use history::HistoryStack;
@@ -2315,6 +2315,10 @@ pub fn WhiteboardView() -> impl IntoView {
             redraw();
         }
     };
+    let preview_selected_elements_sv = StoredValue::new_local(preview_selected_elements);
+    let preview_selected_elements = move |mutator: Rc<dyn Fn(&mut WhiteboardElement)>| {
+        preview_selected_elements_sv.with_value(|f| f(mutator));
+    };
     let commit_slider_drag = {
         let pushed_flag = slider_drag_pushed.clone();
         let persist = persist_notebook.clone();
@@ -2330,6 +2334,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             }
         }
+    };
+    let commit_slider_drag_sv = StoredValue::new_local(commit_slider_drag);
+    let commit_slider_drag = move || {
+        commit_slider_drag_sv.with_value(|f| f());
     };
 
     // Canvas pointer down (mouse, stylus, multi-touch pinch/pan, palm rejection)
@@ -6974,8 +6982,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let dup = duplicate_selected.clone();
                     let del = delete_selected.clone();
 
-                    let upd_sw_slider = preview_selected_elements.clone();
-                    let upd_sw_commit = commit_slider_drag.clone();
+                    let upd_sw_slider = StoredValue::new_local(preview_selected_elements.clone());
+                    let upd_sw_commit = StoredValue::new_local(commit_slider_drag.clone());
                     let upd_sw_num = update_selected_elements.clone();
 
                     // Tool/selection-aware context for Excalidraw-parity properties panel
@@ -7368,8 +7376,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let show_width = has_pen || has_shape || has_line || has_arrow;
                                 let show_stroke_style = has_shape || has_line || has_arrow;
                                 let u_sw = update_stroke.clone();
-                                let u_sw_slider = upd_sw_slider.clone();
-                                let u_sw_commit = upd_sw_commit.clone();
                                 let u_sw_num = upd_sw_num.clone();
                                 let u_ss = update_stroke.clone();
                                 show_width.then(move || view! {
@@ -7415,11 +7421,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                        u_sw_slider(Rc::new(move |el| el.style.stroke_width = w));
+                                                        upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
                                                     }
                                                 }
                                                 on:change=move |_| {
-                                                    u_sw_commit();
+                                                    upd_sw_commit.with_value(|f| f());
                                                 }
                                             />
                                             <input
