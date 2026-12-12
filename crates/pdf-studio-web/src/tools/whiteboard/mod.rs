@@ -6908,6 +6908,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let upd_op = update_selected_elements.clone();
                     let update_background = update_selected_elements.clone();
                     let update_stroke = update_selected_elements.clone();
+                    let update_pressure = update_selected_elements.clone();
                     let update_shape = update_selected_elements.clone();
                     let update_arrow = update_selected_elements.clone();
                     let update_typography = update_selected_elements.clone();
@@ -7399,8 +7400,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Pen Pressure Sensitivity (always shown under Pencil / Freehand properties)
                             {move || {
                                 let (has_pen, _, _, _, _, _) = prop_ctx.get();
-                                let u_press_on = update_stroke.clone();
-                                let u_press_off = update_stroke.clone();
+                                let u_press_on = update_pressure.clone();
+                                let u_press_off = update_pressure.clone();
                                 has_pen.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Pressure"</span>
