@@ -1,14 +1,103 @@
-//! Notebook-first Explorer Sidebar (LaTeX Studio-style folder & file tree).
-//! Each file in the tree is an independent infinite whiteboard canvas.
-
+//! Whiteboard explorer: folders contain notebooks, notebooks contain pages.
 use crate::icons::{Icon, IconKind};
 use crate::storage::{next_uid, now_ms};
 use leptos::prelude::*;
-use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardPage};
+use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardNotebook, WhiteboardPage};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use wasm_bindgen::JsCast;
-use web_sys::HtmlElement;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Folder, Book, Page }
+
+struct Row {
+    kind: Kind,
+    id: String,
+    name: String,
+    parent: Option<String>,
+    depth: usize,
+    collapsed: bool,
+    count: usize,
+}
+
+fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut folders: Vec<_> = nb.folders.iter().collect();
+    folders.sort_by_key(|&f| (f.order, &f.name, &f.id));
+    for folder in folders.into_iter().map(Some).chain([None]) {
+        let parent = folder.map(|f| &f.id);
+        let matches_folder = query.is_empty() || folder.is_some_and(|f| f.name.to_lowercase().contains(query));
+        let mut books: Vec<_> = nb.notebooks.iter().filter(|b| b.folder_id.as_ref() == parent).collect();
+        books.sort_by_key(|&b| (b.order, &b.name, &b.id));
+        let mut children = Vec::new();
+        let mut count = 0;
+        for book in books {
+            let matches_book = matches_folder || book.name.to_lowercase().contains(query);
+            let mut pages: Vec<_> = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&book.id))
+                .filter(|p| matches_book || p.name.to_lowercase().contains(query)).collect();
+            if !matches_book && pages.is_empty() { continue; }
+            count += 1;
+            let depth = usize::from(folder.is_some());
+            let collapsed = book.collapsed && query.is_empty();
+            children.push(Row {
+                kind: Kind::Book, id: book.id.clone(), name: book.name.clone(),
+                parent: book.folder_id.clone(), depth, collapsed, count: pages.len(),
+            });
+            if !collapsed {
+                pages.sort_by_key(|&p| (p.order, &p.name));
+                children.extend(pages.into_iter().map(|p| Row {
+                    kind: Kind::Page, id: p.id.clone(), name: p.name.clone(),
+                    parent: p.notebook_id.clone(), depth: depth + 1, collapsed: false,
+                    count: p.elements.len(),
+                }));
+            }
+        }
+        if let Some(f) = folder {
+            if !matches_folder && children.is_empty() { continue; }
+            let collapsed = f.collapsed && query.is_empty();
+            rows.push(Row {
+                kind: Kind::Folder, id: f.id.clone(), name: f.name.clone(), parent: None,
+                depth: 0, collapsed, count,
+            });
+            if collapsed { continue; }
+        }
+        rows.extend(children);
+    }
+    rows
+}
+
+enum Action {
+    Add(Kind, Option<String>),
+    Open(Kind, String),
+    Rename(Kind, String, String),
+    Move(Kind, String, String),
+    Reorder(String, bool),
+    Delete(Kind, String),
+}
+
+fn expand_folder(nb: &mut NotebookWorkspace, parent: Option<&String>, ts: u64) {
+    if let Some(f) = nb.folders.iter_mut().find(|f| Some(&f.id) == parent && f.collapsed) {
+        f.collapsed = false;
+        f.updated_at = ts;
+    }
+}
+
+fn place_page(nb: &mut NotebookWorkspace, pid: String, target: String, ts: u64) {
+    let Some(book) = nb.notebooks.iter_mut().find(|b| b.id == target) else { return };
+    let folder = book.folder_id.clone();
+    if book.collapsed {
+        book.collapsed = false;
+        book.updated_at = ts;
+    }
+    expand_folder(nb, folder.as_ref(), ts);
+    let order = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&target))
+        .map(|p| p.order).max().unwrap_or(-1).saturating_add(1);
+    if let Some(p) = nb.pages.iter_mut().find(|p| p.id == pid) {
+        p.folder_id = folder;
+        p.notebook_id = Some(target);
+        p.order = order;
+        p.updated_at = ts;
+    }
+}
 
 #[component]
 pub fn NotebookSidebar(
@@ -18,645 +107,270 @@ pub fn NotebookSidebar(
     page_tombstones: StoredValue<HashMap<String, u64>>,
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
 ) -> impl IntoView {
-    let search_query = RwSignal::new(String::new());
-    let renaming_id = RwSignal::new(Option::<String>::None);
-    let rename_is_folder = RwSignal::new(false);
-    let rename_draft = RwSignal::new(String::new());
-
-    let add_file_in_folder = {
-        let persist = persist_notebook.clone();
-        move |folder_id: Option<String>| {
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                let ts = now_ms();
-                let next_order = nb
-                    .pages
-                    .iter()
-                    .filter(|p| p.folder_id == folder_id)
-                    .map(|p| p.order)
-                    .max()
-                    .unwrap_or(-1)
-                    + 1;
-                let num = nb.pages.len() + 1;
-                let id = next_uid("page");
-                let mut page = WhiteboardPage::new(id.clone(), format!("Canvas {num}"), ts);
-                page.folder_id = folder_id.clone();
-                page.order = next_order;
-                nb.pages.push(page);
-                if let Some(fid) = &folder_id {
-                    if let Some(f) = nb.folders.iter_mut().find(|x| &x.id == fid) {
-                        f.collapsed = false;
+    let search = RwSignal::new(String::new());
+    let editing = RwSignal::new(None::<String>);
+    let draft = RwSignal::new(String::new());
+    let start_rename = move |id: String, name: String| {
+        draft.set(name);
+        editing.set(Some(id));
+    };
+    let dispatch = Callback::new(move |action: Action| {
+        let ts = now_ms();
+        notebook.update(|nb| {
+            let previous = nb.active_page_id.clone();
+            match action {
+                Action::Add(kind, parent) => {
+                    search.set(String::new());
+                    if kind == Kind::Folder {
+                        let id = next_uid("fld");
+                        let name = format!("Folder {}", nb.folders.len() + 1);
+                        let order = nb.folders.iter().map(|f| f.order).max().unwrap_or(-1).saturating_add(1);
+                        nb.folders.push(NotebookFolder::new(id.clone(), name.clone(), None, order, ts));
+                        start_rename(id, name);
+                    } else {
+                        let target = if kind == Kind::Book {
+                            let id = next_uid("book");
+                            let name = format!("Notebook {}", nb.notebooks.len() + 1);
+                            let order = nb.notebooks.iter().filter(|b| b.folder_id == parent)
+                                .map(|b| b.order).max().unwrap_or(-1).saturating_add(1);
+                            nb.notebooks.push(WhiteboardNotebook {
+                                id: id.clone(), name: name.clone(), folder_id: parent,
+                                order, collapsed: false, updated_at: ts,
+                            });
+                            start_rename(id.clone(), name);
+                            id
+                        } else if let Some(id) = parent { id } else { return };
+                        let id = next_uid("page");
+                        let num = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&target)).count() + 1;
+                        nb.pages.push(WhiteboardPage::new(id.clone(), format!("Page {num}"), ts));
+                        nb.active_page_id = Some(id.clone());
+                        place_page(nb, id, target, ts);
                     }
                 }
-                nb.active_page_id = Some(id);
-                nb.updated_at = ts;
-                updated = Some(nb.clone());
-            });
-            let _ = selected_ids.try_set(HashSet::new());
-            if let Some(nb) = updated {
-                persist(&nb);
-            }
-        }
-    };
-
-    let add_folder = {
-        let persist = persist_notebook.clone();
-        move |parent_id: Option<String>| {
-            let mut updated = None;
-            let mut new_id = String::new();
-            let _ = notebook.try_update(|nb| {
-                let ts = now_ms();
-                let next_order = nb
-                    .folders
-                    .iter()
-                    .filter(|f| f.parent_id == parent_id)
-                    .map(|f| f.order)
-                    .max()
-                    .unwrap_or(-1)
-                    + 1;
-                let num = nb.folders.len() + 1;
-                let id = next_uid("fld");
-                new_id = id.clone();
-                nb.folders.push(NotebookFolder::new(
-                    id,
-                    format!("Folder {num}"),
-                    parent_id,
-                    next_order,
-                    ts,
-                ));
-                nb.updated_at = ts;
-                updated = Some(nb.clone());
-            });
-            if let Some(nb) = updated {
-                persist(&nb);
-                let _ = rename_is_folder.try_set(true);
-                let _ = rename_draft.try_set(
-                    nb.folders
-                        .iter()
-                        .find(|f| f.id == new_id)
-                        .map(|f| f.name.clone())
-                        .unwrap_or_default(),
-                );
-                let _ = renaming_id.try_set(Some(new_id));
-            }
-        }
-    };
-
-    let commit_rename = {
-        let persist = persist_notebook.clone();
-        move || {
-            let Some(id) = renaming_id.try_get_untracked().flatten() else {
-                return;
-            };
-            let is_folder = rename_is_folder.try_get_untracked().unwrap_or(false);
-            let next_name = rename_draft
-                .try_get_untracked()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let _ = renaming_id.try_set(None);
-            if next_name.is_empty() {
-                return;
-            }
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                let ts = now_ms();
-                if is_folder {
-                    if let Some(f) = nb.folders.iter_mut().find(|x| x.id == id) {
-                        f.name = next_name;
-                        f.updated_at = ts;
-                        nb.updated_at = ts;
-                        updated = Some(nb.clone());
-                    }
-                } else if let Some(p) = nb.pages.iter_mut().find(|x| x.id == id) {
-                    p.name = next_name;
-                    p.updated_at = ts;
-                    nb.updated_at = ts;
-                    updated = Some(nb.clone());
-                }
-            });
-            if let Some(nb) = updated {
-                persist(&nb);
-            }
-        }
-    };
-
-    let delete_page = {
-        let persist = persist_notebook.clone();
-        move |pid: String| {
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                if nb.pages.len() <= 1 {
-                    return;
-                }
-                let ts = now_ms();
-                page_tombstones.update_value(|t| {
-                    t.insert(pid.clone(), ts);
-                });
-                nb.pages.retain(|p| p.id != pid);
-                if nb.active_page_id.as_deref() == Some(pid.as_str()) {
-                    nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
-                }
-                nb.updated_at = ts;
-                updated = Some(nb.clone());
-            });
-            let _ = selected_ids.try_set(HashSet::new());
-            if let Some(nb) = updated {
-                persist(&nb);
-            }
-        }
-    };
-
-    let delete_folder = {
-        let persist = persist_notebook.clone();
-        move |fid: String| {
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                let ts = now_ms();
-                page_tombstones.update_value(|t| {
-                    t.insert(fid.clone(), ts);
-                });
-                // Move any child files/subfolders up to root so no notes are lost
-                for p in &mut nb.pages {
-                    if p.folder_id.as_deref() == Some(fid.as_str()) {
-                        p.folder_id = None;
-                        p.updated_at = ts;
-                    }
-                }
-                for f in &mut nb.folders {
-                    if f.parent_id.as_deref() == Some(fid.as_str()) {
-                        f.parent_id = None;
+                Action::Open(Kind::Page, id) => nb.active_page_id = Some(id),
+                Action::Open(Kind::Folder, id) => {
+                    if let Some(f) = nb.folders.iter_mut().find(|f| f.id == id) {
+                        f.collapsed = !f.collapsed;
                         f.updated_at = ts;
                     }
                 }
-                nb.folders.retain(|f| f.id != fid);
-                nb.updated_at = ts;
-                updated = Some(nb.clone());
-            });
-            if let Some(nb) = updated {
-                persist(&nb);
-            }
-        }
-    };
-
-    let reorder_page = {
-        let persist = persist_notebook.clone();
-        move |pid: String, delta: i64| {
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                let Some(folder_id) = nb
-                    .pages
-                    .iter()
-                    .find(|p| p.id == pid)
-                    .map(|p| p.folder_id.clone())
-                else {
-                    return;
-                };
-                let mut sibling_ids: Vec<(String, i64)> = nb
-                    .pages
-                    .iter()
-                    .filter(|p| p.folder_id == folder_id)
-                    .map(|p| (p.id.clone(), p.order))
-                    .collect();
-                sibling_ids.sort_by_key(|(_, ord)| *ord);
-                let Some(pos) = sibling_ids.iter().position(|(id, _)| id == &pid) else {
-                    return;
-                };
-                let target = if delta < 0 {
-                    if pos == 0 {
-                        return;
-                    }
-                    pos - 1
-                } else {
-                    if pos + 1 >= sibling_ids.len() {
-                        return;
-                    }
-                    pos + 1
-                };
-                sibling_ids.swap(pos, target);
-                let ts = now_ms();
-                for (idx, (sid, _)) in sibling_ids.into_iter().enumerate() {
-                    if let Some(p) = nb.pages.iter_mut().find(|x| x.id == sid) {
-                        p.order = idx as i64;
-                        p.updated_at = ts;
+                Action::Open(Kind::Book, id) => {
+                    if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == id) {
+                        b.collapsed = !b.collapsed;
+                        b.updated_at = ts;
                     }
                 }
-                nb.updated_at = ts;
-                updated = Some(nb.clone());
-            });
-            if let Some(nb) = updated {
-                persist(&nb);
-            }
-        }
-    };
-
-    let move_page_to_folder = {
-        let persist = persist_notebook.clone();
-        move |pid: String, target_folder: Option<String>| {
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                let ts = now_ms();
-                let next_order = nb
-                    .pages
-                    .iter()
-                    .filter(|p| p.folder_id == target_folder)
-                    .map(|p| p.order)
-                    .max()
-                    .unwrap_or(-1)
-                    + 1;
-                if let Some(p) = nb.pages.iter_mut().find(|x| x.id == pid) {
-                    p.folder_id = target_folder.clone();
-                    p.order = next_order;
-                    p.updated_at = ts;
-                }
-                if let Some(fid) = &target_folder {
-                    if let Some(f) = nb.folders.iter_mut().find(|x| &x.id == fid) {
-                        f.collapsed = false;
+                Action::Rename(kind, id, name) => {
+                    let fields = match kind {
+                        Kind::Folder => nb.folders.iter_mut().find(|f| f.id == id).map(|f| (&mut f.name, &mut f.updated_at)),
+                        Kind::Book => nb.notebooks.iter_mut().find(|b| b.id == id).map(|b| (&mut b.name, &mut b.updated_at)),
+                        Kind::Page => nb.pages.iter_mut().find(|p| p.id == id).map(|p| (&mut p.name, &mut p.updated_at)),
+                    };
+                    if let Some((label, modified)) = fields {
+                        *label = name;
+                        *modified = ts;
                     }
                 }
-                nb.updated_at = ts;
-                updated = Some(nb.clone());
-            });
-            if let Some(nb) = updated {
-                persist(&nb);
-            }
-        }
-    };
-
-    let toggle_folder_collapsed = {
-        let persist = persist_notebook.clone();
-        move |fid: String| {
-            let mut updated = None;
-            let _ = notebook.try_update(|nb| {
-                if let Some(f) = nb.folders.iter_mut().find(|x| x.id == fid) {
-                    f.collapsed = !f.collapsed;
-                    f.updated_at = now_ms();
-                    updated = Some(nb.clone());
+                Action::Move(Kind::Page, id, target) => place_page(nb, id, target, ts),
+                Action::Move(Kind::Book, id, target) => {
+                    let parent = (!target.is_empty()).then_some(target);
+                    expand_folder(nb, parent.as_ref(), ts);
+                    if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == id) {
+                        b.folder_id = parent.clone();
+                        b.updated_at = ts;
+                        for p in nb.pages.iter_mut().filter(|p| p.notebook_id.as_ref() == Some(&id)) {
+                            p.folder_id.clone_from(&parent);
+                        }
+                    }
                 }
-            });
-            if let Some(nb) = updated {
-                persist(&nb);
+                Action::Move(Kind::Folder, ..) => return,
+                Action::Reorder(id, down) => {
+                    let Some(parent) = nb.pages.iter().find(|p| p.id == id).map(|p| p.notebook_id.clone()) else { return };
+                    let mut pages: Vec<_> = nb.pages.iter_mut().filter(|p| p.notebook_id == parent).collect();
+                    pages.sort_by(|a, b| a.order.cmp(&b.order).then(a.name.cmp(&b.name)));
+                    let Some(pos) = pages.iter().position(|p| p.id == id) else { return };
+                    let other = if down { pos + 1 } else { pos.saturating_sub(1) };
+                    if other == pos || other >= pages.len() { return; }
+                    pages.swap(pos, other);
+                    for (i, page) in pages.into_iter().enumerate() {
+                        page.order = i as i64;
+                        page.updated_at = ts;
+                    }
+                }
+                Action::Delete(kind, id) => {
+                    match kind {
+                        Kind::Folder => {
+                            nb.folders.retain(|f| f.id != id);
+                            for f in nb.folders.iter_mut().filter(|f| f.parent_id.as_ref() == Some(&id)) {
+                                f.parent_id = None;
+                                f.updated_at = ts;
+                            }
+                            for b in nb.notebooks.iter_mut().filter(|b| b.folder_id.as_ref() == Some(&id)) {
+                                b.folder_id = None;
+                                b.updated_at = ts;
+                            }
+                        }
+                        Kind::Book => {
+                            nb.notebooks.retain(|b| b.id != id);
+                            for p in nb.pages.iter_mut().filter(|p| p.notebook_id.as_ref() == Some(&id)) {
+                                p.notebook_id = None;
+                                p.updated_at = ts;
+                            }
+                        }
+                        Kind::Page => {
+                            if nb.pages.len() <= 1 { return; }
+                            nb.pages.retain(|p| p.id != id);
+                            if nb.active_page_id.as_ref() == Some(&id) {
+                                nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
+                            }
+                        }
+                    }
+                    page_tombstones.update_value(|t| {
+                        t.insert(id, ts);
+                        nb.normalize_hierarchy(t);
+                    });
+                }
             }
-        }
-    };
-
-    let add_root_file = add_file_in_folder.clone();
-    let add_root_folder = add_folder.clone();
+            if previous != nb.active_page_id { selected_ids.set(HashSet::new()); }
+            nb.updated_at = ts;
+        });
+        notebook.with_untracked(|nb| persist_notebook(nb));
+    });
 
     view! {
         <aside class="wb-sidebar" aria-label="Notebook Explorer">
             <div class="wb-sidebar-head">
-                <div class="wb-sidebar-title">
-                    <Icon kind=IconKind::BookOpen size=15 />
-                    <span>"Notebook"</span>
-                </div>
+                <div class="wb-sidebar-title"><Icon kind=IconKind::BookOpen size=15 /><span>"Notebooks"</span></div>
                 <div class="wb-sidebar-actions">
-                    <button
-                        type="button"
-                        class="wb-icon-btn"
-                        title="New Whiteboard File"
-                        aria-label="New Whiteboard File"
-                        on:click=move |_| add_root_file(None)
-                    >
-                        <Icon kind=IconKind::Plus size=14 />
-                    </button>
-                    <button
-                        type="button"
-                        class="wb-icon-btn"
-                        title="New Folder"
-                        aria-label="New Folder"
-                        on:click=move |_| add_root_folder(None)
-                    >
-                        <Icon kind=IconKind::FolderPlus size=14 />
-                    </button>
-                    <button
-                        type="button"
-                        class="wb-icon-btn"
-                        title="Collapse Notebook Sidebar (Ctrl+B)"
-                        aria-label="Collapse Notebook Sidebar"
-                        on:click=move |_| {
-                            let _ = sidebar_open.try_set(false);
-                        }
-                    >
-                        <Icon kind=IconKind::PanelLeft size=14 />
-                    </button>
+                    <button type="button" class="wb-icon-btn" title="New notebook" aria-label="New notebook"
+                        on:click=move |_| dispatch.run(Action::Add(Kind::Book, None))><Icon kind=IconKind::Plus size=14 /></button>
+                    <button type="button" class="wb-icon-btn" title="New folder" aria-label="New folder"
+                        on:click=move |_| dispatch.run(Action::Add(Kind::Folder, None))><Icon kind=IconKind::FolderPlus size=14 /></button>
+                    <button type="button" class="wb-icon-btn" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar"
+                        on:click=move |_| sidebar_open.set(false)><Icon kind=IconKind::PanelLeft size=14 /></button>
                 </div>
             </div>
-
-            <div class="wb-sidebar-search">
-                <div class="wb-search-wrap">
-                    <Icon kind=IconKind::Search size=13 />
-                    <input
-                        type="text"
-                        placeholder="Search files & folders..."
-                        prop:value=move || search_query.get()
-                        on:input=move |ev| {
-                            let _ = search_query.try_set(event_target_value(&ev));
-                        }
-                    />
-                </div>
-            </div>
-
+            <div class="wb-sidebar-search"><div class="wb-search-wrap">
+                <Icon kind=IconKind::Search size=13 />
+                <input type="search" placeholder="Search notebooks and pages" aria-label="Search folders, notebooks and pages"
+                    prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
+            </div></div>
             <div class="wb-tree">
-                {move || {
-                    let nb = notebook.get();
-                    let query = search_query.get().trim().to_ascii_lowercase();
-                    let active_id = nb.active_page_id.clone();
-                    let page_count = nb.pages.len();
-                    let all_folders = nb.folders.clone();
-                    let mut sorted_folders = nb.folders.clone();
-                    sorted_folders.sort_by(|a, b| a.order.cmp(&b.order).then(a.name.cmp(&b.name)));
-
-                    let mut sorted_pages = nb.pages.clone();
-                    sorted_pages.sort_by(|a, b| a.order.cmp(&b.order).then(a.name.cmp(&b.name)));
-
-                    let render_file_row = {
-                        let commit_ren = commit_rename.clone();
-                        let del_pg = delete_page.clone();
-                        let reord = reorder_page.clone();
-                        let move_pg = move_page_to_folder.clone();
-                        let folders_opts = all_folders.clone();
-                        let active_id = active_id.clone();
-                        move |p: WhiteboardPage, indent_px: u32| {
-                            let pid = p.id.clone();
-                            let pid_sel = p.id.clone();
-                            let pid_ren = p.id.clone();
-                            let pid_up = p.id.clone();
-                            let pid_dn = p.id.clone();
-                            let pid_mv = p.id.clone();
-                            let pid_del = p.id.clone();
-                            let pname = p.name.clone();
-                            let pname_ren = p.name.clone();
-                            let curr_folder = p.folder_id.clone().unwrap_or_default();
-                            let el_count = p.elements.len();
-                            let is_active = active_id.as_deref() == Some(pid.as_str());
-                            let is_renaming = renaming_id.get().as_deref() == Some(pid.as_str())
-                                && !rename_is_folder.get();
-
-                            let commit_blur = commit_ren.clone();
-                            let reord_up = reord.clone();
-                            let reord_dn = reord.clone();
-                            let mv_fn = move_pg.clone();
-                            let del_fn = del_pg.clone();
-                            let f_opts = folders_opts.clone();
-
-                            view! {
-                                <div
-                                    class=if is_active { "wb-tree-row active" } else { "wb-tree-row" }
-                                    style:padding-left=format!("{}px", 6 + indent_px)
-                                >
-                                    <Icon kind=IconKind::FileText size=13 />
-                                    {if is_renaming {
-                                        view! {
-                                            <input
-                                                type="text"
-                                                class="wb-tree-input"
-                                                autofocus=true
-                                                prop:value=move || rename_draft.get()
-                                                on:input=move |ev| {
-                                                    let _ = rename_draft.try_set(event_target_value(&ev));
-                                                }
-                                                on:blur=move |_| commit_blur()
-                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                                    if ev.key() == "Enter" || ev.key() == "Escape" {
-                                                        if let Some(el) = ev.target().and_then(|t| t.dyn_into::<HtmlElement>().ok()) {
-                                                            let _ = el.blur();
-                                                        }
-                                                    }
-                                                }
-                                            />
-                                        }.into_any()
-                                    } else {
-                                        let pid_dbl = pid_ren.clone();
-                                        let pname_dbl = pname_ren.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class="wb-tree-label"
-                                                title=pname.clone()
-                                                on:click=move |_| {
-                                                    let _ = notebook.try_update(|nb_m| {
-                                                        nb_m.active_page_id = Some(pid_sel.clone());
-                                                    });
-                                                    let _ = selected_ids.try_set(HashSet::new());
-                                                }
-                                                on:dblclick=move |_| {
-                                                    let _ = rename_is_folder.try_set(false);
-                                                    let _ = rename_draft.try_set(pname_dbl.clone());
-                                                    let _ = renaming_id.try_set(Some(pid_dbl.clone()));
-                                                }
-                                            >
-                                                {pname.clone()}
-                                            </button>
-                                            {(el_count > 0).then(|| view! {
-                                                <span class="wb-tree-count">{el_count}</span>
-                                            })}
-                                            <div class="wb-tree-row-actions">
-                                                <button
-                                                    type="button"
-                                                    class="wb-tree-mini-btn"
-                                                    title="Move up"
-                                                    on:click=move |_| reord_up(pid_up.clone(), -1)
-                                                ><Icon kind=IconKind::ChevronUp size=11 /></button>
-                                                <button
-                                                    type="button"
-                                                    class="wb-tree-mini-btn"
-                                                    title="Move down"
-                                                    on:click=move |_| reord_dn(pid_dn.clone(), 1)
-                                                ><Icon kind=IconKind::ChevronDown size=11 /></button>
-                                                {(!f_opts.is_empty()).then(|| {
-                                                    let curr_f = curr_folder.clone();
-                                                    let mv = mv_fn.clone();
-                                                    view! {
-                                                        <select
-                                                            class="wb-tree-select"
-                                                            title="Move to folder"
-                                                            prop:value=curr_f
-                                                            on:change=move |ev| {
-                                                                let val = event_target_value(&ev);
-                                                                let target = if val.is_empty() { None } else { Some(val) };
-                                                                mv(pid_mv.clone(), target);
-                                                            }
-                                                        >
-                                                            <option value="">"Root"</option>
-                                                            {f_opts.into_iter().map(|fo| {
-                                                                let id_val = fo.id.clone();
-                                                                view! { <option value=id_val>{fo.name}</option> }
-                                                            }).collect_view()}
-                                                        </select>
-                                                    }
-                                                })}
-                                                <button
-                                                    type="button"
-                                                    class="wb-tree-mini-btn"
-                                                    title="Rename file"
-                                                    on:click=move |_| {
-                                                        let _ = rename_is_folder.try_set(false);
-                                                        let _ = rename_draft.try_set(pname_ren.clone());
-                                                        let _ = renaming_id.try_set(Some(pid_ren.clone()));
-                                                    }
-                                                ><Icon kind=IconKind::Pencil size=11 /></button>
-                                                {(page_count > 1).then(|| view! {
-                                                    <button
-                                                        type="button"
-                                                        class="wb-tree-mini-btn danger"
-                                                        title="Delete file"
-                                                        on:click=move |_| del_fn(pid_del.clone())
-                                                    ><Icon kind=IconKind::Trash2 size=11 /></button>
-                                                })}
-                                            </div>
-                                        }.into_any()
-                                    }}
-                                </div>
-                            }
-                        }
-                    };
-
-                    let mut items = Vec::new();
-
-                    // Folders and their files
-                    for folder in sorted_folders {
-                        let fid = folder.id.clone();
-                        let fname = folder.name.clone();
-                        let child_pages: Vec<WhiteboardPage> = sorted_pages
-                            .iter()
-                            .filter(|p| p.folder_id.as_deref() == Some(fid.as_str()))
-                            .filter(|p| {
-                                query.is_empty()
-                                    || p.name.to_ascii_lowercase().contains(&query)
-                                    || fname.to_ascii_lowercase().contains(&query)
-                            })
-                            .cloned()
-                            .collect();
-
-                        if !query.is_empty()
-                            && !fname.to_ascii_lowercase().contains(&query)
-                            && child_pages.is_empty()
-                        {
-                            continue;
-                        }
-
-                        let fid_tog = fid.clone();
-                        let fid_add = fid.clone();
-                        let fid_ren = fid.clone();
-                        let fid_del = fid.clone();
-                        let fname_ren = fname.clone();
-                        let is_collapsed = folder.collapsed && query.is_empty();
-                        let is_renaming = renaming_id.get().as_deref() == Some(fid.as_str())
-                            && rename_is_folder.get();
-                        let tog_fn = toggle_folder_collapsed.clone();
-                        let add_in_f = add_file_in_folder.clone();
-                        let del_f = delete_folder.clone();
-                        let commit_blur = commit_rename.clone();
-
-                        items.push(view! {
-                            <div class="wb-tree-row">
-                                <button
-                                    type="button"
-                                    class="wb-tree-mini-btn"
-                                    title=if is_collapsed { "Expand folder" } else { "Collapse folder" }
-                                    on:click=move |_| tog_fn(fid_tog.clone())
-                                >
-                                    <Icon
-                                        kind=if is_collapsed { IconKind::ChevronRight } else { IconKind::ChevronDown }
-                                        size=12
-                                    />
-                                </button>
-                                <Icon
-                                    kind=if is_collapsed { IconKind::Folder } else { IconKind::FolderOpen }
-                                    size=14
-                                />
-                                {if is_renaming {
+                {move || notebook.with(|nb| {
+                    let rows = visible_rows(nb, &search.get().trim().to_lowercase());
+                    if rows.is_empty() {
+                        return view! { <div class="wb-tree-empty">"No matching items."</div> }.into_any();
+                    }
+                    rows.into_iter().map(|row| {
+                        let Row { kind, id, name, parent, depth, collapsed, count } = row;
+                        let active = kind == Kind::Page && nb.active_page_id.as_ref() == Some(&id);
+                        let renaming = editing.get().as_ref() == Some(&id);
+                        let icon = match kind {
+                            Kind::Folder if collapsed => IconKind::Folder,
+                            Kind::Folder => IconKind::FolderOpen,
+                            Kind::Book => IconKind::BookOpen,
+                            Kind::Page => IconKind::FileText,
+                        };
+                        let open = { let id = id.clone(); move |_| dispatch.run(Action::Open(kind, id.clone())) };
+                        let toggle = open.clone();
+                        let rename = {
+                            let id = id.clone();
+                            let name = name.clone();
+                            move |_| start_rename(id.clone(), name.clone())
+                        };
+                        let double_click = rename.clone();
+                        let commit = move || {
+                            let Some(key) = editing.get_untracked() else { return };
+                            editing.set(None);
+                            let value = draft.get_untracked().trim().to_owned();
+                            if !value.is_empty() { dispatch.run(Action::Rename(kind, key, value)); }
+                        };
+                        let add_id = id.clone();
+                        let up = id.clone();
+                        let down = id.clone();
+                        let move_id = id.clone();
+                        let options: Vec<(String, String)> = match kind {
+                            Kind::Folder => Vec::new(),
+                            Kind::Book => std::iter::once((String::new(), "Root".to_owned()))
+                                .chain(nb.folders.iter().map(|f| (f.id.clone(), f.name.clone()))).collect(),
+                            Kind::Page => nb.notebooks.iter().map(|b| {
+                                let path = nb.folders.iter().find(|f| Some(&f.id) == b.folder_id.as_ref())
+                                    .map_or_else(|| b.name.clone(), |f| format!("{} / {}", f.name, b.name));
+                                (b.id.clone(), path)
+                            }).collect(),
+                        };
+                        let add_title = if kind == Kind::Folder { "New notebook" } else { "New page" };
+                        let move_title = if kind == Kind::Book { "Move to folder" } else { "Move to notebook" };
+                        let delete_title = match kind {
+                            Kind::Folder => "Delete folder and keep notebooks at root",
+                            Kind::Book => "Delete notebook and keep pages in Notes",
+                            Kind::Page => "Delete page",
+                        };
+                        view! {
+                            <div class=if active { "wb-tree-row active" } else { "wb-tree-row" }
+                                style:padding-left=format!("{}px", 6 + depth * 12)>
+                                {(kind != Kind::Page).then(|| view! {
+                                    <button type="button" class="wb-tree-mini-btn" aria-label=if collapsed { "Expand" } else { "Collapse" }
+                                        aria-expanded=(!collapsed).to_string() on:click=toggle>
+                                        <Icon kind=if collapsed { IconKind::ChevronRight } else { IconKind::ChevronDown } size=12 />
+                                    </button>
+                                })}
+                                <Icon kind=icon size=13 />
+                                {if renaming {
                                     view! {
-                                        <input
-                                            type="text"
-                                            class="wb-tree-input"
-                                            autofocus=true
-                                            prop:value=move || rename_draft.get()
-                                            on:input=move |ev| {
-                                                let _ = rename_draft.try_set(event_target_value(&ev));
-                                            }
-                                            on:blur=move |_| commit_blur()
+                                        <input class="wb-tree-input" aria-label="Rename" autofocus=true prop:value=move || draft.get()
+                                            on:input=move |ev| draft.set(event_target_value(&ev))
+                                            on:blur=move |_| commit()
                                             on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                                if ev.key() == "Enter" || ev.key() == "Escape" {
-                                                    if let Some(el) = ev.target().and_then(|t| t.dyn_into::<HtmlElement>().ok()) {
-                                                        let _ = el.blur();
-                                                    }
+                                                if ev.is_composing() || ev.key_code() == 229 { return; }
+                                                match ev.key().as_str() {
+                                                    "Escape" => editing.set(None),
+                                                    "Enter" => commit(),
+                                                    _ => return,
                                                 }
-                                            }
-                                        />
+                                                ev.stop_propagation();
+                                            } />
                                     }.into_any()
                                 } else {
-                                    let fid_dbl = fid_ren.clone();
-                                    let fname_dbl = fname_ren.clone();
-                                    let tog2 = toggle_folder_collapsed.clone();
-                                    let fid_click = fid.clone();
                                     view! {
-                                        <button
-                                            type="button"
-                                            class="wb-tree-label"
-                                            title=fname.clone()
-                                            on:click=move |_| tog2(fid_click.clone())
-                                            on:dblclick=move |_| {
-                                                let _ = rename_is_folder.try_set(true);
-                                                let _ = rename_draft.try_set(fname_dbl.clone());
-                                                let _ = renaming_id.try_set(Some(fid_dbl.clone()));
-                                            }
-                                        >{fname.clone()}</button>
-                                        <span class="wb-tree-count">{child_pages.len()}</span>
+                                        <button type="button" class="wb-tree-label" title=name.clone() on:click=open on:dblclick=double_click>{name.clone()}</button>
+                                        {(count > 0 || kind != Kind::Page).then(|| view! { <span class="wb-tree-count">{count}</span> })}
                                         <div class="wb-tree-row-actions">
-                                            <button
-                                                type="button"
-                                                class="wb-tree-mini-btn"
-                                                title="New canvas in folder"
-                                                on:click=move |_| add_in_f(Some(fid_add.clone()))
-                                            ><Icon kind=IconKind::Plus size=11 /></button>
-                                            <button
-                                                type="button"
-                                                class="wb-tree-mini-btn"
-                                                title="Rename folder"
-                                                on:click=move |_| {
-                                                    let _ = rename_is_folder.try_set(true);
-                                                    let _ = rename_draft.try_set(fname_ren.clone());
-                                                    let _ = renaming_id.try_set(Some(fid_ren.clone()));
-                                                }
-                                            ><Icon kind=IconKind::Pencil size=11 /></button>
-                                            <button
-                                                type="button"
-                                                class="wb-tree-mini-btn danger"
-                                                title="Delete folder (keeps files at root)"
-                                                on:click=move |_| del_f(fid_del.clone())
-                                            ><Icon kind=IconKind::Trash2 size=11 /></button>
+                                            {if kind == Kind::Page {
+                                                view! {
+                                                    <button type="button" class="wb-tree-mini-btn" title="Move up" aria-label="Move up"
+                                                        on:click=move |_| dispatch.run(Action::Reorder(up.clone(), false))><Icon kind=IconKind::ChevronUp size=11 /></button>
+                                                    <button type="button" class="wb-tree-mini-btn" title="Move down" aria-label="Move down"
+                                                        on:click=move |_| dispatch.run(Action::Reorder(down.clone(), true))><Icon kind=IconKind::ChevronDown size=11 /></button>
+                                                }.into_any()
+                                            } else {
+                                                let child = if kind == Kind::Folder { Kind::Book } else { Kind::Page };
+                                                view! {
+                                                    <button type="button" class="wb-tree-mini-btn" title=add_title aria-label=add_title
+                                                        on:click=move |_| dispatch.run(Action::Add(child, Some(add_id.clone())))><Icon kind=IconKind::Plus size=11 /></button>
+                                                }.into_any()
+                                            }}
+                                            {(options.len() > 1).then(|| view! {
+                                                <select class="wb-tree-select" title=move_title aria-label=move_title
+                                                    on:change=move |ev| dispatch.run(Action::Move(kind, move_id.clone(), event_target_value(&ev)))>
+                                                    {options.into_iter().map(|(value, label)| {
+                                                        let current = parent.as_deref().unwrap_or_default() == value;
+                                                        view! { <option value=value selected=current>{label}</option> }
+                                                    }).collect_view()}
+                                                </select>
+                                            })}
+                                            <button type="button" class="wb-tree-mini-btn" title="Rename" aria-label="Rename" on:click=rename><Icon kind=IconKind::Pencil size=11 /></button>
+                                            {(kind != Kind::Page || nb.pages.len() > 1).then(|| view! {
+                                                <button type="button" class="wb-tree-mini-btn danger" title=delete_title aria-label=delete_title
+                                                    on:click=move |_| dispatch.run(Action::Delete(kind, id.clone()))><Icon kind=IconKind::Trash2 size=11 /></button>
+                                            })}
                                         </div>
                                     }.into_any()
                                 }}
                             </div>
-                        }.into_any());
-
-                        if !is_collapsed {
-                            for p in child_pages {
-                                items.push(render_file_row(p, 16).into_any());
-                            }
                         }
-                    }
-
-                    // Root-level whiteboard files
-                    for p in sorted_pages
-                        .into_iter()
-                        .filter(|p| p.folder_id.is_none())
-                        .filter(|p| query.is_empty() || p.name.to_ascii_lowercase().contains(&query))
-                    {
-                        items.push(render_file_row(p, 0).into_any());
-                    }
-
-                    if items.is_empty() {
-                        view! {
-                            <div class="wb-tree-empty">"No matching files or folders."</div>
-                        }.into_any()
-                    } else {
-                        items.into_view().into_any()
-                    }
-                }}
+                    }).collect_view().into_any()
+                })}
             </div>
         </aside>
     }

@@ -5870,6 +5870,37 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 /* Floating top-left sidebar opener & active file pill */
 /* Responsive non-overlapping top overlay bar */
+@font-face {
+  font-family: 'Virgil';
+  src: local('Virgil'), url('https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.6/dist/excalidraw-assets/Virgil.woff2') format('woff2');
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Nunito';
+  src: local('Nunito Regular'), url('https://cdn.jsdelivr.net/npm/@fontsource/nunito@5/files/nunito-latin-400-normal.woff2') format('woff2');
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Cascadia Code';
+  src: local('Cascadia Code'), url('https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.6/dist/excalidraw-assets/Cascadia.woff2') format('woff');
+  font-display: swap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wb-topbar button,
+  .wb-sidebar .wb-icon-btn,
+  .wb-tree-mini-btn {
+    transition: scale 130ms ease-out, background-color 130ms ease-out;
+  }
+  .wb-topbar button:enabled:active,
+  .wb-sidebar .wb-icon-btn:enabled:active,
+  .wb-tree-mini-btn:enabled:active {
+    scale: 0.95;
+    transition-duration: 65ms;
+  }
+  .wb-tree-row {
+    transition: background-color 140ms ease-out;
+  }
+}
 .wb-topbar {
   position: absolute;
   top: 10px;

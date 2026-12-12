@@ -225,7 +225,16 @@ pub fn export_notebook_to_pdf_bytes(
     let mut pdf_pages = Vec::new();
     let mut bookmarks = Vec::new();
 
-    for (idx, page) in workspace.pages.iter().enumerate() {
+    let mut pages: Vec<_> = workspace.pages.iter().map(|page| {
+        let book = workspace.notebooks.iter().find(|b| Some(&b.id) == page.notebook_id.as_ref());
+        let folder = workspace.folders.iter().find(|f| Some(&f.id) == page.folder_id.as_ref());
+        (folder, book, page)
+    }).collect();
+    pages.sort_by_key(|&(folder, book, page)| (
+        folder.is_none(), folder.map(|f| (f.order, &f.name, &f.id)),
+        book.map(|b| (b.order, &b.name, &b.id)), page.order, &page.name,
+    ));
+    for (idx, (folder, book, page)) in pages.into_iter().enumerate() {
         let (w, h) = render_page_for_export(&canvas, page, is_dark, 1.5, 48.0);
         let ctx: CanvasRenderingContext2d = canvas
             .get_context("2d")
@@ -243,7 +252,8 @@ pub fn export_notebook_to_pdf_bytes(
             .map_err(|e| format!("PDF page encode failed: {e}"))?;
         pdf_pages.push(pdf_page);
         bookmarks.push(PdfBookmark {
-            title: page.name.clone(),
+            title: [folder.map(|f| f.name.as_str()), book.map(|b| b.name.as_str()), Some(page.name.as_str())]
+                .into_iter().flatten().collect::<Vec<_>>().join(" / "),
             page_index: idx,
         });
     }

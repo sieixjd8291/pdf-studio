@@ -371,7 +371,10 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
         return pdf_studio_core::whiteboard::NotebookWorkspace::fresh(now);
     };
     match serde_json::from_str::<pdf_studio_core::whiteboard::NotebookWorkspace>(&raw) {
-        Ok(ws) if !ws.pages.is_empty() => ws,
+        Ok(mut ws) if !ws.pages.is_empty() => {
+            ws.normalize_hierarchy(&Default::default());
+            ws
+        }
         _ => pdf_studio_core::whiteboard::NotebookWorkspace::fresh(now),
     }
 }

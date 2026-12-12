@@ -65,9 +65,9 @@ pub enum FontFamily {
 impl FontFamily {
     pub fn css_stack(self) -> &'static str {
         match self {
-            FontFamily::Hand => "'Virgil', 'Segoe Print', 'Comic Sans MS', cursive",
-            FontFamily::Sans => "Inter, system-ui, -apple-system, sans-serif",
-            FontFamily::Mono => "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+            FontFamily::Hand => "'Excalifont', 'Virgil', 'Segoe Print', 'Comic Sans MS', cursive",
+            FontFamily::Sans => "'Nunito', 'Assistant', Inter, system-ui, -apple-system, sans-serif",
+            FontFamily::Mono => "'Cascadia Code', 'Cascadia', 'Comic Shanns', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
         }
     }
 }
@@ -288,9 +288,27 @@ impl NotebookFolder {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WhiteboardNotebook {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhiteboardPage {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notebook_id: Option<String>,
+    /// Folder placement for legacy pages without a notebook.
     #[serde(default)]
     pub folder_id: Option<String>,
     #[serde(default)]
@@ -326,6 +344,7 @@ impl WhiteboardPage {
         Self {
             id,
             name,
+            notebook_id: None,
             folder_id: None,
             order: 0,
             background_color: None,
@@ -347,6 +366,8 @@ pub struct NotebookWorkspace {
     pub schema_version: u32,
     #[serde(default)]
     pub folders: Vec<NotebookFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notebooks: Vec<WhiteboardNotebook>,
     #[serde(default)]
     pub pages: Vec<WhiteboardPage>,
     #[serde(default)]
@@ -369,15 +390,50 @@ fn default_schema_version() -> u32 {
 impl NotebookWorkspace {
     pub fn fresh(now: u64) -> Self {
         let first = WhiteboardPage::new("page_1".to_string(), "Untitled Canvas".to_string(), now);
-        Self {
+        let mut workspace = Self {
             schema_version: WHITEBOARD_SCHEMA_VERSION,
             folders: Vec::new(),
+            notebooks: Vec::new(),
             active_page_id: Some(first.id.clone()),
             pages: vec![first],
             view_mode: false,
             zen_mode: false,
             updated_at: now,
             extensions: BTreeMap::new(),
+        };
+        workspace.normalize_hierarchy(&HashMap::new());
+        workspace
+    }
+
+    pub fn normalize_hierarchy(&mut self, deleted: &HashMap<String, u64>) {
+        for book in &mut self.notebooks {
+            if book.folder_id.as_ref().is_some_and(|id| !self.folders.iter().any(|f| &f.id == id)) {
+                book.folder_id = None;
+            }
+        }
+        for page in &mut self.pages {
+            if let Some(book) = self.notebooks.iter().find(|b| Some(&b.id) == page.notebook_id.as_ref()) {
+                page.folder_id.clone_from(&book.folder_id);
+                continue;
+            }
+            if page.folder_id.as_ref().is_some_and(|id| !self.folders.iter().any(|f| &f.id == id)) {
+                page.folder_id = None;
+            }
+            // Stable across devices, including when a former default notebook was moved or deleted.
+            let base = page.folder_id.as_ref().map_or_else(|| "book_root".to_owned(), |id| format!("book_folder_{id}"));
+            let mut id = base.clone();
+            let mut suffix = 0_u64;
+            while deleted.contains_key(&id) || self.notebooks.iter().any(|b| b.id == id && b.folder_id != page.folder_id) {
+                suffix += 1;
+                id = format!("{base}_{suffix}");
+            }
+            if !self.notebooks.iter().any(|b| b.id == id) {
+                self.notebooks.push(WhiteboardNotebook {
+                    id: id.clone(), name: "Notes".to_owned(), folder_id: page.folder_id.clone(),
+                    order: 0, collapsed: false, updated_at: 0,
+                });
+            }
+            page.notebook_id = Some(id);
         }
     }
 
@@ -500,21 +556,39 @@ pub fn merge_notebooks(
         }
     }
 
+    let mut by_id: BTreeMap<&str, &WhiteboardNotebook> = BTreeMap::new();
+    for book in local.notebooks.iter().chain(&cloud.notebooks) {
+        if tombstones.get(&book.id).is_some_and(|&ts| ts >= book.updated_at) {
+            continue;
+        }
+        let current = by_id.entry(book.id.as_str()).or_insert(book);
+        if (book.updated_at, &book.folder_id, book.order, &book.name, book.collapsed)
+            > (current.updated_at, &current.folder_id, current.order, &current.name, current.collapsed)
+        {
+            *current = book;
+        }
+    }
+    let mut notebooks: Vec<_> = by_id.values().copied().cloned().collect();
+    notebooks.sort_by_key(|book| book.order);
+
     let mut extensions = cloud.extensions.clone();
     for (k, v) in &local.extensions {
         extensions.insert(k.clone(), v.clone());
     }
 
-    NotebookWorkspace {
+    let mut merged = NotebookWorkspace {
         schema_version: WHITEBOARD_SCHEMA_VERSION,
         folders,
+        notebooks,
         pages,
         active_page_id,
         view_mode: local.view_mode,
         zen_mode: local.zen_mode,
         updated_at: local.updated_at.max(cloud.updated_at),
         extensions,
-    }
+    };
+    merged.normalize_hierarchy(tombstones);
+    merged
 }
 
 /// Export a single whiteboard page into an Excalidraw-compatible JSON document (`.excalidraw`).
@@ -699,8 +773,10 @@ pub fn import_notebook_or_excalidraw_json(
         let mut ws: NotebookWorkspace =
             serde_json::from_value(val).map_err(|e| format!("Invalid notebook schema: {e}"))?;
         if ws.pages.is_empty() {
-            ws = NotebookWorkspace::fresh(now);
+            ws.pages.push(WhiteboardPage::new("page_1".into(), "Untitled Canvas".into(), now));
+            ws.active_page_id = Some("page_1".into());
         }
+        ws.normalize_hierarchy(&HashMap::new());
         return Ok(ws);
     }
 
@@ -921,16 +997,11 @@ pub fn import_notebook_or_excalidraw_json(
             }
         }
 
-        return Ok(NotebookWorkspace {
-            schema_version: WHITEBOARD_SCHEMA_VERSION,
-            folders: Vec::new(),
-            active_page_id: Some(page.id.clone()),
-            pages: vec![page],
-            view_mode: false,
-            zen_mode: false,
-            updated_at: now,
-            extensions: BTreeMap::new(),
-        });
+        let mut ws = NotebookWorkspace::fresh(now);
+        page.notebook_id.clone_from(&ws.pages[0].notebook_id);
+        ws.active_page_id = Some(page.id.clone());
+        ws.pages = vec![page];
+        return Ok(ws);
     }
 
     Err("Unrecognized whiteboard/Excalidraw JSON format".to_string())
