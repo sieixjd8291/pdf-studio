@@ -632,6 +632,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let suppress_next_context_menu: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let persist_timer = StoredValue::new(Option::<i32>::None);
+    let is_drawing_freehand = StoredValue::new(false);
     let wheel_sync_timer = StoredValue::new(Option::<i32>::None);
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
@@ -654,7 +655,6 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Debounced local + cloud persistence so rapid pen strokes and erases never
     // block pointerup or mid-stroke frames with synchronous JSON serialization.
-    let active_fh_for_persist = active_freehand.clone();
     let schedule_persist = move || {
         if auth.user.try_get_untracked().flatten().is_some() {
             let _ = cloud_status.try_set("syncing");
@@ -665,11 +665,10 @@ pub fn WhiteboardView() -> impl IntoView {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
             }
-            let fh_check = active_fh_for_persist.clone();
             let cb = Closure::once(move || {
                 persist_timer.set_value(None);
                 // If the user started another stroke, defer persistence until idle.
-                if fh_check.borrow().is_some() {
+                if is_drawing_freehand.get_value() {
                     if let Some(w) = web_sys::window() {
                         let retry_cb = Closure::once(move || {
                             persist_timer.set_value(None);
@@ -2845,6 +2844,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     stream_y: raw_wy,
                 });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
+                is_drawing_freehand.set_value(true);
                 // Immediate synchronous dot render onto the transparent overlay canvas
                 // for near-zero pen-down latency (zero full-scene re-render or cache copy).
                 draw_active_now();
@@ -3042,6 +3042,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let prev = drag_rc.borrow().clone();
                 if matches!(prev, DragAction::Freehand { .. }) {
                     *active_fh_rc.borrow_mut() = None;
+                    is_drawing_freehand.set_value(false);
                     if let Some(ov) = overlay_canvas_ref.get_untracked() {
                         clear_overlay_canvas(&ov);
                     }
@@ -3701,6 +3702,7 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             match action {
                 DragAction::Freehand { .. } => {
+                    is_drawing_freehand.set_value(false);
                     if let Some(active) = active_fh_rc.borrow_mut().take() {
                         push();
                         let convert_shape = draw_to_shape.try_get_untracked().unwrap_or(false);
@@ -4499,7 +4501,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
-    let persist_for_crop = persist_notebook.clone();
     let persist_for_pdf_bar = persist_notebook.clone();
     let del_for_ctx = delete_selected.clone();
     let dup_for_ctx = duplicate_selected.clone();
@@ -6807,6 +6808,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let p_pdf_nav = persist_notebook.clone();
                     let p_pdf_ext = persist_notebook.clone();
                     let p_pdf_ext_all = persist_notebook.clone();
+                    let p_crop_reset = persist_notebook.clone();
                     let push_pdf = push_history;
                     let z_ord = adjust_z_order.clone();
                     let al_sel = align_selected.clone();
@@ -8012,6 +8014,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let l = lck.clone();
                                     let d1 = dup.clone();
                                     let d2 = del.clone();
+                                    let p_crop = p_crop_reset.clone();
                                     view! {
                                         <div class="wb-prop-divider" />
                                         <div class="wb-prop-group">
@@ -8163,7 +8166,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     }
                                                     let id_reset = img_id;
                                                     let push_reset = push_history;
-                                                    let persist_reset = persist_for_crop.clone();
+                                                    let persist_reset = p_crop.clone();
                                                     Some(view! {
                                                         <button
                                                             type="button"
