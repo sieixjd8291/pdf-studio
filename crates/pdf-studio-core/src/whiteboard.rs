@@ -177,6 +177,24 @@ pub struct CustomElementPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrowBinding {
+    pub element_id: String,
+    #[serde(default = "default_fixed_point")]
+    pub fixed_point: [f64; 2],
+    #[serde(default = "default_binding_gap")]
+    pub gap: f64,
+}
+
+fn default_fixed_point() -> [f64; 2] {
+    [0.5, 0.5]
+}
+
+fn default_binding_gap() -> f64 {
+    6.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ElementKind {
     Rectangle,
@@ -195,6 +213,10 @@ pub enum ElementKind {
         start_head: Arrowhead,
         #[serde(default)]
         end_head: Arrowhead,
+        #[serde(default)]
+        start_binding: Option<ArrowBinding>,
+        #[serde(default)]
+        end_binding: Option<ArrowBinding>,
     },
     Freehand {
         /// Points relative to `(element.x, element.y)`.
@@ -794,6 +816,8 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         routing,
                         start_head,
                         end_head,
+                        start_binding,
+                        end_binding,
                     } => {
                         map.insert("type".into(), "arrow".into());
                         map.insert("points".into(), serde_json::json!(points));
@@ -806,6 +830,26 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                             arrowhead_to_excalidraw(*start_head),
                         );
                         map.insert("endArrowhead".into(), arrowhead_to_excalidraw(*end_head));
+                        if let Some(b) = start_binding {
+                            map.insert(
+                                "startBinding".into(),
+                                serde_json::json!({
+                                    "elementId": b.element_id,
+                                    "fixedPoint": b.fixed_point,
+                                    "gap": b.gap,
+                                }),
+                            );
+                        }
+                        if let Some(b) = end_binding {
+                            map.insert(
+                                "endBinding".into(),
+                                serde_json::json!({
+                                    "elementId": b.element_id,
+                                    "fixedPoint": b.fixed_point,
+                                    "gap": b.gap,
+                                }),
+                            );
+                        }
                     }
                     ElementKind::Freehand { points, pressures } => {
                         map.insert("type".into(), "freedraw".into());
@@ -1162,11 +1206,34 @@ pub fn import_notebook_or_excalidraw_json(
                             } else {
                                 ArrowRouting::Straight
                             };
+                            let parse_binding = |v: Option<&serde_json::Value>| -> Option<ArrowBinding> {
+                                let obj = v?.as_object()?;
+                                let element_id = obj.get("elementId")?.as_str()?.to_string();
+                                let fixed_point = obj
+                                    .get("fixedPoint")
+                                    .and_then(|fp| fp.as_array())
+                                    .and_then(|arr| {
+                                        if arr.len() >= 2 {
+                                            Some([arr[0].as_f64()?, arr[1].as_f64()?])
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or([0.5, 0.5]);
+                                let gap = obj.get("gap").and_then(|g| g.as_f64()).unwrap_or(6.0);
+                                Some(ArrowBinding {
+                                    element_id,
+                                    fixed_point,
+                                    gap,
+                                })
+                            };
                             ElementKind::Arrow {
                                 points: parse_points(item.get("points")),
                                 routing,
                                 start_head: arrowhead_from_excalidraw(item.get("startArrowhead")),
                                 end_head: arrowhead_from_excalidraw(item.get("endArrowhead")),
+                                start_binding: parse_binding(item.get("startBinding")),
+                                end_binding: parse_binding(item.get("endBinding")),
                             }
                         }
                         "freedraw" => ElementKind::Freehand {

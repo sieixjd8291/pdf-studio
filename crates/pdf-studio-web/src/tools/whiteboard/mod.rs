@@ -18,16 +18,20 @@ use export::{
 };
 use geometry::{
     apply_resize_to_element, elements_in_lasso, elements_in_marquee, erase_freehand_along_sweep,
-    erase_freehand_points, fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids,
-    hit_test_handle, hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds,
-    snap_coord, try_recognize_drawn_shape, world_to_screen, wrap_text_lines, ResizeHandle,
+    erase_freehand_points, find_arrow_endpoint_for_element, find_bindable_target,
+    fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids, hit_test_handle,
+    hit_test_linear_handle, hit_test_page, is_straight_two_point_linear, normalize_element_bounds,
+    resolve_binding_world_point, screen_to_world, selection_bounds, snap_coord,
+    try_recognize_drawn_shape, unrotate_point, update_bound_arrows, world_to_screen,
+    wrap_text_lines, LinearHandle, ResizeHandle, SnapBindingCandidate,
 };
 use history::HistoryStack;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{
     export_page_to_excalidraw_json, import_notebook_or_excalidraw_json, merge_notebooks,
-    ArrowRouting, Arrowhead, ElementKind, ElementStyle, EraserMode, FillStyle, FontFamily,
-    NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardPage, WhiteboardTool,
+    ArrowBinding, ArrowRouting, Arrowhead, ElementKind, ElementStyle, EraserMode, FillStyle,
+    FontFamily, NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardPage,
+    WhiteboardTool,
 };
 use renderer::{
     preload_whiteboard_image, render_minimap, render_page_to_canvas, BrushCursorOverlay,
@@ -64,11 +68,18 @@ enum DragAction {
         start_wx: f64,
         start_wy: f64,
         started_at: u64,
+        binding_highlight: Option<String>,
     },
     Move {
         start_wx: f64,
         start_wy: f64,
         originals: Vec<(String, f64, f64)>,
+        pending_arrow_snap: Option<(String, bool, SnapBindingCandidate)>,
+    },
+    EditLinearPoint {
+        element_id: String,
+        point_index: usize,
+        binding_highlight: Option<String>,
     },
     Resize {
         handle: ResizeHandle,
@@ -524,29 +535,53 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         None
                     };
-                    let (marquee, lasso_snap, lasso_cands) = match &*drag_inner.borrow() {
+                    let (marquee, lasso_snap, lasso_cands, binding_hi) = match &*drag_inner.borrow()
+                    {
                         DragAction::Marquee {
                             start_wx,
                             start_wy,
                             curr_wx,
                             curr_wy,
-                        } => (Some((*start_wx, *start_wy, *curr_wx, *curr_wy)), None, None),
-                        DragAction::Create { element_id, .. } => {
-                            let text_preview = page.elements.iter().find(|e| e.id == *element_id).and_then(|el| {
-                                if matches!(el.kind, ElementKind::Text { .. })
-                                    && (el.width.abs() > 2.0 || el.height.abs() > 2.0)
-                                {
-                                    Some((el.x, el.y, el.x + el.width, el.y + el.height))
-                                } else {
-                                    None
-                                }
-                            });
-                            (text_preview, None, None)
+                        } => (
+                            Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
+                            None,
+                            None,
+                            None,
+                        ),
+                        DragAction::Create {
+                            element_id,
+                            binding_highlight,
+                            ..
+                        } => {
+                            let text_preview =
+                                page.elements.iter().find(|e| e.id == *element_id).and_then(|el| {
+                                    if matches!(el.kind, ElementKind::Text { .. })
+                                        && (el.width.abs() > 2.0 || el.height.abs() > 2.0)
+                                    {
+                                        Some((el.x, el.y, el.x + el.width, el.y + el.height))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            (text_preview, None, None, binding_highlight.clone())
                         }
+                        DragAction::EditLinearPoint {
+                            binding_highlight, ..
+                        } => (None, None, None, binding_highlight.clone()),
+                        DragAction::Move {
+                            pending_arrow_snap, ..
+                        } => (
+                            None,
+                            None,
+                            None,
+                            pending_arrow_snap
+                                .as_ref()
+                                .map(|(_, _, cand)| cand.element_id.clone()),
+                        ),
                         DragAction::Lasso {
                             points, candidates, ..
-                        } => (None, Some(points.clone()), Some(candidates.clone())),
-                        _ => (None, None, None),
+                        } => (None, Some(points.clone()), Some(candidates.clone()), None),
+                        _ => (None, None, None, None),
                     };
 
                     let canvas_el: &HtmlCanvasElement = &canvas;
@@ -562,6 +597,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         brush_cursor,
                         now_ms: now,
                         editing_text_id: edit_id.as_deref(),
+                        binding_highlight_id: binding_hi.as_deref(),
                         is_dark: dark,
                         on_image_loaded: None,
                     };
@@ -1919,6 +1955,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     start_wx: wx,
                     start_wy: wy,
                     started_at: ts,
+                    binding_highlight: None,
                 };
                 return;
             }
@@ -1926,52 +1963,105 @@ pub fn WhiteboardView() -> impl IntoView {
             if tool == WhiteboardTool::Select {
                 let sel = selected_ids.try_get_untracked().unwrap_or_default();
                 if !sel.is_empty() {
-                    if let Some(b) = selection_bounds(&page.elements, &sel) {
-                        let inv = 1.0 / page.camera.zoom.max(0.2);
-                        let pad = 6.0 * inv;
-                        let padded = (b.0 - pad, b.1 - pad, b.2 + pad, b.3 + pad);
-                        let single_angle = if sel.len() == 1 {
-                            page.elements
-                                .iter()
-                                .find(|e| sel.contains(&e.id))
-                                .map(|e| e.angle)
-                                .unwrap_or(0.0)
-                        } else {
-                            0.0
-                        };
-                        if let Some(handle) =
-                            hit_test_handle(padded, single_angle, raw_wx, raw_wy, page.camera.zoom)
-                        {
-                            let originals: Vec<WhiteboardElement> = page
-                                .elements
-                                .iter()
-                                .filter(|e| sel.contains(&e.id) && !e.locked)
-                                .cloned()
-                                .collect();
-                            if !originals.is_empty() {
+                    let single_el = if sel.len() == 1 {
+                        page.elements.iter().find(|e| sel.contains(&e.id))
+                    } else {
+                        None
+                    };
+                    // Excalidraw-style linear point & midpoint bend handles for single Line/Arrow
+                    if let Some(el) = single_el {
+                        if !el.locked {
+                            if let Some(lh) =
+                                hit_test_linear_handle(el, raw_wx, raw_wy, page.camera.zoom)
+                            {
+                                let target_id = el.id.clone();
                                 push();
-                                if handle == ResizeHandle::Rotate {
-                                    let cx = (b.0 + b.2) * 0.5;
-                                    let cy = (b.1 + b.3) * 0.5;
-                                    let start_angle = (raw_wy - cy).atan2(raw_wx - cx);
-                                    *drag_rc.borrow_mut() = DragAction::Rotate {
-                                        cx,
-                                        cy,
-                                        start_angle,
-                                        originals: originals
-                                            .into_iter()
-                                            .map(|e| (e.id, e.angle))
-                                            .collect(),
-                                    };
-                                } else {
-                                    *drag_rc.borrow_mut() = DragAction::Resize {
-                                        handle,
-                                        start_wx: raw_wx,
-                                        start_wy: raw_wy,
-                                        originals,
-                                    };
-                                }
+                                let point_index = match lh {
+                                    LinearHandle::Point(idx) => idx,
+                                    LinearHandle::Midpoint => {
+                                        let _ = notebook.try_update(|nb_mut| {
+                                            if let Some(p) = nb_mut.active_page_mut() {
+                                                if let Some(item) =
+                                                    p.elements.iter_mut().find(|e| e.id == target_id)
+                                                {
+                                                    match &mut item.kind {
+                                                        ElementKind::Line { points }
+                                                            if points.len() == 2 =>
+                                                        {
+                                                            let mx = (points[0][0] + points[1][0]) * 0.5;
+                                                            let my = (points[0][1] + points[1][1]) * 0.5;
+                                                            points.insert(1, [mx, my]);
+                                                        }
+                                                        ElementKind::Arrow {
+                                                            points, routing, ..
+                                                        } if points.len() == 2 => {
+                                                            let mx = (points[0][0] + points[1][0]) * 0.5;
+                                                            let my = (points[0][1] + points[1][1]) * 0.5;
+                                                            points.insert(1, [mx, my]);
+                                                            *routing = ArrowRouting::Curved;
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        1
+                                    }
+                                };
+                                *drag_rc.borrow_mut() = DragAction::EditLinearPoint {
+                                    element_id: target_id,
+                                    point_index,
+                                    binding_highlight: None,
+                                };
+                                redraw();
                                 return;
+                            }
+                        }
+                    }
+
+                    let skip_bbox_handles = single_el
+                        .map(is_straight_two_point_linear)
+                        .unwrap_or(false);
+                    if !skip_bbox_handles {
+                        if let Some(b) = selection_bounds(&page.elements, &sel) {
+                            let inv = 1.0 / page.camera.zoom.max(0.2);
+                            let pad = 6.0 * inv;
+                            let padded = (b.0 - pad, b.1 - pad, b.2 + pad, b.3 + pad);
+                            let single_angle = single_el.map(|e| e.angle).unwrap_or(0.0);
+                            if let Some(handle) =
+                                hit_test_handle(padded, single_angle, raw_wx, raw_wy, page.camera.zoom)
+                            {
+                                let originals: Vec<WhiteboardElement> = page
+                                    .elements
+                                    .iter()
+                                    .filter(|e| sel.contains(&e.id) && !e.locked)
+                                    .cloned()
+                                    .collect();
+                                if !originals.is_empty() {
+                                    push();
+                                    if handle == ResizeHandle::Rotate {
+                                        let cx = (b.0 + b.2) * 0.5;
+                                        let cy = (b.1 + b.3) * 0.5;
+                                        let start_angle = (raw_wy - cy).atan2(raw_wx - cx);
+                                        *drag_rc.borrow_mut() = DragAction::Rotate {
+                                            cx,
+                                            cy,
+                                            start_angle,
+                                            originals: originals
+                                                .into_iter()
+                                                .map(|e| (e.id, e.angle))
+                                                .collect(),
+                                        };
+                                    } else {
+                                        *drag_rc.borrow_mut() = DragAction::Resize {
+                                            handle,
+                                            start_wx: raw_wx,
+                                            start_wy: raw_wy,
+                                            originals,
+                                        };
+                                    }
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2062,6 +2152,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             start_wx: raw_wx,
                             start_wy: raw_wy,
                             originals,
+                            pending_arrow_snap: None,
                         };
                     }
                 } else {
@@ -2086,6 +2177,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let mut style = default_style.try_get_untracked().unwrap_or_default();
             let is_pen = ptype == "pen";
             let init_p = resolve_brush_pressure(ev.pressure() as f64, 0.0, is_pen);
+            let mut arrow_start_snap: Option<SnapBindingCandidate> = None;
             let kind = match tool {
                 WhiteboardTool::Rectangle => ElementKind::Rectangle,
                 WhiteboardTool::Diamond => ElementKind::Diamond,
@@ -2093,12 +2185,25 @@ pub fn WhiteboardView() -> impl IntoView {
                 WhiteboardTool::Line => ElementKind::Line {
                     points: vec![[0.0, 0.0], [1.0, 1.0]],
                 },
-                WhiteboardTool::Arrow => ElementKind::Arrow {
-                    points: vec![[0.0, 0.0], [1.0, 1.0]],
-                    routing: default_routing.try_get_untracked().unwrap_or_default(),
-                    start_head: default_start_head.try_get_untracked().unwrap_or(Arrowhead::None),
-                    end_head: default_end_head.try_get_untracked().unwrap_or_default(),
-                },
+                WhiteboardTool::Arrow => {
+                    arrow_start_snap =
+                        find_bindable_target(&page.elements, raw_wx, raw_wy, "", page.camera.zoom);
+                    let start_binding = arrow_start_snap.as_ref().map(|c| ArrowBinding {
+                        element_id: c.element_id.clone(),
+                        fixed_point: c.fixed_point,
+                        gap: c.gap,
+                    });
+                    ElementKind::Arrow {
+                        points: vec![[0.0, 0.0], [1.0, 1.0]],
+                        routing: default_routing.try_get_untracked().unwrap_or_default(),
+                        start_head: default_start_head
+                            .try_get_untracked()
+                            .unwrap_or(Arrowhead::None),
+                        end_head: default_end_head.try_get_untracked().unwrap_or_default(),
+                        start_binding,
+                        end_binding: None,
+                    }
+                }
                 WhiteboardTool::Pencil => ElementKind::Freehand {
                     points: vec![[0.0, 0.0]],
                     pressures: vec![init_p],
@@ -2161,17 +2266,30 @@ pub fn WhiteboardView() -> impl IntoView {
                 updated_at: ts,
             };
 
+            let mut el = el;
+            let mut eff_start_x = start_x;
+            let mut eff_start_y = start_y;
+            let mut init_binding_hi: Option<String> = None;
+            if let Some(cand) = arrow_start_snap {
+                el.x = cand.snap_x;
+                el.y = cand.snap_y;
+                eff_start_x = cand.snap_x;
+                eff_start_y = cand.snap_y;
+                init_binding_hi = Some(cand.element_id);
+            }
+
             let _ = notebook.try_update(|nb_mut| {
                 if let Some(p) = nb_mut.active_page_mut() {
                     p.elements.push(el);
                 }
             });
-                    let _ = selected_ids.try_set(HashSet::new());
-                    *drag_rc.borrow_mut() = DragAction::Create {
+            let _ = selected_ids.try_set(HashSet::new());
+            *drag_rc.borrow_mut() = DragAction::Create {
                 element_id: id,
-                start_wx: start_x,
-                start_wy: start_y,
+                start_wx: eff_start_x,
+                start_wy: eff_start_y,
                 started_at: ts,
+                binding_highlight: init_binding_hi,
             };
         }
     };

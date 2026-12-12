@@ -2,9 +2,27 @@
 //! marquee selection, and custom add-on extension traits.
 
 use pdf_studio_core::whiteboard::{
-    CameraState, CustomElementPayload, ElementKind, WhiteboardElement, WhiteboardPage,
+    ArrowBinding, ArrowRouting, CameraState, CustomElementPayload, ElementKind, WhiteboardElement,
+    WhiteboardPage,
 };
 use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearHandle {
+    /// Existing vertex index (`0` = start, `len-1` = end, middle = bend/control point)
+    Point(usize),
+    /// Virtual midpoint on a straight 2-point line/arrow; dragging bends it into a 3-point curve
+    Midpoint,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapBindingCandidate {
+    pub element_id: String,
+    pub fixed_point: [f64; 2],
+    pub snap_x: f64,
+    pub snap_y: f64,
+    pub gap: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
@@ -172,9 +190,95 @@ pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> 
     let (lx, ly) = unrotate_point(wx, wy, cx, cy, el.angle);
 
     match &el.kind {
-        ElementKind::Line { points }
-        | ElementKind::Arrow { points, .. }
-        | ElementKind::Freehand { points, .. } => {
+        ElementKind::Line { points } => {
+            if points.len() < 2 {
+                let (x1, y1, x2, y2) = el.bounds();
+                return lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad;
+            }
+            if points.len() == 3 {
+                let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                let pm = (el.x + points[1][0], el.y + points[1][1]);
+                let p2 = (el.x + points[2][0], el.y + points[2][1]);
+                let cx_q = 2.0 * pm.0 - 0.5 * (p0.0 + p2.0);
+                let cy_q = 2.0 * pm.1 - 0.5 * (p0.1 + p2.1);
+                let mut prev = p0;
+                for i in 1..=10 {
+                    let t = i as f64 / 10.0;
+                    let mt = 1.0 - t;
+                    let cur = (
+                        mt * mt * p0.0 + 2.0 * mt * t * cx_q + t * t * p2.0,
+                        mt * mt * p0.1 + 2.0 * mt * t * cy_q + t * t * p2.1,
+                    );
+                    if dist_to_segment(lx, ly, prev.0, prev.1, cur.0, cur.1) <= pad {
+                        return true;
+                    }
+                    prev = cur;
+                }
+                return false;
+            }
+            for win in points.windows(2) {
+                let x1 = el.x + win[0][0];
+                let y1 = el.y + win[0][1];
+                let x2 = el.x + win[1][0];
+                let y2 = el.y + win[1][1];
+                if dist_to_segment(lx, ly, x1, y1, x2, y2) <= pad {
+                    return true;
+                }
+            }
+            false
+        }
+        ElementKind::Arrow {
+            points, routing, ..
+        } => {
+            if points.len() < 2 {
+                let (x1, y1, x2, y2) = el.bounds();
+                return lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad;
+            }
+            if matches!(routing, ArrowRouting::Curved) {
+                let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                let p2 = (
+                    el.x + points[points.len() - 1][0],
+                    el.y + points[points.len() - 1][1],
+                );
+                let (cx_q, cy_q) = if points.len() >= 3 {
+                    let pm = (el.x + points[1][0], el.y + points[1][1]);
+                    (
+                        2.0 * pm.0 - 0.5 * (p0.0 + p2.0),
+                        2.0 * pm.1 - 0.5 * (p0.1 + p2.1),
+                    )
+                } else {
+                    (
+                        (p0.0 + p2.0) * 0.5 - (p2.1 - p0.1) * 0.22,
+                        (p0.1 + p2.1) * 0.5 + (p2.0 - p0.0) * 0.22,
+                    )
+                };
+                let mut prev = p0;
+                for i in 1..=10 {
+                    let t = i as f64 / 10.0;
+                    let mt = 1.0 - t;
+                    let cur = (
+                        mt * mt * p0.0 + 2.0 * mt * t * cx_q + t * t * p2.0,
+                        mt * mt * p0.1 + 2.0 * mt * t * cy_q + t * t * p2.1,
+                    );
+                    if dist_to_segment(lx, ly, prev.0, prev.1, cur.0, cur.1) <= pad {
+                        return true;
+                    }
+                    prev = cur;
+                }
+                return false;
+            }
+            for win in points.windows(2) {
+                let x1 = el.x + win[0][0];
+                let y1 = el.y + win[0][1];
+                let x2 = el.x + win[1][0];
+                let y2 = el.y + win[1][1];
+                if dist_to_segment(lx, ly, x1, y1, x2, y2) <= pad {
+                    return true;
+                }
+            }
+            false
+        }
+        ElementKind::Freehand { points, .. } => {
             if points.len() < 2 {
                 let (x1, y1, x2, y2) = el.bounds();
                 return lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad;
@@ -316,6 +420,349 @@ pub fn hit_test_handle(
         }
     }
     None
+}
+
+/// True when `el` is a single straight 2-point line or arrow (Excalidraw shows only
+/// endpoint + midpoint handles without a bounding box until bent/curved).
+pub fn is_straight_two_point_linear(el: &WhiteboardElement) -> bool {
+    if el.angle.abs() > 1e-4 {
+        return false;
+    }
+    match &el.kind {
+        ElementKind::Line { points } => points.len() == 2,
+        ElementKind::Arrow {
+            points, routing, ..
+        } => points.len() == 2 && matches!(routing, ArrowRouting::Straight),
+        _ => false,
+    }
+}
+
+/// World-space positions of endpoint / control-point / midpoint handles for Line & Arrow elements.
+pub fn linear_handle_positions(el: &WhiteboardElement) -> Vec<(LinearHandle, f64, f64)> {
+    let pts = match &el.kind {
+        ElementKind::Line { points } | ElementKind::Arrow { points, .. } => points,
+        _ => return Vec::new(),
+    };
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let (cx, cy) = el.center();
+    let mut out = Vec::with_capacity(pts.len() + 1);
+    for (i, p) in pts.iter().enumerate() {
+        let (wx, wy) = rotate_point(el.x + p[0], el.y + p[1], cx, cy, el.angle);
+        out.push((LinearHandle::Point(i), wx, wy));
+    }
+    if pts.len() == 2 {
+        let mx = el.x + (pts[0][0] + pts[1][0]) * 0.5;
+        let my = el.y + (pts[0][1] + pts[1][1]) * 0.5;
+        let (wx, wy) = rotate_point(mx, my, cx, cy, el.angle);
+        out.push((LinearHandle::Midpoint, wx, wy));
+    }
+    out
+}
+
+pub fn hit_test_linear_handle(
+    el: &WhiteboardElement,
+    wx: f64,
+    wy: f64,
+    zoom: f64,
+) -> Option<LinearHandle> {
+    let r = 10.5 / zoom.max(0.2);
+    for (handle, hx, hy) in linear_handle_positions(el) {
+        let hit_r = match handle {
+            LinearHandle::Point(_) => r,
+            LinearHandle::Midpoint => r * 0.92,
+        };
+        if (wx - hx).hypot(wy - hy) <= hit_r {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+pub fn is_bindable_element(el: &WhiteboardElement) -> bool {
+    !matches!(
+        el.kind,
+        ElementKind::Line { .. } | ElementKind::Arrow { .. } | ElementKind::Freehand { .. }
+    )
+}
+
+/// Projects `(wx, wy)` onto `el`'s outer perimeter plus `gap` outward, returning
+/// `(fixed_point_normalized, snap_wx, snap_wy)`.
+pub fn project_point_to_element_border(
+    el: &WhiteboardElement,
+    wx: f64,
+    wy: f64,
+    gap: f64,
+) -> ([f64; 2], f64, f64) {
+    let (x1, y1, x2, y2) = el.bounds();
+    let w = (x2 - x1).max(1.0);
+    let h = (y2 - y1).max(1.0);
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+    let (lx, ly) = unrotate_point(wx, wy, cx, cy, el.angle);
+
+    let (bx, by) = match &el.kind {
+        ElementKind::Ellipse => {
+            let rx = w * 0.5;
+            let ry = h * 0.5;
+            let dx = lx - cx;
+            let dy = ly - cy;
+            let ang = dy.atan2(dx);
+            (cx + (rx + gap) * ang.cos(), cy + (ry + gap) * ang.sin())
+        }
+        ElementKind::Diamond => {
+            let rx = w * 0.5;
+            let ry = h * 0.5;
+            let dx = lx - cx;
+            let dy = ly - cy;
+            let norm = (dx.abs() / rx.max(1.0)) + (dy.abs() / ry.max(1.0));
+            if norm > 1e-4 {
+                let s = 1.0 / norm;
+                let px = cx + dx * s;
+                let py = cy + dy * s;
+                let len = (px - cx).hypot(py - cy).max(1.0);
+                (px + ((px - cx) / len) * gap, py + ((py - cy) / len) * gap)
+            } else {
+                (cx + rx + gap, cy)
+            }
+        }
+        _ => {
+            // Clamp to nearest box edge + outward gap
+            let clamped_x = lx.clamp(x1, x2);
+            let clamped_y = ly.clamp(y1, y2);
+            let dl = (lx - x1).abs();
+            let dr = (x2 - lx).abs();
+            let dt = (ly - y1).abs();
+            let db = (y2 - ly).abs();
+            let inside = lx >= x1 && lx <= x2 && ly >= y1 && ly <= y2;
+            if inside {
+                let min_d = dl.min(dr).min(dt).min(db);
+                if (min_d - dl).abs() < 1e-6 {
+                    (x1 - gap, clamped_y)
+                } else if (min_d - dr).abs() < 1e-6 {
+                    (x2 + gap, clamped_y)
+                } else if (min_d - dt).abs() < 1e-6 {
+                    (clamped_x, y1 - gap)
+                } else {
+                    (clamped_x, y2 + gap)
+                }
+            } else {
+                let vx = lx - clamped_x;
+                let vy = ly - clamped_y;
+                let len = vx.hypot(vy).max(1e-4);
+                (clamped_x + (vx / len) * gap, clamped_y + (vy / len) * gap)
+            }
+        }
+    };
+
+    let fp = [
+        ((bx - x1) / w).clamp(0.0, 1.0),
+        ((by - y1) / h).clamp(0.0, 1.0),
+    ];
+    let (sx, sy) = rotate_point(bx, by, cx, cy, el.angle);
+    (fp, sx, sy)
+}
+
+/// Finds the top-most bindable element near `(wx, wy)` for Excalidraw arrow snap-binding.
+pub fn find_bindable_target(
+    elements: &[WhiteboardElement],
+    wx: f64,
+    wy: f64,
+    exclude_id: &str,
+    zoom: f64,
+) -> Option<SnapBindingCandidate> {
+    let snap_pad = (18.0 / zoom.max(0.25)).clamp(10.0, 28.0);
+    let mut sorted: Vec<&WhiteboardElement> = elements
+        .iter()
+        .filter(|e| e.id != exclude_id && is_bindable_element(e))
+        .collect();
+    sorted.sort_by_key(|e| e.z_index);
+
+    for el in sorted.into_iter().rev() {
+        let (x1, y1, x2, y2) = el.bounds();
+        let cx = (x1 + x2) * 0.5;
+        let cy = (y1 + y2) * 0.5;
+        let (lx, ly) = unrotate_point(wx, wy, cx, cy, el.angle);
+        if lx >= x1 - snap_pad
+            && lx <= x2 + snap_pad
+            && ly >= y1 - snap_pad
+            && ly <= y2 + snap_pad
+        {
+            let gap = 6.0;
+            let (fixed_point, snap_x, snap_y) = project_point_to_element_border(el, wx, wy, gap);
+            return Some(SnapBindingCandidate {
+                element_id: el.id.clone(),
+                fixed_point,
+                snap_x,
+                snap_y,
+                gap,
+            });
+        }
+    }
+    None
+}
+
+/// Resolves the world-space anchor point on `target` for an existing `ArrowBinding`.
+pub fn resolve_binding_world_point(
+    target: &WhiteboardElement,
+    binding: &ArrowBinding,
+    other_x: f64,
+    other_y: f64,
+) -> (f64, f64) {
+    let (x1, y1, x2, y2) = target.bounds();
+    let w = (x2 - x1).max(1.0);
+    let h = (y2 - y1).max(1.0);
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+    let gap = binding.gap.max(0.0);
+
+    // If fixed_point is near center, dynamically intersect ray from center toward other endpoint
+    let fx = binding.fixed_point[0];
+    let fy = binding.fixed_point[1];
+    if (fx - 0.5).abs() < 0.08 && (fy - 0.5).abs() < 0.08 {
+        let (_, sx, sy) = project_point_to_element_border(target, other_x, other_y, gap);
+        return (sx, sy);
+    }
+
+    // Otherwise preserve the anchored edge side on target + outward gap
+    let ax = x1 + fx.clamp(0.0, 1.0) * w;
+    let ay = y1 + fy.clamp(0.0, 1.0) * h;
+    let (rx, ry) = rotate_point(ax, ay, cx, cy, target.angle);
+    let (_, sx, sy) = project_point_to_element_border(target, rx, ry, gap);
+    (sx, sy)
+}
+
+/// Bidirectional snap: when dragging a bindable element (e.g. a Text box) near an arrow's
+/// start or end point, finds that arrow endpoint so the element snaps & binds to the arrowhead!
+pub fn find_arrow_endpoint_for_element(
+    elements: &[WhiteboardElement],
+    moving_el: &WhiteboardElement,
+    zoom: f64,
+) -> Option<(String, bool, SnapBindingCandidate)> {
+    if !is_bindable_element(moving_el) {
+        return None;
+    }
+    let snap_pad = (22.0 / zoom.max(0.25)).clamp(12.0, 34.0);
+    let (x1, y1, x2, y2) = moving_el.bounds();
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+
+    let mut best: Option<(f64, String, bool, SnapBindingCandidate)> = None;
+    for el in elements {
+        if el.id == moving_el.id {
+            continue;
+        }
+        let ElementKind::Arrow {
+            points,
+            start_binding,
+            end_binding,
+            ..
+        } = &el.kind
+        else {
+            continue;
+        };
+        if points.len() < 2 {
+            continue;
+        }
+        let (acx, acy) = el.center();
+        let endpoints = [
+            (true, points[0], start_binding),
+            (false, points[points.len() - 1], end_binding),
+        ];
+        for (is_start, pt, existing_binding) in endpoints {
+            // Skip endpoints already bound to a different element
+            if let Some(b) = existing_binding {
+                if b.element_id != moving_el.id {
+                    continue;
+                }
+            }
+            let (ewx, ewy) = rotate_point(el.x + pt[0], el.y + pt[1], acx, acy, el.angle);
+            let (lx, ly) = unrotate_point(ewx, ewy, cx, cy, moving_el.angle);
+            if lx >= x1 - snap_pad
+                && lx <= x2 + snap_pad
+                && ly >= y1 - snap_pad
+                && ly <= y2 + snap_pad
+            {
+                let clx = lx.clamp(x1, x2);
+                let cly = ly.clamp(y1, y2);
+                let dist = (lx - clx).hypot(ly - cly);
+                let gap = 6.0;
+                let (fixed_point, snap_x, snap_y) =
+                    project_point_to_element_border(moving_el, ewx, ewy, gap);
+                let cand = SnapBindingCandidate {
+                    element_id: moving_el.id.clone(),
+                    fixed_point,
+                    snap_x,
+                    snap_y,
+                    gap,
+                };
+                if best.as_ref().map(|b| dist < b.0).unwrap_or(true) {
+                    best = Some((dist, el.id.clone(), is_start, cand));
+                }
+            }
+        }
+    }
+    best.map(|(_, arrow_id, is_start, cand)| (arrow_id, is_start, cand))
+}
+
+/// Re-computes endpoints of any arrows bound to elements in `moved_ids` (skipping arrows
+/// that were themselves moved in the same drag).
+pub fn update_bound_arrows(elements: &mut [WhiteboardElement], moved_ids: &HashSet<String>) {
+    if moved_ids.is_empty() {
+        return;
+    }
+    let snapshot: Vec<WhiteboardElement> = elements
+        .iter()
+        .filter(|e| moved_ids.contains(&e.id))
+        .cloned()
+        .collect();
+    if snapshot.is_empty() {
+        return;
+    }
+
+    for el in elements.iter_mut() {
+        if moved_ids.contains(&el.id) {
+            continue;
+        }
+        let mut changed = false;
+        let (orig_x, orig_y) = (el.x, el.y);
+        if let ElementKind::Arrow {
+            points,
+            start_binding,
+            end_binding,
+            ..
+        } = &mut el.kind
+        {
+            if points.len() < 2 {
+                continue;
+            }
+            let last_idx = points.len() - 1;
+            let cur_start = (orig_x + points[0][0], orig_y + points[0][1]);
+            let cur_end = (orig_x + points[last_idx][0], orig_y + points[last_idx][1]);
+
+            if let Some(sb) = start_binding.as_ref() {
+                if let Some(target) = snapshot.iter().find(|t| t.id == sb.element_id) {
+                    let (nx, ny) = resolve_binding_world_point(target, sb, cur_end.0, cur_end.1);
+                    points[0] = [nx - orig_x, ny - orig_y];
+                    changed = true;
+                }
+            }
+            if let Some(eb) = end_binding.as_ref() {
+                if let Some(target) = snapshot.iter().find(|t| t.id == eb.element_id) {
+                    let updated_start = (orig_x + points[0][0], orig_y + points[0][1]);
+                    let (nx, ny) =
+                        resolve_binding_world_point(target, eb, updated_start.0, updated_start.1);
+                    points[last_idx] = [nx - orig_x, ny - orig_y];
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            el.angle = 0.0;
+            normalize_element_bounds(el);
+        }
+    }
 }
 
 pub fn elements_in_marquee(

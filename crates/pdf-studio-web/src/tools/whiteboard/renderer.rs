@@ -3,7 +3,10 @@
 //! geometry, solid/hachure/cross-hatch fills, dashed/dotted strokes, straight/curved/elbow
 //! arrows with arrowheads, smooth freehand paths, text, cached images, and selection UI.
 
-use super::geometry::{handle_positions, rotated_aabb};
+use super::geometry::{
+    handle_positions, is_straight_two_point_linear, linear_handle_positions, rotated_aabb,
+    LinearHandle,
+};
 use pdf_studio_core::whiteboard::{
     ArrowRouting, Arrowhead, ElementKind, FillStyle, StrokeStyle, TextAlign, WhiteboardElement,
     WhiteboardPage,
@@ -121,6 +124,7 @@ pub struct RenderOverlay<'a> {
     pub brush_cursor: Option<BrushCursorOverlay<'a>>,
     pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
+    pub binding_highlight_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
 }
@@ -206,6 +210,46 @@ pub fn render_page_to_canvas(
     // Selection chrome
     if !overlay.selected_ids.is_empty() {
         draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+    }
+
+    // Excalidraw-style element snap-binding highlight (when snapping arrow <-> element/text)
+    if let Some(bind_id) = overlay.binding_highlight_id {
+        if let Some(target) = ordered.iter().find(|e| e.id == bind_id) {
+            let inv = 1.0 / page.camera.zoom.max(0.2);
+            let pad = 6.0 * inv;
+            let (x1, y1, x2, y2) = target.bounds();
+            let cx = (x1 + x2) * 0.5;
+            let cy = (y1 + y2) * 0.5;
+            ctx.save();
+            if target.angle.abs() > 1e-4 {
+                let _ = ctx.translate(cx, cy);
+                let _ = ctx.rotate(target.angle);
+                let _ = ctx.translate(-cx, -cy);
+            }
+            ctx.set_stroke_style_str("rgba(99, 102, 241, 0.72)");
+            ctx.set_fill_style_str("rgba(99, 102, 241, 0.08)");
+            ctx.set_line_width(3.0 * inv);
+            set_stroke_dash(&ctx, StrokeStyle::Solid, 1.0);
+            let rx = x1 - pad;
+            let ry = y1 - pad;
+            let rw = (x2 - x1) + pad * 2.0;
+            let rh = (y2 - y1) + pad * 2.0;
+            let rad = (8.0 * inv).min(rw * 0.25).min(rh * 0.25);
+            ctx.begin_path();
+            ctx.move_to(rx + rad, ry);
+            ctx.line_to(rx + rw - rad, ry);
+            ctx.quadratic_curve_to(rx + rw, ry, rx + rw, ry + rad);
+            ctx.line_to(rx + rw, ry + rh - rad);
+            ctx.quadratic_curve_to(rx + rw, ry + rh, rx + rw - rad, ry + rh);
+            ctx.line_to(rx + rad, ry + rh);
+            ctx.quadratic_curve_to(rx, ry + rh, rx, ry + rh - rad);
+            ctx.line_to(rx, ry + rad);
+            ctx.quadratic_curve_to(rx, ry, rx + rad, ry);
+            ctx.close_path();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+        }
     }
 
     // Marquee drag box
@@ -832,7 +876,17 @@ fn draw_element(
             }
         }
         ElementKind::Line { points } => {
-            if points.len() >= 2 {
+            if points.len() == 3 {
+                let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                let pm = (el.x + points[1][0], el.y + points[1][1]);
+                let p2 = (el.x + points[2][0], el.y + points[2][1]);
+                let ctrl_x = 2.0 * pm.0 - 0.5 * (p0.0 + p2.0);
+                let ctrl_y = 2.0 * pm.1 - 0.5 * (p0.1 + p2.1);
+                ctx.begin_path();
+                ctx.move_to(p0.0, p0.1);
+                ctx.quadratic_curve_to(ctrl_x, ctrl_y, p2.0, p2.1);
+                ctx.stroke();
+            } else if points.len() >= 2 {
                 let passes = if el.style.roughness == 0 { 1 } else { 2 };
                 for _ in 0..passes {
                     ctx.begin_path();
@@ -857,6 +911,7 @@ fn draw_element(
             routing,
             start_head,
             end_head,
+            ..
         } => {
             if points.len() >= 2 {
                 let abs_pts: Vec<(f64, f64)> =
@@ -888,12 +943,19 @@ fn draw_element(
                         (a_start, a_end)
                     }
                     ArrowRouting::Curved => {
-                        let mx = (p0.0 + p_last.0) * 0.5;
-                        let my = (p0.1 + p_last.1) * 0.5;
-                        let dx = p_last.0 - p0.0;
-                        let dy = p_last.1 - p0.1;
-                        let ctrl_x = mx - dy * 0.22;
-                        let ctrl_y = my + dx * 0.22;
+                        let (ctrl_x, ctrl_y) = if abs_pts.len() >= 3 {
+                            let pm = abs_pts[1];
+                            (
+                                2.0 * pm.0 - 0.5 * (p0.0 + p_last.0),
+                                2.0 * pm.1 - 0.5 * (p0.1 + p_last.1),
+                            )
+                        } else {
+                            let mx = (p0.0 + p_last.0) * 0.5;
+                            let my = (p0.1 + p_last.1) * 0.5;
+                            let dx = p_last.0 - p0.0;
+                            let dy = p_last.1 - p0.1;
+                            (mx - dy * 0.22, my + dx * 0.22)
+                        };
                         ctx.begin_path();
                         ctx.move_to(p0.0, p0.1);
                         ctx.quadratic_curve_to(ctrl_x, ctrl_y, p_last.0, p_last.1);
@@ -1767,6 +1829,39 @@ fn draw_selection_chrome(
     let is_single = selected.len() == 1;
     let single_angle = if is_single { selected[0].angle } else { 0.0 };
 
+    // Excalidraw-style straight 2-point Line/Arrow: NO bounding box, only endpoint + midpoint handles
+    if is_single && is_straight_two_point_linear(selected[0]) {
+        let el = selected[0];
+        if !el.locked {
+            ctx.save();
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+            for (handle, hx, hy) in linear_handle_positions(el) {
+                match handle {
+                    LinearHandle::Point(_) => {
+                        ctx.begin_path();
+                        let _ = ctx.arc(hx, hy, 5.2 * inv, 0.0, std::f64::consts::TAU);
+                        ctx.set_fill_style_str("#ffffff");
+                        ctx.set_stroke_style_str("#6366f1");
+                        ctx.set_line_width(1.6 * inv);
+                        ctx.fill();
+                        ctx.stroke();
+                    }
+                    LinearHandle::Midpoint => {
+                        ctx.begin_path();
+                        let _ = ctx.arc(hx, hy, 4.4 * inv, 0.0, std::f64::consts::TAU);
+                        ctx.set_fill_style_str("rgba(99, 102, 241, 0.16)");
+                        ctx.set_stroke_style_str("#6366f1");
+                        ctx.set_line_width(1.35 * inv);
+                        ctx.fill();
+                        ctx.stroke();
+                    }
+                }
+            }
+            ctx.restore();
+        }
+        return;
+    }
+
     // Per-element subtle selection outline when multiple elements are selected
     if !is_single {
         for el in &selected {
@@ -1851,5 +1946,29 @@ fn draw_selection_chrome(
     }
 
     ctx.restore();
+
+    // For bent/curved single Line or Arrow, also overlay circular endpoint & bend-point handles
+    if is_single
+        && !all_locked
+        && matches!(
+            selected[0].kind,
+            ElementKind::Arrow { .. } | ElementKind::Line { .. }
+        )
+    {
+        ctx.save();
+        set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+        for (handle, hx, hy) in linear_handle_positions(selected[0]) {
+            if let LinearHandle::Point(_) = handle {
+                ctx.begin_path();
+                let _ = ctx.arc(hx, hy, 5.0 * inv, 0.0, std::f64::consts::TAU);
+                ctx.set_fill_style_str("#ffffff");
+                ctx.set_stroke_style_str("#6366f1");
+                ctx.set_line_width(1.6 * inv);
+                ctx.fill();
+                ctx.stroke();
+            }
+        }
+        ctx.restore();
+    }
 }
 

@@ -122,6 +122,7 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                 routing,
                 start_head,
                 end_head,
+                ..
             } => {
                 if points.len() >= 2 {
                     let p0 = (el.x + points[0][0], el.y + points[0][1]);
@@ -155,8 +156,18 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                             )
                         }
                         ArrowRouting::Curved => {
-                            let mx = (p0.0 + pl.0) * 0.5 - (pl.1 - p0.1) * 0.22;
-                            let my = (p0.1 + pl.1) * 0.5 + (pl.0 - p0.0) * 0.22;
+                            let (mx, my) = if points.len() >= 3 {
+                                let pm = (el.x + points[1][0], el.y + points[1][1]);
+                                (
+                                    2.0 * pm.0 - 0.5 * (p0.0 + pl.0),
+                                    2.0 * pm.1 - 0.5 * (p0.1 + pl.1),
+                                )
+                            } else {
+                                (
+                                    (p0.0 + pl.0) * 0.5 - (pl.1 - p0.1) * 0.22,
+                                    (p0.1 + pl.1) * 0.5 + (pl.0 - p0.0) * 0.22,
+                                )
+                            };
                             (
                                 format!("M{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, mx, my, pl.0, pl.1),
                                 (my - p0.1).atan2(mx - p0.0),
