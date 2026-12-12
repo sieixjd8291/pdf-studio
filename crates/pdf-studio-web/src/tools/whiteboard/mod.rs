@@ -264,10 +264,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let uid = u.uid.clone();
-            let tombs = page_tombstones.get_value();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some((cloud_nb, mut cloud_tombs)) = load_cloud_notebook(&uid).await {
-                    for (k, v) in tombs {
+                    if !auth.user.try_get_untracked().flatten().is_some_and(|user| user.uid == uid) {
+                        return;
+                    }
+                    for (k, v) in page_tombstones.get_value() {
                         cloud_tombs
                             .entry(k)
                             .and_modify(|e| {
@@ -279,6 +281,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let _ = notebook.try_update(|local| {
                         let merged = merge_notebooks(local, &cloud_nb, &cloud_tombs);
+                        page_tombstones.set_value(cloud_tombs);
                         save_local_notebook(&merged);
                         *local = merged;
                     });
