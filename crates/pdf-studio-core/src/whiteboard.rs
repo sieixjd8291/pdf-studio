@@ -65,9 +65,9 @@ pub enum FontFamily {
 impl FontFamily {
     pub fn css_stack(self) -> &'static str {
         match self {
-            FontFamily::Hand => "'Virgil', 'Segoe Print', 'Comic Sans MS', cursive",
-            FontFamily::Sans => "Inter, system-ui, -apple-system, sans-serif",
-            FontFamily::Mono => "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+            FontFamily::Hand => "'Excalifont', 'Virgil', 'Segoe Print', 'Comic Sans MS', cursive",
+            FontFamily::Sans => "'Nunito', 'Assistant', Inter, system-ui, -apple-system, sans-serif",
+            FontFamily::Mono => "'Cascadia Code', 'Cascadia', 'Comic Shanns', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
         }
     }
 }
