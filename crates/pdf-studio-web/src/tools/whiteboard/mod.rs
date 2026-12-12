@@ -444,7 +444,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let history_version = RwSignal::new(0u64);
 
     let history_map = StoredValue::new(HashMap::<String, HistoryStack>::new());
-    let clipboard: Rc<RefCell<Vec<WhiteboardElement>>> = Rc::new(RefCell::new(Vec::new()));
+    let clipboard = RwSignal::new(Vec::<WhiteboardElement>::new());
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1348,7 +1348,6 @@ pub fn WhiteboardView() -> impl IntoView {
         let lck_kb = toggle_lock.clone();
         let push_kb = push_history;
         let persist_kb = persist_notebook.clone();
-        let clip_kb = clipboard.clone();
 
         if let Some(win) = web_sys::window() {
             let on_theme = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -1545,7 +1544,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| sel.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_kb.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                     del_kb();
@@ -1562,13 +1561,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| sel.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_kb.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                 }
                             }
                             "v" => {
-                                let items = clip_kb.borrow().clone();
+                                let items = clipboard.try_get_untracked().unwrap_or_default();
                                 if !items.is_empty() {
                                     ev.prevent_default();
                                     push_kb();
@@ -3802,7 +3801,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
-    let clip_for_ctx = clipboard.clone();
     let del_for_ctx = delete_selected.clone();
     let dup_for_ctx = duplicate_selected.clone();
     let grp_for_ctx = toggle_group.clone();
@@ -3965,7 +3963,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let sel = selected_ids.get();
                     let has_sel = !sel.is_empty();
                     let can_group = sel.len() >= 2;
-                    let has_clip = !clip_for_ctx.borrow().is_empty();
+                    let has_clip = clipboard.with(|items| !items.is_empty());
                     let has_copied_style = copied_style.get().is_some();
                     let (all_grouped, all_locked, has_text_sel) = notebook
                         .try_get_untracked()
@@ -3983,10 +3981,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         })
                         .unwrap_or((false, false, false));
 
-                    let clip_cut = clip_for_ctx.clone();
                     let del_cut = del_for_ctx.clone();
-                    let clip_copy = clip_for_ctx.clone();
-                    let clip_paste = clip_for_ctx.clone();
                     let persist_paste = persist_for_ctx.clone();
                     let persist_frame = persist_for_ctx.clone();
                     let persist_style = persist_for_ctx.clone();
@@ -4032,7 +4027,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| s.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_cut.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                     del_cut();
@@ -4057,7 +4052,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| s.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_copy.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                     let _ = context_menu.try_set(None);
@@ -4072,7 +4067,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 class="wb-menu-item"
                                 disabled=!has_clip
                                 on:click=move |_| {
-                                    let items = clip_paste.borrow().clone();
+                                    let items = clipboard.try_get_untracked().unwrap_or_default();
                                     if !items.is_empty() {
                                         push_history();
                                         let mut min_x = f64::INFINITY;
