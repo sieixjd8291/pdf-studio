@@ -7,7 +7,8 @@ Upgrade PDF Studio Whiteboard Mode (`rust-branch`, Pure Rust Leptos 0.7 CSR + Ca
 - [x] Task 3: Fix Mismatched Tool/Shape Icons (`Hand`, `Select`, `Rectangle`, `Diamond`, `Ellipse`) & Replace Stroke/Sloppiness/Edge Text Labels with SVG Icons in `crates/pdf-studio-web/src/icons.rs` and `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`
 - [x] Task 4a: Add notebook records, optional page links, serde defaults and tombstone-aware notebook LWW merge in core `whiteboard.rs`.
 - [x] Task 4b: Upgrade Hierarchy to `Folders -> Notebooks -> Pages` in `crates/pdf-studio-core/src/whiteboard.rs`, `sidebar.rs`, `export.rs`, `storage.rs`, `supabase.rs` with backwards-compatible serde defaults & LWW `merge_notebooks()`
-- [ ] Task 5: Add Google Drive Notebook & Folder Sync (OAuth + Drive REST v3) in `crates/pdf-studio-web/src/` (`supabase.rs`/`storage.rs`/`settings_modal.rs`/`Cargo.toml`)
+- [x] Task 5a: Reuse existing Supabase notebook/folder sync; serialize and coalesce per-account saves in `supabase.rs`. Google Drive deferred by user.
+- [ ] Task 5b: Verify existing VITE_SUPABASE configuration and authenticated storage round trip; check account isolation and failed uploads. Workspace inventory shows only redirect URL, not a linked Supabase integration. Then Task 6.
 - [ ] Task 6: Add Excalidraw Text Fonts (`Excalifont`/`Virgil`, `Nunito`/`Assistant`, `Cascadia`/`Comic Shanns` + `document.fonts` redraw) and Minimalist Fluid Motions (`crates/pdf-studio-xtask/src/resources/ui.rs`) + Final Verification (`cargo check` / `-D warnings`)
 
 ## Changes & Status
