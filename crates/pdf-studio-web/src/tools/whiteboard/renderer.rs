@@ -153,7 +153,7 @@ pub fn render_page_to_canvas(
             ctx.set_stroke_style_str("rgba(99, 102, 241, 0.85)");
             ctx.set_fill_style_str("rgba(99, 102, 241, 0.12)");
             ctx.set_line_width(1.6 * inv);
-            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.4 * inv);
+            set_stroke_dash(&ctx, StrokeStyle::Dashed, 1.4 * inv);
             for el in &ordered {
                 if !cands.contains(&el.id) {
                     continue;
