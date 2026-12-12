@@ -226,9 +226,9 @@ pub fn render_page_to_canvas(
                 let _ = ctx.rotate(target.angle);
                 let _ = ctx.translate(-cx, -cy);
             }
-            ctx.set_stroke_style_str("rgba(99, 102, 241, 0.72)");
-            ctx.set_fill_style_str("rgba(99, 102, 241, 0.08)");
-            ctx.set_line_width(3.0 * inv);
+            ctx.set_stroke_style_str("rgba(56, 189, 248, 0.85)");
+            ctx.set_fill_style_str("rgba(56, 189, 248, 0.07)");
+            ctx.set_line_width(2.0 * inv);
             set_stroke_dash(&ctx, StrokeStyle::Solid, 1.0);
             let rx = x1 - pad;
             let ry = y1 - pad;
@@ -1848,10 +1848,10 @@ fn draw_selection_chrome(
                     }
                     LinearHandle::Midpoint => {
                         ctx.begin_path();
-                        let _ = ctx.arc(hx, hy, 4.4 * inv, 0.0, std::f64::consts::TAU);
-                        ctx.set_fill_style_str("rgba(99, 102, 241, 0.16)");
+                        let _ = ctx.arc(hx, hy, 3.6 * inv, 0.0, std::f64::consts::TAU);
+                        ctx.set_fill_style_str("#a5b4fc");
                         ctx.set_stroke_style_str("#6366f1");
-                        ctx.set_line_width(1.35 * inv);
+                        ctx.set_line_width(1.2 * inv);
                         ctx.fill();
                         ctx.stroke();
                     }
