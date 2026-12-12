@@ -1147,13 +1147,6 @@ pub fn import_notebook_or_excalidraw_json(
                     ElementKind::Custom(custom)
                 } else {
                     match item.get("type").and_then(|v| v.as_str()).unwrap_or("rectangle") {
-                        "frame" => ElementKind::Frame {
-                            label: item
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Frame")
-                                .to_string(),
-                        },
                         "diamond" => ElementKind::Diamond,
                         "ellipse" => ElementKind::Ellipse,
                         "line" => ElementKind::Line {
