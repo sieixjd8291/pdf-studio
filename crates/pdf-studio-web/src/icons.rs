@@ -124,6 +124,16 @@ pub enum IconKind {
     RoughCartoon,
     EdgeSharp,
     EdgeRound,
+    MoreVertical,
+    Frame,
+    Lasso,
+    PaintBucket,
+    LaserPointer,
+    Map,
+    Menu,
+    Shapes,
+    CircleDot,
+    StickyNote,
 }
 
 #[component]
@@ -443,6 +453,36 @@ pub fn Icon(
         }
         IconKind::EdgeSharp => r#"<path d="M5 19V7h12"/>"#,
         IconKind::EdgeRound => r#"<path d="M5 19v-7a5 5 0 0 1 5-5h7"/>"#,
+        IconKind::MoreVertical => {
+            r#"<circle cx="12" cy="5" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/>"#
+        }
+        IconKind::Frame => {
+            r#"<line x1="22" x2="2" y1="6" y2="6"/><line x1="22" x2="2" y1="18" y2="18"/><line x1="6" x2="6" y1="2" y2="22"/><line x1="18" x2="18" y1="2" y2="22"/>"#
+        }
+        IconKind::Lasso => {
+            r#"<path d="M7 22a5 5 0 0 1-2-4"/><path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1"/><path d="M5 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/>"#
+        }
+        IconKind::PaintBucket => {
+            r#"<path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z"/><path d="m5 2 5 5"/><path d="M2 13h15"/><path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z"/>"#
+        }
+        IconKind::LaserPointer => {
+            r#"<path d="m4 20 11-11"/><path d="m14 7 3 3"/><path d="M18 3v2"/><path d="M21 6h-2"/><path d="m20.5 3.5-1.5 1.5"/>"#
+        }
+        IconKind::Map => {
+            r#"<path d="M14.106 5.553a2 2 0 0 0 1.788 0l3.659-1.83A1 1 0 0 1 21 4.619v12.764a1 1 0 0 1-.553.894l-4.553 2.277a2 2 0 0 1-1.788 0l-4.212-2.106a2 2 0 0 0-1.788 0l-3.659 1.83A1 1 0 0 1 3 19.381V6.618a1 1 0 0 1 .553-.894l4.553-2.277a2 2 0 0 1 1.788 0z"/><path d="M15 5.764v15"/><path d="M9 3.236v15"/>"#
+        }
+        IconKind::Menu => {
+            r#"<line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/>"#
+        }
+        IconKind::Shapes => {
+            r#"<path d="M8.3 10a.7.7 0 0 1-.626-1.079L11.4 3a.7.7 0 0 1 1.198-.043L16.3 8.9a.7.7 0 0 1-.572 1.1Z"/><rect x="3" y="14" width="7" height="7" rx="1"/><circle cx="17.5" cy="17.5" r="3.5"/>"#
+        }
+        IconKind::CircleDot => {
+            r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/>"#
+        }
+        IconKind::StickyNote => {
+            r#"<path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/>"#
+        }
     };
 
     view! {
