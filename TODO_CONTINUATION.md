@@ -8,8 +8,10 @@ Upgrade PDF Studio Whiteboard Mode (`rust-branch`, Pure Rust Leptos 0.7 CSR + Ca
 - [x] Task 4a: Add notebook records, optional page links, serde defaults and tombstone-aware notebook LWW merge in core `whiteboard.rs`.
 - [x] Task 4b: Upgrade Hierarchy to `Folders -> Notebooks -> Pages` in `crates/pdf-studio-core/src/whiteboard.rs`, `sidebar.rs`, `export.rs`, `storage.rs`, `supabase.rs` with backwards-compatible serde defaults & LWW `merge_notebooks()`
 - [x] Task 5a: Reuse existing Supabase notebook/folder sync; serialize and coalesce per-account saves in `supabase.rs`. Google Drive deferred by user.
-- [ ] Task 5b: Verify existing VITE_SUPABASE configuration and authenticated storage round trip; check account isolation and failed uploads. Workspace inventory shows only redirect URL, not a linked Supabase integration. Then Task 6.
-- [ ] Task 6: Add Excalidraw Text Fonts (`Excalifont`/`Virgil`, `Nunito`/`Assistant`, `Cascadia`/`Comic Shanns` + `document.fonts` redraw) and Minimalist Fluid Motions (`crates/pdf-studio-xtask/src/resources/ui.rs`) + Final Verification (`cargo check` / `-D warnings`)
+- [x] Task 5b configuration review: `supabase.rs` reads `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` at compile time or runtime. Neither listed in the workspace inventory; runtime injection not verified.
+- [ ] Task 5b live verification: authenticated storage round trip, account isolation and failed uploads pending access to configured Supabase runtime. Google Drive deferred.
+- [x] Task 6a: Added reduced-motion-aware button press feedback and sidebar row transitions in `crates/pdf-studio-xtask/src/resources/ui.rs`.
+- [ ] Task 6b: Add Excalidraw Text Fonts (`Excalifont`/`Virgil`, `Nunito`/`Assistant`, `Cascadia`/`Comic Shanns` + `document.fonts` redraw) and final verification (`cargo check` / `-D warnings`).
 
 ## Changes & Status
 - Completed Task 2 in `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`: cleared `selected_ids` on `DragAction::Create` start; on pointer-up, `Pencil` keeps active tool with empty selection (no bounding box), shapes select new element & switch to `Select` when `!tool_locked`, and stay on tool with empty selection when `tool_locked`.

@@ -5870,6 +5870,22 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 /* Floating top-left sidebar opener & active file pill */
 /* Responsive non-overlapping top overlay bar */
+@media (prefers-reduced-motion: no-preference) {
+  .wb-topbar button,
+  .wb-sidebar .wb-icon-btn,
+  .wb-tree-mini-btn {
+    transition: scale 130ms ease-out, background-color 130ms ease-out;
+  }
+  .wb-topbar button:enabled:active,
+  .wb-sidebar .wb-icon-btn:enabled:active,
+  .wb-tree-mini-btn:enabled:active {
+    scale: 0.95;
+    transition-duration: 65ms;
+  }
+  .wb-tree-row {
+    transition: background-color 140ms ease-out;
+  }
+}
 .wb-topbar {
   position: absolute;
   top: 10px;
