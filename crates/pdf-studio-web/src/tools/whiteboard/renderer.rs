@@ -8,8 +8,8 @@ use super::geometry::{
     LinearHandle,
 };
 use pdf_studio_core::whiteboard::{
-    ArrowRouting, Arrowhead, ElementKind, FillStyle, StrokeStyle, TextAlign, WhiteboardElement,
-    WhiteboardPage,
+    ArrowRouting, Arrowhead, ElementKind, FillStyle, FontFamily, StrokeStyle, TextAlign,
+    WhiteboardElement, WhiteboardPage,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,145 @@ thread_local! {
     static PDF_PAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
     static PDF_PAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(String, usize)>> =
         RefCell::new(std::collections::VecDeque::new());
+    static TEXT_MEASURE_CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
+}
+
+fn with_text_measure_ctx<R>(f: impl FnOnce(&CanvasRenderingContext2d) -> R) -> Option<R> {
+    TEXT_MEASURE_CTX.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let doc = web_sys::window()?.document()?;
+            let canvas = doc.create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok()?;
+            canvas.set_width(1);
+            canvas.set_height(1);
+            let ctx = canvas
+                .get_context("2d")
+                .ok()??
+                .dyn_into::<CanvasRenderingContext2d>()
+                .ok()?;
+            *opt = Some(ctx);
+        }
+        opt.as_ref().map(f)
+    })
+}
+
+/// Word-wraps `text` using exact Canvas 2D `measure_text` widths so rendered lines and
+/// measured bounding boxes match 1:1 with zero dead space or clipping.
+pub fn wrap_text_lines_with_ctx(
+    ctx: &CanvasRenderingContext2d,
+    text: &str,
+    max_width: f64,
+) -> Vec<String> {
+    let max_w = max_width.max(16.0);
+    let measure = |s: &str| -> f64 {
+        ctx.measure_text(s).map(|m| m.width()).unwrap_or(0.0)
+    };
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in raw_line.split_inclusive(' ') {
+            if !current.is_empty() {
+                let candidate = format!("{current}{word}");
+                if measure(candidate.trim_end()) > max_w {
+                    out.push(current.trim_end().to_string());
+                    current.clear();
+                }
+            }
+            if current.is_empty() && measure(word.trim_end()) > max_w {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    let mut next = chunk.clone();
+                    next.push(ch);
+                    if !chunk.is_empty() && measure(&next) > max_w {
+                        out.push(chunk);
+                        chunk = String::new();
+                    }
+                    chunk.push(ch);
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                }
+            } else {
+                current.push_str(word);
+            }
+        }
+        if !current.is_empty() {
+            out.push(current.trim_end().to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Measures the exact tight `(width, height)` in world pixels for a `Text` element
+/// using Canvas 2D `measure_text` and multi-line height (`line_count * font_size * 1.32`).
+pub fn measure_text_bounds(
+    text: &str,
+    font_size: f64,
+    font_family: FontFamily,
+    wrap_width: Option<f64>,
+) -> (f64, f64) {
+    let fs = font_size.max(8.0);
+    let line_h = fs * 1.32;
+    let measured = with_text_measure_ctx(|ctx| {
+        ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
+        let lines: Vec<String> = if let Some(w) = wrap_width {
+            wrap_text_lines_with_ctx(ctx, text, w.max(40.0))
+        } else {
+            text.split('\n').map(|s| s.to_string()).collect()
+        };
+        let mut max_line_w = 0.0f64;
+        for line in &lines {
+            let lw = ctx.measure_text(line).map(|m| m.width()).unwrap_or(0.0);
+            if lw > max_line_w {
+                max_line_w = lw;
+            }
+        }
+        let width = if let Some(w) = wrap_width {
+            w.max(40.0).max(max_line_w.ceil())
+        } else {
+            max_line_w.ceil().max((fs * 0.6).max(12.0))
+        };
+        let height = ((lines.len().max(1) as f64) * line_h).max(line_h);
+        (width, height)
+    });
+    measured.unwrap_or_else(|| {
+        let lines: Vec<String> = if let Some(w) = wrap_width {
+            super::geometry::wrap_text_lines(text, w.max(40.0), fs)
+        } else {
+            text.split('\n').map(|s| s.to_string()).collect()
+        };
+        let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
+        let width = if let Some(w) = wrap_width {
+            w.max(40.0)
+        } else {
+            ((max_chars as f64) * fs * 0.58).max(12.0)
+        };
+        let height = ((lines.len().max(1) as f64) * line_h).max(line_h);
+        (width, height)
+    })
+}
+
+/// Updates a `Text` element's `width` and `height` in place to tightly fit its measured text.
+pub fn sync_text_element_bounds(el: &mut WhiteboardElement) {
+    if let ElementKind::Text {
+        text,
+        font_size,
+        font_family,
+        wrap_width,
+        ..
+    } = &el.kind
+    {
+        let (w, h) = measure_text_bounds(text, *font_size, *font_family, *wrap_width);
+        el.width = w;
+        el.height = h;
+    }
 }
 
 const MAX_CACHED_PDF_PAGES: usize = 24;
@@ -648,6 +787,38 @@ pub fn render_active_stroke_to_overlay(
     ctx.restore();
 
     if let Some(cur) = brush_cursor {
+        draw_brush_cursor(&ctx, cur, is_dark);
+    }
+}
+
+/// Renders ONLY the hover brush/eraser/laser cursor onto the dedicated transparent
+/// overlay `<canvas>` in O(1) without touching or re-rendering the main scene canvas.
+pub fn render_cursor_to_overlay(
+    overlay_canvas: &HtmlCanvasElement,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if overlay_canvas.width() != target_w {
+        overlay_canvas.set_width(target_w);
+    }
+    if overlay_canvas.height() != target_h {
+        overlay_canvas.set_height(target_h);
+    }
+    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    if let Some(cur) = brush_cursor {
+        let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
         draw_brush_cursor(&ctx, cur, is_dark);
     }
 }
@@ -1382,7 +1553,7 @@ fn draw_element(
             };
             let line_h = fs * 1.32;
             let lines: Vec<String> = if let Some(w) = wrap_width {
-                super::geometry::wrap_text_lines(text, w.max(el.width).max(40.0), fs)
+                wrap_text_lines_with_ctx(ctx, text, w.max(el.width).max(40.0))
             } else {
                 text.split('\n').map(|s| s.to_string()).collect()
             };

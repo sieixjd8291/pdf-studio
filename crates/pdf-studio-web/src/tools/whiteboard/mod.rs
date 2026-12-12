@@ -27,7 +27,7 @@ use geometry::{
     hit_test_linear_handle, hit_test_page, is_straight_two_point_linear, normalize_element_bounds,
     rotate_point, screen_to_world, selection_bounds, snap_coord,
     try_recognize_drawn_shape, update_bound_arrows, world_to_screen,
-    wrap_text_lines, LinearHandle, ResizeHandle, SnapBindingCandidate,
+    LinearHandle, ResizeHandle, SnapBindingCandidate,
 };
 use history::HistoryStack;
 use leptos::prelude::*;
@@ -39,8 +39,8 @@ use pdf_studio_core::whiteboard::{
 };
 use renderer::{
     clear_overlay_canvas, preload_whiteboard_image, render_active_stroke_to_overlay,
-    render_minimap, render_page_to_canvas, render_single_element_overlay, BrushCursorOverlay,
-    LaserStyle, RenderOverlay, TrailPoint,
+    render_cursor_to_overlay, render_minimap, render_page_to_canvas, render_single_element_overlay,
+    sync_text_element_bounds, BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
 };
 use sidebar::NotebookSidebar;
 use std::cell::RefCell;
@@ -829,6 +829,83 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    // O(1) hover-cursor-only renderer onto the dedicated transparent overlay canvas.
+    // Never touches the main scene canvas so hovering never triggers full-scene redraws
+    // and never bakes a cursor dot into the main canvas before pointerdown.
+    let draw_hover_cursor_now = {
+        let active_fh_rc = active_freehand.clone();
+        let hover_rc = hover_cursor.clone();
+        move || {
+            if active_fh_rc.borrow().is_some() {
+                return;
+            }
+            let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
+                return;
+            };
+            let Some(main_canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = main_canvas.get_bounding_client_rect();
+            let css_w = rect.width().max(1.0);
+            let css_h = rect.height().max(1.0);
+            let dpr = web_sys::window()
+                .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                .unwrap_or(1.0);
+            let dark = is_dark.try_get_untracked().unwrap_or(false);
+            let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+            let cur_style = default_style.try_get_untracked().unwrap_or_default();
+            let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
+            let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
+            let cur_laser_color = laser_color
+                .try_get_untracked()
+                .unwrap_or_else(|| "#ef4444".to_string());
+            let is_space = space_down.try_get_untracked().unwrap_or(false);
+            let hover_pt = *hover_rc.borrow();
+            let _ = notebook.try_with_untracked(|nb| {
+                let zoom = nb.active_page().map(|p| p.camera.zoom).unwrap_or(1.0);
+                let brush_cursor = if !nb.view_mode && !is_space {
+                    hover_pt.and_then(|(hx, hy, is_stylus)| match cur_tool {
+                        WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                            screen_x: hx,
+                            screen_y: hy,
+                            radius_px: (cur_style.stroke_width * zoom * 0.5).clamp(2.0, 64.0),
+                            color: &cur_style.stroke_color,
+                            is_eraser: false,
+                            is_laser: false,
+                            is_stylus,
+                        }),
+                        WhiteboardTool::Eraser => Some(BrushCursorOverlay {
+                            screen_x: hx,
+                            screen_y: hy,
+                            radius_px: if cur_eraser_mode == EraserMode::Point {
+                                cur_eraser_rad
+                            } else {
+                                10.0
+                            },
+                            color: "#64748b",
+                            is_eraser: true,
+                            is_laser: false,
+                            is_stylus,
+                        }),
+                        WhiteboardTool::Laser => Some(BrushCursorOverlay {
+                            screen_x: hx,
+                            screen_y: hy,
+                            radius_px: 6.0,
+                            color: &cur_laser_color,
+                            is_eraser: false,
+                            is_laser: true,
+                            is_stylus,
+                        }),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                render_cursor_to_overlay(&overlay_canvas, css_w, css_h, dpr, brush_cursor, dark);
+            });
+        }
+    };
+
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
         let drag_rc = drag_state.clone();
@@ -1022,6 +1099,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             return;
                         }
             let crop_id = cropping_image_id.try_get_untracked().flatten();
+            let overlay_canvas_opt = overlay_canvas_ref.get_untracked();
             let overlay = RenderOverlay {
                 selected_ids: &sel,
                 marquee,
@@ -1031,7 +1109,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 laser_color: &cur_laser_color,
                 laser_style: cur_laser_style,
                 eraser_trail: &eraser_snap,
-                brush_cursor,
+                brush_cursor: if overlay_canvas_opt.is_some() {
+                    None
+                } else {
+                    brush_cursor
+                },
                 now_ms: now,
                 editing_text_id: edit_id.as_deref(),
                 cropping_image_id: crop_id.as_deref(),
@@ -1040,6 +1122,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             on_image_loaded: None,
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                        if let Some(ov) = overlay_canvas_opt {
+                            render_cursor_to_overlay(&ov, css_w, css_h, dpr, brush_cursor, dark);
+                        }
                         if minimap_open.try_get_untracked().unwrap_or(false) {
                             if let Some(mm_canvas) = minimap_ref.get_untracked() {
                                 let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
@@ -1630,31 +1715,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         page.elements.iter_mut().find(|e| e.id == ed.element_id)
                     {
                         match &mut el.kind {
-                            ElementKind::Text {
-                                text,
-                                font_size,
-                                wrap_width,
-                                ..
-                            } => {
+                            ElementKind::Text { text, .. } => {
                                 if trimmed.is_empty() {
                                     page.elements.retain(|e| e.id != ed.element_id);
                                 } else {
-                                    let fs = *font_size;
-                                    if let Some(w) = *wrap_width {
-                                        let lines = wrap_text_lines(&trimmed, w.max(60.0), fs);
-                                        el.width = w.max(60.0);
-                                        el.height = ((lines.len().max(1) as f64) * fs * 1.32).max(28.0);
-                                    } else {
-                                        let lines: Vec<&str> = trimmed.split('\n').collect();
-                                        let max_chars = lines
-                                            .iter()
-                                            .map(|l| l.chars().count())
-                                            .max()
-                                            .unwrap_or(1);
-                                        el.width = ((max_chars as f64) * fs * 0.62).max(60.0);
-                                        el.height = ((lines.len() as f64) * fs * 1.35).max(28.0);
-                                    }
                                     *text = trimmed;
+                                    sync_text_element_bounds(el);
                                     el.updated_at = now_ms();
                                 }
                             }
@@ -2214,6 +2280,54 @@ pub fn WhiteboardView() -> impl IntoView {
             });
             if let Some(nb) = updated_nb {
                 persist(&nb);
+            }
+        }
+    };
+
+    let slider_drag_pushed: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let preview_selected_elements = {
+        let push = push_history;
+        let pushed_flag = slider_drag_pushed.clone();
+        let redraw = schedule_redraw.clone();
+        move |mutator: Rc<dyn Fn(&mut WhiteboardElement)>| {
+            let sel = selected_ids.try_get_untracked().unwrap_or_default();
+            if sel.is_empty() {
+                redraw();
+                return;
+            }
+            if !pushed_flag.get() {
+                push();
+                pushed_flag.set(true);
+            }
+            notebook.update_untracked(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    let ts = now_ms();
+                    for el in &mut page.elements {
+                        if sel.contains(&el.id) && !el.locked {
+                            mutator(el);
+                            el.updated_at = ts;
+                        }
+                    }
+                    page.updated_at = ts;
+                    nb.updated_at = ts;
+                }
+            });
+            redraw();
+        }
+    };
+    let commit_slider_drag = {
+        let pushed_flag = slider_drag_pushed.clone();
+        let persist = persist_notebook.clone();
+        move || {
+            let was_pushed = pushed_flag.replace(false);
+            if was_pushed {
+                let mut updated_nb = None;
+                let _ = notebook.try_update(|nb| {
+                    updated_nb = Some(nb.clone());
+                });
+                if let Some(nb) = updated_nb {
+                    persist(&nb);
+                }
             }
         }
     };
@@ -2985,6 +3099,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let hover_rc = hover_cursor.clone();
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
+        let draw_hover_now = draw_hover_cursor_now.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
@@ -3003,7 +3118,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
                 ) && matches!(&*drag_rc.borrow(), DragAction::None)
                 {
-                    redraw();
+                    draw_hover_now();
                 }
             }
 
@@ -3504,7 +3619,40 @@ pub fn WhiteboardView() -> impl IntoView {
                                     *el = if active_crop_id.as_deref() == Some(orig.id.as_str()) {
                                         geometry::apply_crop_to_element(orig, handle, dx, dy)
                                     } else {
-                                        apply_resize_to_element(orig, handle, dx, dy, keep_aspect)
+                                        let mut resized =
+                                            apply_resize_to_element(orig, handle, dx, dy, keep_aspect);
+                                        if matches!(resized.kind, ElementKind::Text { .. }) {
+                                            let (ox1, oy1, ox2, oy2) = orig.bounds();
+                                            sync_text_element_bounds(&mut resized);
+                                            match handle {
+                                                ResizeHandle::Se => {
+                                                    resized.x = ox1;
+                                                    resized.y = oy1;
+                                                }
+                                                ResizeHandle::Sw => {
+                                                    resized.x = ox2 - resized.width;
+                                                    resized.y = oy1;
+                                                }
+                                                ResizeHandle::Ne => {
+                                                    resized.x = ox1;
+                                                    resized.y = oy2 - resized.height;
+                                                }
+                                                ResizeHandle::Nw => {
+                                                    resized.x = ox2 - resized.width;
+                                                    resized.y = oy2 - resized.height;
+                                                }
+                                                ResizeHandle::W => {
+                                                    resized.x = ox2 - resized.width;
+                                                    resized.y = oy1;
+                                                }
+                                                ResizeHandle::E => {
+                                                    resized.x = ox1;
+                                                    resized.y = oy1;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        resized
                                     };
                                     moved_ids.insert(orig.id.clone());
                                 }
@@ -3692,6 +3840,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
+        let draw_hover_up = draw_hover_cursor_now.clone();
         move |ev: web_sys::PointerEvent| {
             tracker_rc.borrow_mut().pointers.remove(&ev.pointer_id());
             *last_erase_rc.borrow_mut() = None;
@@ -3760,6 +3909,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if did_update {
                                 let _ = notebook.try_with_untracked(|nb| persist(nb));
                             }
+                            draw_hover_up();
                         } else {
                             let mut did_update = false;
                             let _ = notebook.try_update(|nb| {
@@ -4184,7 +4334,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 });
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
-                    140,
+                    180,
                 ) {
                     wheel_sync_timer.set_value(Some(handle));
                 }
@@ -4612,10 +4762,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:pointercancel=on_pointer_cancel
                     on:pointerleave={
                         let hover_rc = hover_cursor.clone();
-                        let redraw = schedule_redraw.clone();
+                        let draw_hover_now = draw_hover_cursor_now.clone();
                         move |_: web_sys::PointerEvent| {
                             *hover_rc.borrow_mut() = None;
-                            redraw();
+                            draw_hover_now();
                         }
                     }
                     on:contextmenu={
@@ -5006,7 +5156,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let _ = context_menu.try_set(None);
                                         }
                                     >
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg>
+                                        <Icon kind=IconKind::Coffee size=14 />
                                         <span>"Zen mode"</span>
                                         <span class="wb-menu-kbd">{if zen_now { "✓  Alt+Z" } else { "Alt+Z" }}</span>
                                     </button>
@@ -6551,7 +6701,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     }
                                                 }
                                             >
-                                                <Icon kind=IconKind::Maximize2 size=14 />
+                                                <Icon kind=IconKind::Coffee size=14 />
                                                 <span>"Zen mode"</span>
                                                 <span class="wb-menu-kbd">"Alt+Z"</span>
                                             </button>
@@ -6736,6 +6886,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         min="6"
                                         max="40"
                                         prop:value=move || format!("{}", eraser_radius.get().round() as i32)
+                                        on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                            ev.stop_propagation();
+                                        }
+                                        on:mousedown=move |ev: web_sys::MouseEvent| {
+                                            ev.stop_propagation();
+                                        }
                                         on:input=move |ev| {
                                             if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                                 let _ = eraser_radius.try_set(v.clamp(6.0, 40.0));
@@ -6798,7 +6954,8 @@ pub fn WhiteboardView() -> impl IntoView {
                 {move || show_properties.get().then(|| {
                     let upd_stroke = update_selected_elements.clone();
                     let upd_stroke_pick = update_selected_elements.clone();
-                    let upd_op = update_selected_elements.clone();
+                    let upd_op_preview = preview_selected_elements.clone();
+                    let upd_op_commit = commit_slider_drag.clone();
                     let update_background = update_selected_elements.clone();
                     let update_stroke = update_selected_elements.clone();
                     let update_pressure = update_selected_elements.clone();
@@ -6817,7 +6974,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let dup = duplicate_selected.clone();
                     let del = delete_selected.clone();
 
-                    let upd_sw_slider = update_selected_elements.clone();
+                    let upd_sw_slider = preview_selected_elements.clone();
+                    let upd_sw_commit = commit_slider_drag.clone();
                     let upd_sw_num = update_selected_elements.clone();
 
                     // Tool/selection-aware context for Excalidraw-parity properties panel
@@ -7211,6 +7369,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let show_stroke_style = has_shape || has_line || has_arrow;
                                 let u_sw = update_stroke.clone();
                                 let u_sw_slider = upd_sw_slider.clone();
+                                let u_sw_commit = upd_sw_commit.clone();
                                 let u_sw_num = upd_sw_num.clone();
                                 let u_ss = update_stroke.clone();
                                 show_width.then(move || view! {
@@ -7246,12 +7405,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 step="0.5"
                                                 aria-label="Custom brush width slider"
                                                 prop:value=move || format!("{:.1}", default_style.get().stroke_width.clamp(1.0, 32.0))
+                                                on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                                    ev.stop_propagation();
+                                                }
+                                                on:mousedown=move |ev: web_sys::MouseEvent| {
+                                                    ev.stop_propagation();
+                                                }
                                                 on:input=move |ev| {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         let _ = default_style.try_update(|s| s.stroke_width = w);
                                                         u_sw_slider(Rc::new(move |el| el.style.stroke_width = w));
                                                     }
+                                                }
+                                                on:change=move |_| {
+                                                    u_sw_commit();
                                                 }
                                             />
                                             <input
@@ -7474,12 +7642,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         on:click=move |_| {
                                                             let _ = default_font_size.try_set(fs);
                                                             u(Rc::new(move |el| {
+                                                                let mut is_text = false;
                                                                 match &mut el.kind {
-                                                                    ElementKind::Text { font_size, .. }
-                                                                    | ElementKind::StickyNote { font_size, .. } => {
+                                                                    ElementKind::Text { font_size, .. } => {
+                                                                        *font_size = fs;
+                                                                        is_text = true;
+                                                                    }
+                                                                    ElementKind::StickyNote { font_size, .. } => {
                                                                         *font_size = fs;
                                                                     }
                                                                     _ => {}
+                                                                }
+                                                                if is_text {
+                                                                    sync_text_element_bounds(el);
                                                                 }
                                                             }));
                                                         }
@@ -7497,12 +7672,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         on:click=move |_| {
                                                             let _ = default_font_family.try_set(ff);
                                                             u(Rc::new(move |el| {
+                                                                let mut is_text = false;
                                                                 match &mut el.kind {
-                                                                    ElementKind::Text { font_family, .. }
-                                                                    | ElementKind::StickyNote { font_family, .. } => {
+                                                                    ElementKind::Text { font_family, .. } => {
+                                                                        *font_family = ff;
+                                                                        is_text = true;
+                                                                    }
+                                                                    ElementKind::StickyNote { font_family, .. } => {
                                                                         *font_family = ff;
                                                                     }
                                                                     _ => {}
+                                                                }
+                                                                if is_text {
+                                                                    sync_text_element_bounds(el);
                                                                 }
                                                             }));
                                                         }
@@ -7558,12 +7740,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             on:click=move |_| {
                                                                 u1(Rc::new(|el| {
                                                                     let cur_w = el.width.max(180.0);
-                                                                    if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
+                                                                    if let ElementKind::Text { wrap_width, .. } = &mut el.kind {
                                                                         *wrap_width = Some(cur_w);
-                                                                        let lines = wrap_text_lines(text, cur_w, *font_size);
-                                                                        el.width = cur_w;
-                                                                        el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(28.0);
                                                                     }
+                                                                    sync_text_element_bounds(el);
                                                                 }));
                                                             }
                                                         >"Wrap"</button>
@@ -7573,13 +7753,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             title="Single-line / auto-width text"
                                                             on:click=move |_| {
                                                                 u2(Rc::new(|el| {
-                                                                    if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
+                                                                    if let ElementKind::Text { wrap_width, .. } = &mut el.kind {
                                                                         *wrap_width = None;
-                                                                        let lines: Vec<&str> = text.split('\n').collect();
-                                                                        let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-                                                                        el.width = ((max_chars as f64) * (*font_size) * 0.62).max(60.0);
-                                                                        el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.35).max(28.0);
                                                                     }
+                                                                    sync_text_element_bounds(el);
                                                                 }));
                                                             }
                                                         >"Auto"</button>
@@ -7985,12 +8162,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                     min="10"
                                     max="100"
                                     prop:value=move || format!("{}", (default_style.get().opacity * 100.0).round() as i32)
+                                    on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                        ev.stop_propagation();
+                                    }
+                                    on:mousedown=move |ev: web_sys::MouseEvent| {
+                                        ev.stop_propagation();
+                                    }
                                     on:input=move |ev| {
                                         if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                             let op = (v / 100.0).clamp(0.1, 1.0);
                                             let _ = default_style.try_update(|s| s.opacity = op);
-                                            upd_op(Rc::new(move |el| el.style.opacity = op));
+                                            upd_op_preview(Rc::new(move |el| el.style.opacity = op));
                                         }
+                                    }
+                                    on:change=move |_| {
+                                        upd_op_commit();
                                     }
                                 />
                             </div>
@@ -8491,7 +8677,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }
                                 >
-                                    <Icon kind=IconKind::Minimize2 size=13 />
+                                    <Icon kind=IconKind::Coffee size=13 />
                                     <span>"Exit Zen Mode"</span>
                                 </button>
                             })}

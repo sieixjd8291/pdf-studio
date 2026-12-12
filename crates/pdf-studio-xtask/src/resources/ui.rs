@@ -5910,10 +5910,13 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   right: 12px;
   z-index: 24;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  max-width: calc(100% - 24px);
   pointer-events: none;
+  contain: layout style;
 }
 .wb-top-left {
   grid-column: 1;
@@ -5921,7 +5924,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
   max-width: 100%;
   pointer-events: auto;
 }
@@ -5941,9 +5944,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 96%, transparent);
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(8px);
+  min-width: 0;
   max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   pointer-events: auto;
+}
+.wb-dock::-webkit-scrollbar {
+  display: none;
 }
 .wb-dock-sep {
   width: 1px;
@@ -6023,7 +6032,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   flex-wrap: nowrap;
   gap: 6px;
   margin-left: 0;
-  flex-shrink: 0;
+  min-width: 0;
   max-width: 100%;
   pointer-events: auto;
 }
@@ -6039,10 +6048,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   color: var(--ink);
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   box-shadow: var(--shadow-xs);
   backdrop-filter: blur(8px);
-  transition: background var(--t), border-color var(--t), color var(--t);
+  transition: transform 110ms ease-out, opacity 110ms ease-out, background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
 }
 .wb-pill-btn:hover {
   background: var(--muted);
