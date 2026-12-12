@@ -4328,7 +4328,6 @@ pub fn WhiteboardView() -> impl IntoView {
         (WhiteboardTool::Line, "Line", "6", "L or 6", IconKind::Minus),
         (WhiteboardTool::Pencil, "Draw (Freehand)", "7", "P or 7", IconKind::Pencil),
         (WhiteboardTool::Text, "Text", "8", "T or 8", IconKind::Type),
-        (WhiteboardTool::Image, "Insert image", "9", "9", IconKind::ImagePlus),
         (WhiteboardTool::Eraser, "Eraser", "0", "E or 0", IconKind::Eraser),
     ];
 
@@ -6151,11 +6150,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             title=format!("{label} ({shortcut_hint})")
                                             aria-label=format!("{label} ({shortcut_hint})")
                                             on:click=move |_| {
-                                                if t_click == WhiteboardTool::Image {
-                                                    if let Some(inp) = image_input_ref.get_untracked() {
-                                                        inp.click();
-                                                    }
-                                                } else if t_click == WhiteboardTool::Select {
+                                                if t_click == WhiteboardTool::Select {
                                                     let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
                                                     let next = if cur == WhiteboardTool::Select {
                                                         WhiteboardTool::Lasso
@@ -6194,6 +6189,30 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }).collect_view()}
                                 <div class="wb-dock-sep" />
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if active_tool.get() == WhiteboardTool::Image {
+                                            "wb-dock-btn active"
+                                        } else {
+                                            "wb-dock-btn"
+                                        }
+                                    }
+                                    title="Insert image (9)"
+                                    aria-label="Insert image (9)"
+                                    on:click=move |_| {
+                                        let _ = show_menu.try_set(false);
+                                        let _ = show_more_tools.try_set(false);
+                                        let _ = show_zoom_menu.try_set(false);
+                                        if let Some(inp) = image_input_ref.get_untracked() {
+                                            inp.click();
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::ImagePlus size=16 />
+                                    <span class="wb-dock-kbd">"9"</span>
+                                    <span class="wb-tooltip">"Insert image — 9"</span>
+                                </button>
                                 <div class="wb-more-wrap">
                                     <button
                                         type="button"
