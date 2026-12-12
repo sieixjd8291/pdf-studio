@@ -14,10 +14,5 @@ Fix 7 bugs and UX issues in Notebook / Whiteboard mode (`crates/pdf-studio-web/s
 - [ ] Task 7: Compact, accurately positioned inline text box (`TextEditState`) with snug dashed border and no resize/rotate handles while editing
 
 ## Changes & Status
-- Inspected `crates/pdf-studio-web/src/pdf_interop.rs` (has `open_raster_pdf_file_document`, `render_pdf_page_for_import`, `cleanup_pdf_document`) and `crates/pdf-studio-core/src/whiteboard.rs` (`ElementKind::PdfDocument` at line 254 currently stores `pages: Vec<String>` without `total_pages` or on-demand handle/cache).
-- Mapped all `PdfDocument` references:
-  - `crates/pdf-studio-core/src/whiteboard.rs`: lines 254, 926, 1302
-  - `crates/pdf-studio-web/src/tools/whiteboard/export.rs`: line 313
-  - `crates/pdf-studio-web/src/tools/whiteboard/renderer.rs`: line 1142
-  - `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`: lines 873, 933, 2226-2247, 6446-6605
-- Next turn: Read `crates/pdf-studio-web/src/tools/whiteboard/mod.rs` around lines 840-960 (PDF import) and lines 6435-6640 (PDF nav + Extract Pages UI) to implement Task 1a/1b cleanly.
+- Inspected `pdf_interop.rs`, `whiteboard.rs`, `export.rs`, `renderer.rs`, and `mod.rs` PDF import/nav/extract blocks.
+- Next turn: Add bounded `LIVE_PDF_HANDLES` + `PDF_PAGE_CACHE` helpers in `renderer.rs`, add `#[serde(default)] total_pages: usize` to `ElementKind::PdfDocument` (`whiteboard.rs` lines 254, 926, 1302), and wire on-demand PDF page loading + `< 1 / N >` nav in `mod.rs` (lines 835-948, 2226-2264).

@@ -18,6 +18,49 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
 thread_local! {
     static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
+    static LIVE_PDF_HANDLES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+    static PDF_PAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
+    static PDF_PAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(String, usize)>> =
+        RefCell::new(std::collections::VecDeque::new());
+}
+
+const MAX_CACHED_PDF_PAGES: usize = 24;
+
+#[allow(dead_code)]
+pub fn register_live_pdf_handle(element_id: &str, handle: u32) {
+    LIVE_PDF_HANDLES.with(|m| {
+        m.borrow_mut().insert(element_id.to_string(), handle);
+    });
+}
+
+#[allow(dead_code)]
+pub fn get_live_pdf_handle(element_id: &str) -> Option<u32> {
+    LIVE_PDF_HANDLES.with(|m| m.borrow().get(element_id).copied())
+}
+
+#[allow(dead_code)]
+pub fn cache_pdf_page_url(element_id: &str, page_idx: usize, data_url: String) {
+    let key = (element_id.to_string(), page_idx);
+    PDF_PAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let existed = map.contains_key(&key);
+        map.insert(key.clone(), data_url);
+        if !existed {
+            PDF_PAGE_CACHE_ORDER.with(|order| {
+                let mut q = order.borrow_mut();
+                q.push_back(key);
+                while q.len() > MAX_CACHED_PDF_PAGES {
+                    if let Some(evict) = q.pop_front() {
+                        map.remove(&evict);
+                    }
+                }
+            });
+        }
+    });
+}
+
+pub fn get_cached_pdf_page_url(element_id: &str, page_idx: usize) -> Option<String> {
+    PDF_PAGE_CACHE.with(|cache| cache.borrow().get(&(element_id.to_string(), page_idx)).cloned())
 }
 
 /// Fast O(1) cache key for large data URLs (avoids hashing megabytes of base64 every frame).
@@ -1195,8 +1238,11 @@ fn draw_element(
             // Rendered active PDF page body
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
-            if let Some(url) = pages.get(cur) {
-                if let Some(img) = get_or_load_cached_image(url) {
+            let active_url = get_cached_pdf_page_url(&el.id, cur)
+                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned())
+                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned());
+            if let Some(url) = active_url {
+                if let Some(img) = get_or_load_cached_image(&url) {
                     if img.complete() && img.natural_width() > 0 {
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, x1, body_y, w, body_h,
