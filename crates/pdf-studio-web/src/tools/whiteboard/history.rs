@@ -5,6 +5,7 @@
 //! every pen stroke or erase never clones multi-megabyte base64 strings.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use pdf_studio_core::whiteboard::{ElementKind, WhiteboardElement};
 
@@ -18,16 +19,23 @@ enum StoredBlob {
 
 #[derive(Debug, Clone, Default)]
 pub struct HistoryStack {
-    past: Vec<Vec<WhiteboardElement>>,
-    future: Vec<Vec<WhiteboardElement>>,
+    past: Vec<Vec<Rc<WhiteboardElement>>>,
+    future: Vec<Vec<Rc<WhiteboardElement>>>,
     blobs: HashMap<String, StoredBlob>,
+    /// Reusable stripped element cache keyed by (id, updated_at) so pushing a
+    /// snapshot after a pen stroke only clones newly modified elements in O(1).
+    cache: HashMap<(String, u64), Rc<WhiteboardElement>>,
 }
 
 impl HistoryStack {
-    fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<WhiteboardElement> {
-        elements
-            .iter()
-            .map(|el| match &el.kind {
+    fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Rc<WhiteboardElement>> {
+        let mut out = Vec::with_capacity(elements.len());
+        for el in elements {
+            if let Some(cached) = self.cache.get(&(el.id.clone(), el.updated_at)) {
+                out.push(Rc::clone(cached));
+                continue;
+            }
+            let stripped = match &el.kind {
                 ElementKind::Image {
                     data_url,
                     natural_width,
@@ -107,12 +115,21 @@ impl HistoryStack {
                     }
                 }
                 _ => el.clone(),
-            })
-            .collect()
+            };
+            let rc = Rc::new(stripped);
+            if self.cache.len() > 4096 {
+                self.cache.clear();
+            }
+            self.cache.insert((el.id.clone(), el.updated_at), Rc::clone(&rc));
+            out.push(rc);
+        }
+        out
     }
 
-    fn restore_blobs(&self, mut elements: Vec<WhiteboardElement>) -> Vec<WhiteboardElement> {
-        for el in &mut elements {
+    fn restore_blobs(&self, elements: Vec<Rc<WhiteboardElement>>) -> Vec<WhiteboardElement> {
+        let mut out = Vec::with_capacity(elements.len());
+        for rc in elements {
+            let mut el = (*rc).clone();
             match &mut el.kind {
                 ElementKind::Image { data_url, .. } if data_url.is_empty() => {
                     if let Some(StoredBlob::Image(saved)) = self.blobs.get(&el.id) {
@@ -126,8 +143,9 @@ impl HistoryStack {
                 }
                 _ => {}
             }
+            out.push(el);
         }
-        elements
+        out
     }
 
     pub fn push(&mut self, snapshot: &[WhiteboardElement]) {
@@ -165,5 +183,6 @@ impl HistoryStack {
         self.past.clear();
         self.future.clear();
         self.blobs.clear();
+        self.cache.clear();
     }
 }

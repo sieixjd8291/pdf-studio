@@ -489,6 +489,7 @@ pub fn render_page_to_canvas(
 
 /// Snapshots the current main canvas bitmap into a reusable offscreen `<canvas>`
 /// so active freehand drawing can blit existing elements in O(1) via `drawImage`.
+#[allow(dead_code)]
 pub fn snapshot_canvas_to_cache(
     src: &HtmlCanvasElement,
     cache: &mut Option<HtmlCanvasElement>,
@@ -530,6 +531,7 @@ pub fn snapshot_canvas_to_cache(
 
 /// Fast-path O(1) frame renderer for active freehand strokes: blits the cached
 /// scene bitmap and draws only the in-progress stroke + brush cursor.
+#[allow(dead_code)]
 pub fn render_active_stroke_over_cache(
     canvas: &HtmlCanvasElement,
     cache: &HtmlCanvasElement,
@@ -577,7 +579,9 @@ pub fn render_active_stroke_over_cache(
     true
 }
 
-/// Draws a single WhiteboardElement onto an already-rendered canvas (fallback when cache is absent).
+/// Draws a single WhiteboardElement onto an already-rendered canvas (using the exact
+/// same pixel-snapped camera transform as `render_page_to_canvas` so stamped strokes
+/// are pixel-identical to full-scene renders).
 pub fn render_single_element_overlay(
     canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -594,12 +598,72 @@ pub fn render_single_element_overlay(
     };
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
     ctx.save();
-    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
     draw_element(&ctx, active_el, is_dark, None, false);
     ctx.restore();
     if let Some(cur) = brush_cursor {
         draw_brush_cursor(&ctx, cur, is_dark);
+    }
+}
+
+/// Renders ONLY the in-progress freehand stroke + optional brush cursor onto a dedicated
+/// transparent overlay `<canvas>` — zero full-scene redraws and zero bitmap blits.
+pub fn render_active_stroke_to_overlay(
+    overlay_canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    active_el: &WhiteboardElement,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if overlay_canvas.width() != target_w {
+        overlay_canvas.set_width(target_w);
+    }
+    if overlay_canvas.height() != target_h {
+        overlay_canvas.set_height(target_h);
+    }
+    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.save();
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    draw_element(&ctx, active_el, is_dark, None, false);
+    ctx.restore();
+
+    if let Some(cur) = brush_cursor {
+        draw_brush_cursor(&ctx, cur, is_dark);
+    }
+}
+
+/// Clears the transparent active-stroke overlay `<canvas>`.
+pub fn clear_overlay_canvas(overlay_canvas: &HtmlCanvasElement) {
+    let w = overlay_canvas.width();
+    let h = overlay_canvas.height();
+    if w == 0 || h == 0 {
+        return;
+    }
+    if let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") {
+        if let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() {
+            let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            ctx.clear_rect(0.0, 0.0, w as f64, h as f64);
+        }
     }
 }
 
@@ -917,7 +981,8 @@ pub fn render_minimap(
     (min_x - ox / scale.max(1e-6), min_y - oy / scale.max(1e-6), scale)
 }
 
-/// Renders all elements of a page tightly into a standalone export canvas (for PNG/PDF).
+/// Renders all elements of a page (or a selected subset when `selected_ids` is `Some`
+/// and non-empty) tightly into a standalone export canvas (for PNG/PDF/clipboard).
 pub fn render_page_for_export(
     canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -925,25 +990,52 @@ pub fn render_page_for_export(
     scale: f64,
     padding: f64,
 ) -> (u32, u32) {
-    let (min_x, min_y, max_x, max_y) = if page.elements.is_empty() {
+    render_elements_for_export(canvas, page, None, is_dark, scale, padding)
+}
+
+pub fn render_elements_for_export(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    selected_ids: Option<&HashSet<String>>,
+    is_dark: bool,
+    scale: f64,
+    padding: f64,
+) -> (u32, u32) {
+    let subset: Vec<&WhiteboardElement> = match selected_ids {
+        Some(sel) if !sel.is_empty() => page
+            .elements
+            .iter()
+            .filter(|el| sel.contains(&el.id))
+            .collect(),
+        _ => page.elements.iter().collect(),
+    };
+    let is_selection = selected_ids.is_some_and(|s| !s.is_empty()) && !subset.is_empty();
+
+    let (min_x, min_y, max_x, max_y) = if subset.is_empty() {
         (0.0, 0.0, 1200.0, 800.0)
     } else {
         let mut x1 = f64::INFINITY;
         let mut y1 = f64::INFINITY;
         let mut x2 = f64::NEG_INFINITY;
         let mut y2 = f64::NEG_INFINITY;
-        for el in &page.elements {
-            let (a, b, c, d) = el.bounds();
-            x1 = x1.min(a);
-            y1 = y1.min(b);
-            x2 = x2.max(c);
-            y2 = y2.max(d);
+        for el in &subset {
+            let (a, b, c, d) = if el.angle.abs() <= 1e-4 {
+                el.bounds()
+            } else {
+                rotated_aabb(el)
+            };
+            let sw_pad = (el.style.stroke_width * 0.5).max(2.0);
+            x1 = x1.min(a - sw_pad);
+            y1 = y1.min(b - sw_pad);
+            x2 = x2.max(c + sw_pad);
+            y2 = y2.max(d + sw_pad);
         }
         (x1 - padding, y1 - padding, x2 + padding, y2 + padding)
     };
 
-    let content_w = (max_x - min_x).max(200.0);
-    let content_h = (max_y - min_y).max(200.0);
+    let min_dim = if is_selection { 16.0 } else { 200.0 };
+    let content_w = (max_x - min_x).max(min_dim);
+    let content_h = (max_y - min_y).max(min_dim);
     let max_dim = 6144.0_f64;
     let eff_scale = scale
         .min(max_dim / content_w)
@@ -971,7 +1063,7 @@ pub fn render_page_for_export(
             let _ = ctx.scale(eff_scale, eff_scale);
             let _ = ctx.translate(-min_x, -min_y);
 
-            let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
+            let mut ordered = subset;
             ordered.sort_by_key(|e| e.z_index);
             for el in ordered {
                 draw_element(&ctx, el, is_dark, None, false);
