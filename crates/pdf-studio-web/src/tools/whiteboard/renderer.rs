@@ -193,6 +193,12 @@ pub fn render_page_to_canvas(
     };
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    let _ = js_sys::Reflect::set(
+        ctx.as_ref(),
+        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
+        &wasm_bindgen::JsValue::from_str("high"),
+    );
 
     // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
     let bg = match (page.background_color.as_deref(), overlay.is_dark) {
@@ -213,15 +219,14 @@ pub fn render_page_to_canvas(
         draw_grid(&ctx, page, css_w, css_h, overlay.is_dark);
     }
 
-    // Apply camera world transform
+    // Apply device-pixel-snapped camera world transform to eliminate pan shimmer/jitter
     ctx.save();
-    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
 
-    let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
-    ordered.sort_by_key(|e| e.z_index);
-
-    // Viewport culling in world coordinates so thousands of PDFs/elements stay 60fps
+    // Viewport culling BEFORE sorting so thousands of offscreen elements stay 60fps
     let z = page.camera.zoom.max(0.05);
     let margin = 120.0 / z;
     let vis_x1 = -page.camera.x / z - margin;
@@ -229,15 +234,32 @@ pub fn render_page_to_canvas(
     let vis_x2 = (css_w - page.camera.x) / z + margin;
     let vis_y2 = (css_h - page.camera.y) / z + margin;
 
-    for el in &ordered {
+    let mut visible: Vec<&WhiteboardElement> = Vec::with_capacity(page.elements.len().min(256));
+    for el in &page.elements {
         let is_editing = overlay.editing_text_id == Some(el.id.as_str());
         if is_editing && matches!(el.kind, ElementKind::Text { .. }) {
             continue;
         }
-        let (ex1, ey1, ex2, ey2) = rotated_aabb(el);
+        let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+            el.bounds()
+        } else {
+            rotated_aabb(el)
+        };
         if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
             continue;
         }
+        if ((ex2 - ex1) * z) < 0.6
+            && ((ey2 - ey1) * z) < 0.6
+            && !overlay.selected_ids.contains(&el.id)
+        {
+            continue;
+        }
+        visible.push(el);
+    }
+    visible.sort_by_key(|e| e.z_index);
+
+    for el in &visible {
+        let is_editing = overlay.editing_text_id == Some(el.id.as_str());
         draw_element(
             &ctx,
             el,
@@ -253,13 +275,18 @@ pub fn render_page_to_canvas(
             overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(edit_id)
         });
         if !hide_for_text_edit {
-            draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+            let selected_els: Vec<&WhiteboardElement> = page
+                .elements
+                .iter()
+                .filter(|e| overlay.selected_ids.contains(&e.id))
+                .collect();
+            draw_selection_chrome(&ctx, &selected_els, overlay.selected_ids, page.camera.zoom);
         }
     }
 
     // Excalidraw-style element snap-binding highlight (when snapping arrow <-> element/text)
     if let Some(bind_id) = overlay.binding_highlight_id {
-        if let Some(target) = ordered.iter().find(|e| e.id == bind_id) {
+        if let Some(target) = page.elements.iter().find(|e| e.id == bind_id) {
             let inv = 1.0 / page.camera.zoom.max(0.2);
             let pad = 6.0 * inv;
             let (x1, y1, x2, y2) = target.bounds();

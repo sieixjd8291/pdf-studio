@@ -1062,9 +1062,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             let Ok(first_jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                 handle,
                                 1,
-                                1.15,
-                                960,
-                                0.76,
+                                2.0,
+                                1800,
+                                0.88,
                             )
                             .await
                             else {
@@ -2511,9 +2511,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                         if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                             handle,
                                             (next_pg + 1) as u32,
-                                            1.15,
-                                            960,
-                                            0.76,
+                                            2.0,
+                                            1800,
+                                            0.88,
                                         )
                                         .await
                                         {
@@ -5546,7 +5546,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let eid = id_prev.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                                handle, (target_pg + 1) as u32, 2.0, 1800, 0.88,
                                             ).await {
                                                 let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
                                                 let url = format!("data:image/jpeg;base64,{b64}");
@@ -5604,7 +5604,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let eid = id_next.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                                handle, (target_pg + 1) as u32, 2.0, 1800, 0.88,
                                             ).await {
                                                 let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
                                                 let url = format!("data:image/jpeg;base64,{b64}");

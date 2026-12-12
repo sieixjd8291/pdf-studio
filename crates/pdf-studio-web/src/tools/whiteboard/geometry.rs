@@ -346,12 +346,27 @@ pub fn hit_test_page<'a>(
     wx: f64,
     wy: f64,
 ) -> Option<&'a WhiteboardElement> {
-    let mut sorted: Vec<&WhiteboardElement> = page.elements.iter().collect();
-    sorted.sort_by_key(|e| e.z_index);
-    sorted
-        .into_iter()
-        .rev()
-        .find(|el| hit_test_element(el, wx, wy, page.camera.zoom))
+    let zoom = page.camera.zoom;
+    let pad = (14.0 / zoom.max(0.2)).max(14.0);
+    let mut best: Option<(i64, usize, &'a WhiteboardElement)> = None;
+    for (idx, el) in page.elements.iter().enumerate() {
+        if let Some((best_z, best_idx, _)) = best {
+            if el.z_index < best_z || (el.z_index == best_z && idx < best_idx) {
+                continue;
+            }
+        }
+        if el.angle.abs() <= 1e-4 {
+            let (x1, y1, x2, y2) = el.bounds();
+            let extra = pad + el.style.stroke_width * 0.5;
+            if wx < x1 - extra || wx > x2 + extra || wy < y1 - extra || wy > y2 + extra {
+                continue;
+            }
+        }
+        if hit_test_element(el, wx, wy, zoom) {
+            best = Some((el.z_index, idx, el));
+        }
+    }
+    best.map(|(_, _, el)| el)
 }
 
 pub fn selection_bounds(
