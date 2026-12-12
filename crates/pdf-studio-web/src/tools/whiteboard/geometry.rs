@@ -738,7 +738,6 @@ pub fn update_bound_arrows(elements: &mut [WhiteboardElement], moved_ids: &HashS
                 continue;
             }
             let last_idx = points.len() - 1;
-            let cur_start = (orig_x + points[0][0], orig_y + points[0][1]);
             let cur_end = (orig_x + points[last_idx][0], orig_y + points[last_idx][1]);
 
             if let Some(sb) = start_binding.as_ref() {

@@ -444,7 +444,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let history_version = RwSignal::new(0u64);
 
     let history_map = StoredValue::new(HashMap::<String, HistoryStack>::new());
-    let clipboard: Rc<RefCell<Vec<WhiteboardElement>>> = Rc::new(RefCell::new(Vec::new()));
+    let clipboard = RwSignal::new(Vec::<WhiteboardElement>::new());
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1348,7 +1348,6 @@ pub fn WhiteboardView() -> impl IntoView {
         let lck_kb = toggle_lock.clone();
         let push_kb = push_history;
         let persist_kb = persist_notebook.clone();
-        let clip_kb = clipboard.clone();
 
         if let Some(win) = web_sys::window() {
             let on_theme = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -1545,7 +1544,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| sel.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_kb.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                     del_kb();
@@ -1562,13 +1561,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| sel.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_kb.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                 }
                             }
                             "v" => {
-                                let items = clip_kb.borrow().clone();
+                                let items = clipboard.try_get_untracked().unwrap_or_default();
                                 if !items.is_empty() {
                                     ev.prevent_default();
                                     push_kb();
@@ -2226,7 +2225,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
                     // Direct canvas header click for interactive PdfDocument prev/next page navigation
                     if let ElementKind::PdfDocument { pages, current_page, .. } = &hit.kind {
-                        let (x1, y1, x2, y2) = hit.bounds();
+                        let (_, y1, x2, y2) = hit.bounds();
                         let header_h = 30.0_f64.min((y2 - y1) * 0.2);
                         if !pages.is_empty()
                             && raw_wy >= y1
@@ -3802,7 +3801,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
-    let clip_for_ctx = clipboard.clone();
     let del_for_ctx = delete_selected.clone();
     let dup_for_ctx = duplicate_selected.clone();
     let grp_for_ctx = toggle_group.clone();
@@ -3965,7 +3963,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let sel = selected_ids.get();
                     let has_sel = !sel.is_empty();
                     let can_group = sel.len() >= 2;
-                    let has_clip = !clip_for_ctx.borrow().is_empty();
+                    let has_clip = clipboard.with(|items| !items.is_empty());
                     let has_copied_style = copied_style.get().is_some();
                     let (all_grouped, all_locked, has_text_sel) = notebook
                         .try_get_untracked()
@@ -3983,10 +3981,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         })
                         .unwrap_or((false, false, false));
 
-                    let clip_cut = clip_for_ctx.clone();
                     let del_cut = del_for_ctx.clone();
-                    let clip_copy = clip_for_ctx.clone();
-                    let clip_paste = clip_for_ctx.clone();
                     let persist_paste = persist_for_ctx.clone();
                     let persist_frame = persist_for_ctx.clone();
                     let persist_style = persist_for_ctx.clone();
@@ -4032,7 +4027,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| s.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_cut.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                     del_cut();
@@ -4057,7 +4052,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 .filter(|e| s.contains(&e.id))
                                                 .cloned()
                                                 .collect();
-                                            *clip_copy.borrow_mut() = copied;
+                                            let _ = clipboard.try_set(copied);
                                         }
                                     }
                                     let _ = context_menu.try_set(None);
@@ -4072,7 +4067,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 class="wb-menu-item"
                                 disabled=!has_clip
                                 on:click=move |_| {
-                                    let items = clip_paste.borrow().clone();
+                                    let items = clipboard.try_get_untracked().unwrap_or_default();
                                     if !items.is_empty() {
                                         push_history();
                                         let mut min_x = f64::INFINITY;
@@ -5339,6 +5334,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     let upd_ff = update_selected_elements.clone();
                     let upd_align = update_selected_elements.clone();
                     let upd_wrap = update_selected_elements.clone();
+                    let update_background = update_selected_elements.clone();
+                    let update_stroke = update_selected_elements.clone();
+                    let update_shape = update_selected_elements.clone();
+                    let update_arrow = update_selected_elements.clone();
+                    let update_typography = update_selected_elements.clone();
                     let p_pdf_nav = persist_notebook.clone();
                     let p_pdf_ext = persist_notebook.clone();
                     let p_pdf_ext_all = persist_notebook.clone();
@@ -5549,9 +5549,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             {move || {
                                 let (has_pen, has_shape, _, _, _, has_sticky) = prop_ctx.get();
                                 let show_bg = has_pen || has_shape || has_sticky;
-                                let u_fill = upd_fill.clone();
-                                let u_fill_pick = upd_fill_pick.clone();
-                                let u_fill_style = upd_fill_style.clone();
+                                let u_fill = update_background.clone();
+                                let u_fill_pick = update_background.clone();
+                                let u_fill_style = update_background.clone();
                                 show_bg.then(move || {
                                     let u_fill_pop = u_fill.clone();
                                     let u_fill_pick_pop = u_fill_pick.clone();
@@ -5736,10 +5736,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let (has_pen, has_shape, has_line, has_arrow, _, _) = prop_ctx.get();
                                 let show_width = has_pen || has_shape || has_line || has_arrow;
                                 let show_stroke_style = has_shape || has_line || has_arrow;
-                                let u_sw = upd_sw.clone();
+                                let u_sw = update_stroke.clone();
                                 let u_sw_slider = upd_sw_slider.clone();
                                 let u_sw_num = upd_sw_num.clone();
-                                let u_ss = upd_ss.clone();
+                                let u_ss = update_stroke.clone();
                                 show_width.then(move || view! {
                                     <div class="wb-prop-group">
                                         <div class="wb-prop-label">
@@ -5850,8 +5850,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             {move || {
                                 let (_, has_shape, has_line, has_arrow, _, _) = prop_ctx.get();
                                 let show_slop = has_shape || has_line || has_arrow;
-                                let u_rough = upd_rough.clone();
-                                let u_round = upd_round.clone();
+                                let u_rough = update_shape.clone();
+                                let u_round = update_shape.clone();
                                 show_slop.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Sloppiness & Edges"</span>
@@ -5901,9 +5901,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Arrow Routing & Start/End Arrowheads (only for Arrow tool/selection)
                             {move || {
                                 let (_, _, _, has_arrow, _, _) = prop_ctx.get();
-                                let u_route = upd_route.clone();
-                                let u_sh = upd_sh.clone();
-                                let u_eh = upd_eh.clone();
+                                let u_route = update_arrow.clone();
+                                let u_sh = update_arrow.clone();
+                                let u_eh = update_arrow.clone();
                                 has_arrow.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Arrow routing & heads"</span>
@@ -5972,10 +5972,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             {move || {
                                 let (_, _, _, _, has_text, has_sticky) = prop_ctx.get();
                                 let show_typo = has_text || has_sticky;
-                                let u_fs = upd_fs.clone();
-                                let u_ff = upd_ff.clone();
-                                let u_align = upd_align.clone();
-                                let u_wrap_outer = upd_wrap.clone();
+                                let u_fs = update_typography.clone();
+                                let u_ff = update_typography.clone();
+                                let u_align = update_typography.clone();
+                                let u_wrap_outer = update_typography.clone();
                                 show_typo.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Typography"</span>
