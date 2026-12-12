@@ -998,17 +998,62 @@ pub fn apply_resize_to_element(
         } => {
             if matches!(
                 handle,
-                ResizeHandle::E
-                    | ResizeHandle::W
-                    | ResizeHandle::Ne
-                    | ResizeHandle::Nw
-                    | ResizeHandle::Se
-                    | ResizeHandle::Sw
+                ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
             ) {
-                let w = nw.max(60.0);
+                let orig_fs = (*font_size).max(8.0);
+                let scale_x = (nw / old_w).max(0.05);
+                let scale_y = (nh / old_h).max(0.05);
+                let scale = if (scale_x - 1.0).abs() >= (scale_y - 1.0).abs() {
+                    scale_x
+                } else {
+                    scale_y
+                };
+                let new_fs = (orig_fs * scale).clamp(8.0, 240.0);
+                let actual_scale = new_fs / orig_fs;
+                *font_size = new_fs;
+                if let Some(w) = wrap_width.as_mut() {
+                    *w = (*w * actual_scale).max(40.0);
+                }
+                let scaled_w = (old_w * actual_scale).max(12.0);
+                let scaled_h = (old_h * actual_scale).max(new_fs * 1.32);
+                match handle {
+                    ResizeHandle::Se => {
+                        el.x = ox1;
+                        el.y = oy1;
+                    }
+                    ResizeHandle::Sw => {
+                        el.x = ox2 - scaled_w;
+                        el.y = oy1;
+                    }
+                    ResizeHandle::Ne => {
+                        el.x = ox1;
+                        el.y = oy2 - scaled_h;
+                    }
+                    ResizeHandle::Nw => {
+                        el.x = ox2 - scaled_w;
+                        el.y = oy2 - scaled_h;
+                    }
+                    _ => {}
+                }
+                el.width = scaled_w;
+                el.height = scaled_h;
+            } else if matches!(handle, ResizeHandle::E | ResizeHandle::W) {
+                let w = nw.max(40.0);
                 *wrap_width = Some(w);
                 let lines = wrap_text_lines(text, w, *font_size);
-                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(nh);
+                el.width = w;
+                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(*font_size * 1.32);
+                if matches!(handle, ResizeHandle::W) {
+                    el.x = ox2 - w;
+                } else {
+                    el.x = ox1;
+                }
+                el.y = oy1;
+            } else {
+                el.x = ox1;
+                el.y = oy1;
+                el.width = old_w;
+                el.height = old_h;
             }
         }
         _ => {}
