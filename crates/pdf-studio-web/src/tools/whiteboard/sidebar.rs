@@ -1,6 +1,8 @@
 //! Whiteboard explorer: folders contain notebooks, notebooks contain pages.
+use crate::components::auth_modal::AuthMode;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{next_uid, now_ms};
+use crate::supabase::use_auth;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardNotebook, WhiteboardPage};
 use std::collections::{HashMap, HashSet};
@@ -130,7 +132,11 @@ pub fn NotebookSidebar(
     sidebar_open: RwSignal<bool>,
     page_tombstones: StoredValue<HashMap<String, u64>>,
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
+    cloud_status: RwSignal<&'static str>,
+    on_sync_now: Arc<dyn Fn() + Send + Sync>,
+    on_open_auth: Callback<AuthMode>,
 ) -> impl IntoView {
+    let auth = use_auth();
     let search = RwSignal::new(String::new());
     let show_drafts = RwSignal::new(false);
     let editing = RwSignal::new(None::<String>);
@@ -179,7 +185,7 @@ pub fn NotebookSidebar(
                     let num = nb.pages.iter().filter(|p| p.is_draft).count() + 1;
                     let mut page = WhiteboardPage::new(id.clone(), format!("Draft {num}"), ts);
                     page.is_draft = true;
-                    page.notebook_id = nb.notebooks.first().map(|b| b.id.clone());
+                    page.notebook_id = None;
                     nb.pages.push(page);
                     nb.active_page_id = Some(id);
                 }
@@ -254,7 +260,6 @@ pub fn NotebookSidebar(
                             }
                         }
                         Kind::Page => {
-                            if nb.pages.len() <= 1 { return; }
                             nb.pages.retain(|p| p.id != id);
                             if nb.active_page_id.as_ref() == Some(&id) {
                                 nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
@@ -410,71 +415,170 @@ pub fn NotebookSidebar(
                             Kind::Book => "Delete notebook and keep pages in Notes",
                             Kind::Page => "Delete page",
                         };
+                        let show_secondary_bar = active && !renaming && (kind == Kind::Page || options.len() > 1);
+                        let commit_save = commit;
+                        let commit_key = commit;
                         view! {
-                            <div class=if active { "wb-tree-row active" } else { "wb-tree-row" }
-                                style:padding-left=format!("{}px", 6 + depth * 12)>
-                                {(kind != Kind::Page).then(|| view! {
-                                    <button type="button" class="wb-tree-mini-btn" aria-label=if collapsed { "Expand" } else { "Collapse" }
-                                        aria-expanded=(!collapsed).to_string() on:click=toggle>
-                                        <Icon kind=if collapsed { IconKind::ChevronRight } else { IconKind::ChevronDown } size=12 />
-                                    </button>
-                                })}
-                                <Icon kind=icon size=13 />
-                                {if renaming {
-                                    view! {
-                                        <input class="wb-tree-input" aria-label="Rename" autofocus=true prop:value=move || draft.get()
-                                            on:input=move |ev| draft.set(event_target_value(&ev))
-                                            on:blur=move |_| commit()
-                                            on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                                if ev.is_composing() || ev.key_code() == 229 { return; }
-                                                match ev.key().as_str() {
-                                                    "Escape" => editing.set(None),
-                                                    "Enter" => commit(),
-                                                    _ => return,
-                                                }
-                                                ev.stop_propagation();
-                                            } />
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <button type="button" class="wb-tree-label" title=name.clone() on:click=open on:dblclick=double_click>{name.clone()}</button>
-                                        {(count > 0 || kind != Kind::Page).then(|| view! { <span class="wb-tree-count">{count}</span> })}
-                                        <div class="wb-tree-row-actions">
-                                            {if kind == Kind::Page {
-                                                view! {
-                                                    <button type="button" class="wb-tree-mini-btn" title="Move up" aria-label="Move up"
-                                                        on:click=move |_| dispatch.run(Action::Reorder(up.clone(), false))><Icon kind=IconKind::ChevronUp size=11 /></button>
-                                                    <button type="button" class="wb-tree-mini-btn" title="Move down" aria-label="Move down"
-                                                        on:click=move |_| dispatch.run(Action::Reorder(down.clone(), true))><Icon kind=IconKind::ChevronDown size=11 /></button>
-                                                }.into_any()
-                                            } else {
-                                                let child = if kind == Kind::Folder { Kind::Book } else { Kind::Page };
-                                                view! {
-                                                    <button type="button" class="wb-tree-mini-btn" title=add_title aria-label=add_title
-                                                        on:click=move |_| dispatch.run(Action::Add(child, Some(add_id.clone())))><Icon kind=IconKind::Plus size=11 /></button>
-                                                }.into_any()
-                                            }}
-                                            {(options.len() > 1).then(|| view! {
-                                                <select class="wb-tree-select" title=move_title aria-label=move_title
-                                                    on:change=move |ev| dispatch.run(Action::Move(kind, move_id.clone(), event_target_value(&ev)))>
-                                                    {options.into_iter().map(|(value, label)| {
-                                                        let current = parent.as_deref().unwrap_or_default() == value;
-                                                        view! { <option value=value selected=current>{label}</option> }
-                                                    }).collect_view()}
-                                                </select>
+                            <div
+                                class=if active { "wb-tree-row active" } else { "wb-tree-row" }
+                                style="display: flex; flex-direction: column; align-items: stretch; gap: 4px; height: auto; padding-top: 5px; padding-bottom: 5px;"
+                                style:padding-left=format!("{}px", 6 + depth * 12)
+                            >
+                                <div style="display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%;">
+                                    {(kind != Kind::Page).then(|| view! {
+                                        <button type="button" class="wb-tree-mini-btn" style="flex-shrink: 0;" aria-label=if collapsed { "Expand" } else { "Collapse" }
+                                            aria-expanded=(!collapsed).to_string() on:click=toggle>
+                                            <Icon kind=if collapsed { IconKind::ChevronRight } else { IconKind::ChevronDown } size=12 />
+                                        </button>
+                                    })}
+                                    <span style="display: inline-flex; flex-shrink: 0;">
+                                        <Icon kind=icon size=13 />
+                                    </span>
+                                    {if renaming {
+                                        view! {
+                                            <div style="display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0;">
+                                                <input
+                                                    class="wb-tree-input"
+                                                    aria-label="Rename item"
+                                                    autofocus=true
+                                                    style="flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 6px; font-size: 12.5px; border-radius: 5px;"
+                                                    prop:value=move || draft.get()
+                                                    on:input=move |ev| draft.set(event_target_value(&ev))
+                                                    on:blur=move |_| commit()
+                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                        if ev.is_composing() || ev.key_code() == 229 { return; }
+                                                        match ev.key().as_str() {
+                                                            "Escape" => editing.set(None),
+                                                            "Enter" => commit_key(),
+                                                            _ => return,
+                                                        }
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                    }
+                                                />
+                                                <button
+                                                    type="button"
+                                                    class="wb-tree-mini-btn"
+                                                    style="flex-shrink: 0;"
+                                                    title="Save name (Enter)"
+                                                    aria-label="Save name"
+                                                    on:mousedown=move |ev| ev.prevent_default()
+                                                    on:click=move |_| commit_save()
+                                                >
+                                                    <Icon kind=IconKind::Check size=12 />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="wb-tree-mini-btn"
+                                                    style="flex-shrink: 0;"
+                                                    title="Cancel rename (Esc)"
+                                                    aria-label="Cancel rename"
+                                                    on:mousedown=move |ev| ev.prevent_default()
+                                                    on:click=move |_| editing.set(None)
+                                                >
+                                                    <Icon kind=IconKind::X size=12 />
+                                                </button>
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="wb-tree-label"
+                                                style="flex: 1 1 auto; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
+                                                title=format!("{} (double-click to rename)", name)
+                                                on:click=open
+                                                on:dblclick=double_click
+                                            >
+                                                {name.clone()}
+                                            </button>
+                                            {(kind != Kind::Page).then(|| view! {
+                                                <span class="wb-tree-count" style="flex-shrink: 0;">{count}</span>
                                             })}
-                                            <button type="button" class="wb-tree-mini-btn" title="Rename" aria-label="Rename" on:click=rename><Icon kind=IconKind::Pencil size=11 /></button>
-                                            {(kind != Kind::Page || nb.pages.len() > 1).then(|| view! {
+                                            <div class="wb-tree-row-actions" style="flex-shrink: 0;">
+                                                {(kind != Kind::Page).then(|| {
+                                                    let child = if kind == Kind::Folder { Kind::Book } else { Kind::Page };
+                                                    view! {
+                                                        <button type="button" class="wb-tree-mini-btn" title=add_title aria-label=add_title
+                                                            on:click=move |_| dispatch.run(Action::Add(child, Some(add_id.clone())))><Icon kind=IconKind::Plus size=11 /></button>
+                                                    }
+                                                })}
+                                                <button type="button" class="wb-tree-mini-btn" title="Rename" aria-label="Rename" on:click=rename><Icon kind=IconKind::Pencil size=11 /></button>
                                                 <button type="button" class="wb-tree-mini-btn danger" title=delete_title aria-label=delete_title
                                                     on:click=move |_| dispatch.run(Action::Delete(kind, id.clone()))><Icon kind=IconKind::Trash2 size=11 /></button>
-                                            })}
-                                        </div>
-                                    }.into_any()
-                                }}
+                                            </div>
+                                        }.into_any()
+                                    }}
+                                </div>
+                                {show_secondary_bar.then(|| view! {
+                                    <div style="display: flex; align-items: center; gap: 4px; padding-left: 19px; padding-right: 4px;">
+                                        {(options.len() > 1).then(|| view! {
+                                            <select
+                                                class="wb-tree-select"
+                                                style="flex: 1 1 auto; min-width: 0; max-width: 100%; height: 22px; font-size: 11px;"
+                                                title=move_title
+                                                aria-label=move_title
+                                                on:change=move |ev| dispatch.run(Action::Move(kind, move_id.clone(), event_target_value(&ev)))
+                                            >
+                                                {options.into_iter().map(|(value, label)| {
+                                                    let current = parent.as_deref().unwrap_or_default() == value;
+                                                    view! { <option value=value selected=current>{label}</option> }
+                                                }).collect_view()}
+                                            </select>
+                                        })}
+                                        {(kind == Kind::Page).then(|| view! {
+                                            <button type="button" class="wb-tree-mini-btn" style="flex-shrink: 0;" title="Move up" aria-label="Move up"
+                                                on:click=move |_| dispatch.run(Action::Reorder(up.clone(), false))><Icon kind=IconKind::ChevronUp size=11 /></button>
+                                            <button type="button" class="wb-tree-mini-btn" style="flex-shrink: 0;" title="Move down" aria-label="Move down"
+                                                on:click=move |_| dispatch.run(Action::Reorder(down.clone(), true))><Icon kind=IconKind::ChevronDown size=11 /></button>
+                                        })}
+                                    </div>
+                                })}
                             </div>
                         }
                     }).collect_view().into_any()
                 })}
+            </div>
+            <div
+                class="wb-sidebar-foot"
+                style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-muted, var(--secondary)); flex-shrink: 0;"
+            >
+                {move || if auth.user.get().is_some() {
+                    let status = cloud_status.get();
+                    let label = match status {
+                        "syncing" => "Syncing…",
+                        "synced" => "Saved to Cloud",
+                        "error" => "Sync error · Retry",
+                        _ => "Sync Now",
+                    };
+                    let sync_fn = Arc::clone(&on_sync_now);
+                    view! {
+                        <button
+                            type="button"
+                            class="btn quiet btn-sm"
+                            style="padding: 2px 6px; font-size: 11px; height: auto; display: inline-flex; align-items: center; gap: 5px;"
+                            title="Sync whiteboard with Cloud now"
+                            on:click=move |_| sync_fn()
+                        >
+                            <Icon kind=IconKind::Cloud size=12 />
+                            <span>{label}</span>
+                        </button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <span>"Local Storage"</span>
+                        <button
+                            type="button"
+                            class="btn quiet btn-sm"
+                            style="padding: 2px 6px; font-size: 11px; height: auto; display: inline-flex; align-items: center; gap: 4px;"
+                            title="Sign in to sync notebooks to Cloud"
+                            on:click=move |_| on_open_auth.run(AuthMode::SignIn)
+                        >
+                            <Icon kind=IconKind::LogIn size=11 />
+                            <span>"Sign in"</span>
+                        </button>
+                    }.into_any()
+                }}
             </div>
         </aside>
     }
