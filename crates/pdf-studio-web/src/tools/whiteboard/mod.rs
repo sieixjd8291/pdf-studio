@@ -17,10 +17,10 @@ use export::{
     trigger_download_bytes, trigger_download_data_url,
 };
 use geometry::{
-    apply_resize_to_element, elements_in_lasso, elements_in_marquee, erase_freehand_points,
-    fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids, hit_test_handle,
-    hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds, snap_coord,
-    try_recognize_drawn_shape, world_to_screen, wrap_text_lines, ResizeHandle,
+    apply_resize_to_element, elements_in_lasso, elements_in_marquee, erase_freehand_along_sweep,
+    erase_freehand_points, fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids,
+    hit_test_handle, hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds,
+    snap_coord, try_recognize_drawn_shape, world_to_screen, wrap_text_lines, ResizeHandle,
 };
 use history::HistoryStack;
 use leptos::prelude::*;
@@ -30,7 +30,8 @@ use pdf_studio_core::whiteboard::{
     NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardPage, WhiteboardTool,
 };
 use renderer::{
-    preload_whiteboard_image, render_minimap, render_page_to_canvas, RenderOverlay, TrailPoint,
+    preload_whiteboard_image, render_minimap, render_page_to_canvas, BrushCursorOverlay,
+    LaserStyle, RenderOverlay, TrailPoint,
 };
 use sidebar::NotebookSidebar;
 use std::cell::RefCell;
@@ -121,19 +122,92 @@ struct TouchTracker {
     touch_moved: bool,
 }
 
-const STROKE_SWATCHES: [&str; 7] = [
-    "#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00", "#7048e8", "#0c8599",
+const STROKE_SWATCHES: [&str; 5] = [
+    "#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00",
 ];
 
-const FILL_SWATCHES: [&str; 7] = [
+const FILL_SWATCHES: [&str; 5] = [
     "transparent",
     "#ffc9c9",
     "#b2f2bb",
     "#a5d8ff",
     "#ffec99",
-    "#d0bfff",
-    "#e9ecef",
 ];
+
+/// Excalidraw-matching preset color families, each with 5 ordered shades (S1 lightest -> S5 darkest).
+const EXCALIDRAW_COLOR_FAMILIES: [(&str, [&str; 5]); 12] = [
+    ("Gray", ["#f8f9fa", "#e9ecef", "#ced4da", "#868e96", "#343a40"]),
+    ("Bronze", ["#f8f1ee", "#eaddd7", "#d2bab0", "#a18072", "#846358"]),
+    ("Red", ["#fff5f5", "#ffc9c9", "#ff8787", "#fa5252", "#e03131"]),
+    ("Pink", ["#fff0f6", "#fcc2d7", "#f783ac", "#e64980", "#c2255c"]),
+    ("Grape", ["#f8f0fc", "#eebefa", "#da77f2", "#be4bdb", "#9c36b5"]),
+    ("Violet", ["#f3f0ff", "#d0bfff", "#9775fa", "#7950f2", "#6741d9"]),
+    ("Blue", ["#e7f5ff", "#a5d8ff", "#4dabf7", "#228be6", "#1971c2"]),
+    ("Cyan", ["#e3fafc", "#99e9f2", "#3bc9db", "#15aabf", "#0c8599"]),
+    ("Teal", ["#e6fcf5", "#96f2d7", "#38d9a9", "#12b886", "#099268"]),
+    ("Green", ["#ebfbee", "#b2f2bb", "#69db7c", "#40c057", "#2f9e44"]),
+    ("Yellow", ["#fff9db", "#ffec99", "#ffd43b", "#fab005", "#f08c00"]),
+    ("Orange", ["#fff4e6", "#ffd8a8", "#ffa94d", "#fd7e14", "#e8590c"]),
+];
+
+/// Top 15 preset grid entries (5x3): name, default color (index 4 for stroke, index 1 for fill).
+const POPOVER_PRESETS: [(&str, &str, &str); 15] = [
+    ("Transparent", "transparent", "transparent"),
+    ("White", "#ffffff", "#ffffff"),
+    ("Black", "#1e1e1e", "#1e1e1e"),
+    ("Gray", "#343a40", "#e9ecef"),
+    ("Bronze", "#846358", "#eaddd7"),
+    ("Red", "#e03131", "#ffc9c9"),
+    ("Pink", "#c2255c", "#fcc2d7"),
+    ("Grape", "#9c36b5", "#eebefa"),
+    ("Violet", "#6741d9", "#d0bfff"),
+    ("Blue", "#1971c2", "#a5d8ff"),
+    ("Cyan", "#0c8599", "#99e9f2"),
+    ("Teal", "#099268", "#96f2d7"),
+    ("Green", "#2f9e44", "#b2f2bb"),
+    ("Yellow", "#f08c00", "#ffec99"),
+    ("Orange", "#e8590c", "#ffd8a8"),
+];
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let h = hex.trim().strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> String {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a.0 as f64 + (b.0 as f64 - a.0 as f64) * t).round().clamp(0.0, 255.0) as u8;
+    let g = (a.1 as f64 + (b.1 as f64 - a.1 as f64) * t).round().clamp(0.0, 255.0) as u8;
+    let bl = (a.2 as f64 + (b.2 as f64 - a.2 as f64) * t).round().clamp(0.0, 255.0) as u8;
+    format!("#{r:02x}{g:02x}{bl:02x}")
+}
+
+/// Automatically returns 5 ordered shades (S1..S5) for any preset or custom hex color.
+fn shades_for_color(color: &str) -> [String; 5] {
+    let norm = color.trim().to_ascii_lowercase();
+    for (_, shades) in EXCALIDRAW_COLOR_FAMILIES {
+        if shades.iter().any(|s| *s == norm) {
+            return shades.map(|s| s.to_string());
+        }
+    }
+    if let Some(rgb) = parse_hex_rgb(&norm) {
+        [
+            mix_rgb(rgb, (255, 255, 255), 0.72),
+            mix_rgb(rgb, (255, 255, 255), 0.38),
+            format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2),
+            mix_rgb(rgb, (0, 0, 0), 0.22),
+            mix_rgb(rgb, (0, 0, 0), 0.46),
+        ]
+    } else {
+        EXCALIDRAW_COLOR_FAMILIES[0].1.map(|s| s.to_string())
+    }
+}
 
 const CANVAS_BG_SWATCHES: [(&str, Option<&str>); 7] = [
     ("Theme default", None),
@@ -247,11 +321,14 @@ pub fn WhiteboardView() -> impl IntoView {
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
-    let draw_to_shape = RwSignal::new(true);
+    let open_color_popover = RwSignal::new(Option::<&'static str>::None);
+    let draw_to_shape = RwSignal::new(false);
     let pen_mode = RwSignal::new(false);
     let pressure_enabled = RwSignal::new(true);
     let eraser_mode = RwSignal::new(EraserMode::Stroke);
     let eraser_radius = RwSignal::new(14.0f64);
+    let laser_color = RwSignal::new("#ef4444".to_string());
+    let laser_style = RwSignal::new(LaserStyle::Beam);
     let minimap_open = RwSignal::new(false);
     let drop_active = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
@@ -283,7 +360,10 @@ pub fn WhiteboardView() -> impl IntoView {
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
+    let laser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
     let eraser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
+    let last_erase_world: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
+    let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
@@ -346,6 +426,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let laser_rc = laser_trail.clone();
         let eraser_rc = eraser_trail.clone();
+        let hover_rc = hover_cursor.clone();
         let mm_tf = minimap_transform.clone();
         move || {
             if *raf_flag.borrow() {
@@ -356,6 +437,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let drag_inner = drag_rc.clone();
             let laser_inner = laser_rc.clone();
             let eraser_inner = eraser_rc.clone();
+            let hover_inner = hover_rc.clone();
             let mm_tf_inner = mm_tf.clone();
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once(move || {
@@ -386,10 +468,62 @@ pub fn WhiteboardView() -> impl IntoView {
                         .flatten()
                         .map(|e| e.element_id);
                     let now = now_ms() as f64;
-                    laser_inner.borrow_mut().retain(|p| now - p.t < 1050.0);
+                    let cur_laser_style = laser_style.try_get_untracked().unwrap_or(LaserStyle::Beam);
+                    let cur_laser_color = laser_color
+                        .try_get_untracked()
+                        .unwrap_or_else(|| "#ef4444".to_string());
+                    let laser_ttl = match cur_laser_style {
+                        LaserStyle::Dot => 200.0,
+                        LaserStyle::Beam => 900.0,
+                        LaserStyle::Trail => 1650.0,
+                    };
+                    laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
                     eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
                     let laser_snap = laser_inner.borrow().clone();
                     let eraser_snap = eraser_inner.borrow().clone();
+                    let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+                    let cur_style = default_style.try_get_untracked().unwrap_or_default();
+                    let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
+                    let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
+                    let is_space = space_down.try_get_untracked().unwrap_or(false);
+                    let brush_cursor = if !nb.view_mode && !is_space {
+                        hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
+                            WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                                screen_x: hx,
+                                screen_y: hy,
+                                radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5).max(3.0),
+                                color: &cur_style.stroke_color,
+                                is_eraser: false,
+                                is_laser: false,
+                                is_stylus,
+                            }),
+                            WhiteboardTool::Eraser => Some(BrushCursorOverlay {
+                                screen_x: hx,
+                                screen_y: hy,
+                                radius_px: if cur_eraser_mode == EraserMode::Point {
+                                    cur_eraser_rad
+                                } else {
+                                    10.0
+                                },
+                                color: "#64748b",
+                                is_eraser: true,
+                                is_laser: false,
+                                is_stylus,
+                            }),
+                            WhiteboardTool::Laser => Some(BrushCursorOverlay {
+                                screen_x: hx,
+                                screen_y: hy,
+                                radius_px: 6.0,
+                                color: &cur_laser_color,
+                                is_eraser: false,
+                                is_laser: true,
+                                is_stylus,
+                            }),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
                     let (marquee, lasso_snap, lasso_cands) = match &*drag_inner.borrow() {
                         DragAction::Marquee {
                             start_wx,
@@ -422,7 +556,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         lasso_points: lasso_snap.as_deref(),
                         lasso_candidates: lasso_cands.as_ref(),
                         laser_trail: &laser_snap,
+                        laser_color: &cur_laser_color,
+                        laser_style: cur_laser_style,
                         eraser_trail: &eraser_snap,
+                        brush_cursor,
                         now_ms: now,
                         editing_text_id: edit_id.as_deref(),
                         is_dark: dark,
@@ -1503,7 +1640,9 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
         let laser_rc = laser_trail.clone();
+        let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
+        let last_erase_rc = last_erase_world.clone();
         let redraw = schedule_redraw.clone();
         let persist = persist_notebook.clone();
         let push = push_history;
@@ -1512,6 +1651,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = show_menu.try_set(false);
             let _ = show_more_tools.try_set(false);
             let _ = show_zoom_menu.try_set(false);
+            let _ = open_color_popover.try_set(None);
             if editing_text.try_get_untracked().flatten().is_some() {
                 commit_txt();
             }
@@ -1620,10 +1760,16 @@ pub fn WhiteboardView() -> impl IntoView {
             }
 
             if tool == WhiteboardTool::Laser {
+                let sid = {
+                    let mut s = laser_sid_rc.borrow_mut();
+                    *s = s.wrapping_add(1);
+                    *s
+                };
                 laser_rc.borrow_mut().push(TrailPoint {
                     x: raw_wx,
                     y: raw_wy,
                     t: ts as f64,
+                    stroke_id: sid,
                 });
                 *drag_rc.borrow_mut() = DragAction::Laser;
                 redraw();
@@ -1690,7 +1836,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     x: raw_wx,
                     y: raw_wy,
                     t: ts as f64,
+                    stroke_id: 0,
                 });
+                *last_erase_rc.borrow_mut() = Some((raw_wx, raw_wy));
                 let emode = eraser_mode.try_get_untracked().unwrap_or_default();
                 let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
                 let _ = notebook.try_update(|nb_mut| {
@@ -2033,7 +2181,10 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
         let laser_rc = laser_trail.clone();
+        let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
+        let last_erase_rc = last_erase_world.clone();
+        let hover_rc = hover_cursor.clone();
         let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
@@ -2043,6 +2194,19 @@ pub fn WhiteboardView() -> impl IntoView {
             let sx = ev.client_x() as f64 - rect.left();
             let sy = ev.client_y() as f64 - rect.top();
             let ptype = ev.pointer_type();
+
+            // Track live hover cursor (mouse & stylus proximity hover) for circular brush/eraser/laser indicator
+            let is_stylus = ptype == "pen";
+            if ptype != "touch" {
+                *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
+                if matches!(
+                    active_tool.try_get_untracked().unwrap_or_default(),
+                    WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                ) && matches!(&*drag_rc.borrow(), DragAction::None)
+                {
+                    redraw();
+                }
+            }
 
             // Update tracked pointer coordinates for pinch-zoom & touch long-press pan
             let mut long_press_pan = false;
@@ -2349,10 +2513,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         if let Some(p) = nb.active_page() {
                             let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                             let t_now = now_ms() as f64;
+                            let sid = *laser_sid_rc.borrow();
                             let mut tr = laser_rc.borrow_mut();
                             for (ssx, ssy, _) in samples {
                                 let (wx, wy) = screen_to_world(&p.camera, ssx, ssy);
-                                tr.push(TrailPoint { x: wx, y: wy, t: t_now });
+                                if let Some(last) = tr.last() {
+                                    if last.stroke_id == sid && (wx - last.x).hypot(wy - last.y) < 1.2 {
+                                        continue;
+                                    }
+                                }
+                                tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: sid });
                             }
                             drop(tr);
                             redraw();
@@ -2364,18 +2534,35 @@ pub fn WhiteboardView() -> impl IntoView {
                     let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                     let t_now = now_ms() as f64;
+                    let cam_opt = notebook
+                        .try_get_untracked()
+                        .and_then(|nb| nb.active_page().map(|p| p.camera.clone()));
+                    let Some(cam) = cam_opt else {
+                        return;
+                    };
+
+                    // Build continuous world-space sweep polyline starting from previous frame's point
+                    let mut sweep: Vec<(f64, f64)> = Vec::with_capacity(samples.len() + 1);
+                    if let Some(prev) = *last_erase_rc.borrow() {
+                        sweep.push(prev);
+                    }
+                    {
+                        let mut tr = eraser_rc.borrow_mut();
+                        for (ssx, ssy, _) in &samples {
+                            let (wx, wy) = screen_to_world(&cam, *ssx, *ssy);
+                            sweep.push((wx, wy));
+                            tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: 0 });
+                        }
+                    }
+                    if let Some(&last_pt) = sweep.last() {
+                        *last_erase_rc.borrow_mut() = Some(last_pt);
+                    }
+
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
-                            let mut tr = eraser_rc.borrow_mut();
-                            for (ssx, ssy, _) in &samples {
-                                let (wx, wy) = screen_to_world(&p.camera, *ssx, *ssy);
-                                tr.push(TrailPoint { x: wx, y: wy, t: t_now });
-                            }
-                            drop(tr);
                             match emode {
                                 EraserMode::Stroke => {
-                                    for (ssx, ssy, _) in &samples {
-                                        let (raw_wx, raw_wy) = screen_to_world(&p.camera, *ssx, *ssy);
+                                    for &(raw_wx, raw_wy) in &sweep {
                                         if let Some(hid) = hit_test_page(p, raw_wx, raw_wy)
                                             .filter(|e| !e.locked)
                                             .map(|e| e.id.clone())
@@ -2386,24 +2573,24 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                                 EraserMode::Point => {
                                     let r = eradius / p.camera.zoom.max(0.25);
-                                    for (ssx, ssy, _) in &samples {
-                                        let (raw_wx, raw_wy) = screen_to_world(&p.camera, *ssx, *ssy);
-                                        let mut next_els = Vec::with_capacity(p.elements.len());
-                                        for el in p.elements.drain(..) {
-                                            if !el.locked {
-                                                if let Some(pieces) = erase_freehand_points(
-                                                    &el,
-                                                    raw_wx,
-                                                    raw_wy,
-                                                    r,
-                                                    &mut || next_uid("fh"),
-                                                ) {
-                                                    next_els.extend(pieces);
-                                                    continue;
-                                                }
+                                    let mut any_changed = false;
+                                    let mut next_els = Vec::with_capacity(p.elements.len());
+                                    for el in &p.elements {
+                                        if !el.locked {
+                                            if let Some(pieces) = erase_freehand_along_sweep(
+                                                el,
+                                                &sweep,
+                                                r,
+                                                &mut || next_uid("fh"),
+                                            ) {
+                                                any_changed = true;
+                                                next_els.extend(pieces);
+                                                continue;
                                             }
-                                            next_els.push(el);
                                         }
+                                        next_els.push(el.clone());
+                                    }
+                                    if any_changed {
                                         p.elements = next_els;
                                     }
                                 }
@@ -2421,10 +2608,12 @@ pub fn WhiteboardView() -> impl IntoView {
     let finish_pointer = {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
+        let last_erase_rc = last_erase_world.clone();
         let persist = persist_notebook.clone();
         let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             tracker_rc.borrow_mut().pointers.remove(&ev.pointer_id());
+            *last_erase_rc.borrow_mut() = None;
             let action = drag_rc.borrow().clone();
             *drag_rc.borrow_mut() = DragAction::None;
             if let Some(canvas) = canvas_ref.get_untracked() {
@@ -2434,7 +2623,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 DragAction::Create { element_id, .. } => {
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
                     let convert_shape = curr_tool == WhiteboardTool::Pencil
-                        && draw_to_shape.try_get_untracked().unwrap_or(true);
+                                && draw_to_shape.try_get_untracked().unwrap_or(false);
                     let mut updated_nb = None;
                     let mut open_editor: Option<TextEditState> = None;
                     let dark_now = is_dark.try_get_untracked().unwrap_or(false);
@@ -2936,6 +3125,11 @@ pub fn WhiteboardView() -> impl IntoView {
             "default"
         } else if active_tool.get() == WhiteboardTool::Text {
             "text"
+        } else if matches!(
+            active_tool.get(),
+            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+        ) {
+            "none"
         } else {
             "crosshair"
         }
@@ -3127,6 +3321,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:pointermove=on_pointer_move
                     on:pointerup=on_pointer_up
                     on:pointercancel=on_pointer_cancel
+                    on:pointerleave={
+                        let hover_rc = hover_cursor.clone();
+                        let redraw = schedule_redraw.clone();
+                        move |_: web_sys::PointerEvent| {
+                            *hover_rc.borrow_mut() = None;
+                            redraw();
+                        }
+                    }
                     on:contextmenu=move |ev: web_sys::MouseEvent| ev.prevent_default()
                     on:dblclick=on_dblclick
                     on:wheel=on_wheel
@@ -3367,7 +3569,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     let _ = draw_to_shape.try_update(|v| *v = !*v);
                                                 }
                                             >
-                                                <Icon kind=IconKind::WandSparkles size=14 />
+                                                <Icon kind=IconKind::Shapes size=14 />
                                                 <span>"Draw-to-shape"</span>
                                                 <span class="wb-menu-kbd">{move || if draw_to_shape.get() { "On" } else { "Off" }}</span>
                                             </button>
@@ -3720,6 +3922,52 @@ pub fn WhiteboardView() -> impl IntoView {
                     })
                 }}
 
+                // Laser Pointer Context Bar (Color & Type selector)
+                {move || {
+                    let nb = notebook.get();
+                    (!nb.view_mode && active_tool.get() == WhiteboardTool::Laser).then(|| view! {
+                        <div class="wb-eraser-bar" role="toolbar" aria-label="Laser pointer options">
+                            {["#ef4444", "#3b82f6", "#22c55e", "#f97316", "#a855f7"].into_iter().map(|c| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=move || if laser_color.get().eq_ignore_ascii_case(c) { "wb-swatch active" } else { "wb-swatch" }
+                                        style:background-color=c
+                                        title=format!("Laser color {c}")
+                                        on:click=move |_| {
+                                            let _ = laser_color.try_set(c.to_string());
+                                        }
+                                    />
+                                }
+                            }).collect_view()}
+                            <input
+                                type="color"
+                                class="wb-color-picker"
+                                title="Custom laser color"
+                                prop:value=move || laser_color.get()
+                                on:input=move |ev| {
+                                    let _ = laser_color.try_set(event_target_value(&ev));
+                                }
+                            />
+                            <div class="wb-swatch-sep" aria-hidden="true" />
+                            {[(LaserStyle::Beam, "Beam"), (LaserStyle::Dot, "Dot"), (LaserStyle::Trail, "Trail")].into_iter().map(|(st, lbl)| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=move || if laser_style.get() == st { "wb-eraser-btn active" } else { "wb-eraser-btn" }
+                                        title=format!("Laser style: {lbl}")
+                                        on:click=move |_| {
+                                            let _ = laser_style.try_set(st);
+                                        }
+                                    >
+                                        <span>{lbl}</span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    })
+                }}
+
                 // Left Floating Excalidraw-Parity Properties Panel
                 {move || show_properties.get().then(|| {
                     let upd_stroke = update_selected_elements.clone();
@@ -3820,19 +4068,129 @@ pub fn WhiteboardView() -> impl IntoView {
                                             />
                                         }
                                     }).collect_view()}
-                                    <input
-                                        type="color"
-                                        class="wb-color-picker"
-                                        title="Custom stroke color"
-                                        prop:value=move || default_style.get().stroke_color
-                                        on:input=move |ev| {
-                                            let c = event_target_value(&ev);
-                                            let c2 = c.clone();
-                                            let _ = default_style.try_update(|s| s.stroke_color = c.clone());
-                                            upd_stroke_pick(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                                    <div class="wb-swatch-sep" aria-hidden="true" />
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            let open = open_color_popover.get() == Some("stroke");
+                                            let is_tr = default_style.get().stroke_color == "transparent";
+                                            match (open, is_tr) {
+                                                (true, true) => "wb-color-trigger transparent open",
+                                                (true, false) => "wb-color-trigger open",
+                                                (false, true) => "wb-color-trigger transparent",
+                                                (false, false) => "wb-color-trigger",
+                                            }
+                                        }
+                                        style:background-color=move || {
+                                            let c = default_style.get().stroke_color;
+                                            if c == "transparent" { String::new() } else { c }
+                                        }
+                                        title="Open stroke color presets, shades & custom wheel"
+                                        aria-label="Open stroke color picker"
+                                        on:click=move |_| {
+                                            let _ = open_color_popover.try_update(|v| {
+                                                *v = if *v == Some("stroke") { None } else { Some("stroke") };
+                                            });
                                         }
                                     />
                                 </div>
+                                {move || {
+                                    let u_preset = upd_stroke.clone();
+                                    let u_shade = upd_stroke.clone();
+                                    let u_hex = upd_stroke_pick.clone();
+                                    let u_wheel = upd_stroke_pick.clone();
+                                    (open_color_popover.get() == Some("stroke")).then(move || {
+                                        let active_col = default_style.get().stroke_color;
+                                        let shades = shades_for_color(&active_col);
+                                        view! {
+                                            <div class="wb-color-popover">
+                                                <span class="wb-color-pop-title">"Colors"</span>
+                                                <div class="wb-color-grid">
+                                                    {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
+                                                        let u = u_preset.clone();
+                                                        let is_tr = stroke_hex == "transparent";
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || {
+                                                                    let active = default_style.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
+                                                                    match (active, is_tr) {
+                                                                        (true, true) => "wb-swatch transparent active",
+                                                                        (true, false) => "wb-swatch active",
+                                                                        (false, true) => "wb-swatch transparent",
+                                                                        (false, false) => "wb-swatch",
+                                                                    }
+                                                                }
+                                                                style:background-color=if is_tr { "" } else { stroke_hex }
+                                                                title=name
+                                                                on:click=move |_| {
+                                                                    let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
+                                                                    u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
+                                                                }
+                                                            />
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                                <span class="wb-color-pop-title">"Shades"</span>
+                                                <div class="wb-shade-row">
+                                                    {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                        let u = u_shade.clone();
+                                                        let sh_click = sh.clone();
+                                                        let sh_cls = sh.clone();
+                                                        let sh_bg = sh.clone();
+                                                        let lbl = format!("S{}", idx + 1);
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || if default_style.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                style:background-color=sh_bg
+                                                                title=sh
+                                                                on:click=move |_| {
+                                                                    let c = sh_click.clone();
+                                                                    let c2 = c.clone();
+                                                                    let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                    u(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                                                                }
+                                                            >{lbl}</button>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                                <span class="wb-color-pop-title">"Hex code & Custom wheel"</span>
+                                                <div class="wb-hex-row">
+                                                    <input
+                                                        type="text"
+                                                        class="wb-hex-input"
+                                                        aria-label="Stroke hex color"
+                                                        prop:value=move || default_style.get().stroke_color
+                                                        on:change=move |ev| {
+                                                            let raw = event_target_value(&ev).trim().to_string();
+                                                            if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                let c2 = raw.clone();
+                                                                let _ = default_style.try_update(|s| s.stroke_color = raw);
+                                                                u_hex(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                                                            }
+                                                        }
+                                                    />
+                                                    <input
+                                                        type="color"
+                                                        class="wb-color-picker"
+                                                        title="Custom color wheel"
+                                                        prop:value=move || {
+                                                            let sc = default_style.get().stroke_color;
+                                                            if sc == "transparent" { "#1e1e1e".to_string() } else { sc }
+                                                        }
+                                                        on:input=move |ev| {
+                                                            let c = event_target_value(&ev);
+                                                            let c2 = c.clone();
+                                                            let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                            u_wheel(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                                                        }
+                                                    />
+                                                </div>
+                                            </div>
+                                        }
+                                    })
+                                }}
                             </div>
 
                             // Background Fill (+ Fill Style only for shapes)
@@ -3842,7 +4200,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let u_fill = upd_fill.clone();
                                 let u_fill_pick = upd_fill_pick.clone();
                                 let u_fill_style = upd_fill_style.clone();
-                                show_bg.then(move || view! {
+                                show_bg.then(move || {
+                                    let u_fill_pop = u_fill.clone();
+                                    let u_fill_pick_pop = u_fill_pick.clone();
+                                    view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Background"</span>
                                         <div class="wb-swatches">
@@ -3870,22 +4231,129 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     />
                                                 }
                                             }).collect_view()}
-                                            <input
-                                                type="color"
-                                                class="wb-color-picker"
-                                                title="Custom fill color"
-                                                prop:value=move || {
-                                                    let fc = default_style.get().fill_color;
-                                                    if fc == "transparent" { "#ffffff".to_string() } else { fc }
+                                            <div class="wb-swatch-sep" aria-hidden="true" />
+                                            <button
+                                                type="button"
+                                                class=move || {
+                                                    let open = open_color_popover.get() == Some("fill");
+                                                    let is_tr = default_style.get().fill_color == "transparent";
+                                                    match (open, is_tr) {
+                                                        (true, true) => "wb-color-trigger transparent open",
+                                                        (true, false) => "wb-color-trigger open",
+                                                        (false, true) => "wb-color-trigger transparent",
+                                                        (false, false) => "wb-color-trigger",
+                                                    }
                                                 }
-                                                on:input=move |ev| {
-                                                    let c = event_target_value(&ev);
-                                                    let c2 = c.clone();
-                                                    let _ = default_style.try_update(|s| s.fill_color = c.clone());
-                                                    u_fill_pick(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                style:background-color=move || {
+                                                    let c = default_style.get().fill_color;
+                                                    if c == "transparent" { String::new() } else { c }
+                                                }
+                                                title="Open background color presets, shades & custom wheel"
+                                                aria-label="Open background color picker"
+                                                on:click=move |_| {
+                                                    let _ = open_color_popover.try_update(|v| {
+                                                        *v = if *v == Some("fill") { None } else { Some("fill") };
+                                                    });
                                                 }
                                             />
                                         </div>
+                                        {move || {
+                                            let u_preset = u_fill_pop.clone();
+                                            let u_shade = u_fill_pop.clone();
+                                            let u_hex = u_fill_pick_pop.clone();
+                                            let u_wheel = u_fill_pick_pop.clone();
+                                            (open_color_popover.get() == Some("fill")).then(move || {
+                                                let active_col = default_style.get().fill_color;
+                                                let shades = shades_for_color(&active_col);
+                                                view! {
+                                                    <div class="wb-color-popover">
+                                                        <span class="wb-color-pop-title">"Colors"</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, _, fill_hex)| {
+                                                                let u = u_preset.clone();
+                                                                let is_tr = fill_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = default_style.get().fill_color.eq_ignore_ascii_case(fill_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { fill_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            let _ = default_style.try_update(|s| s.fill_color = fill_hex.to_string());
+                                                                            u(Rc::new(move |el| el.style.fill_color = fill_hex.to_string()));
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                        <span class="wb-color-pop-title">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_shade.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if default_style.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        title=sh
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            let c2 = c.clone();
+                                                                            let _ = default_style.try_update(|s| s.fill_color = c);
+                                                                            u(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                        <span class="wb-color-pop-title">"Hex code & Custom wheel"</span>
+                                                        <div class="wb-hex-row">
+                                                            <input
+                                                                type="text"
+                                                                class="wb-hex-input"
+                                                                aria-label="Background hex color"
+                                                                prop:value=move || default_style.get().fill_color
+                                                                on:change=move |ev| {
+                                                                    let raw = event_target_value(&ev).trim().to_string();
+                                                                    if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                        let c2 = raw.clone();
+                                                                        let _ = default_style.try_update(|s| s.fill_color = raw);
+                                                                        u_hex(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                    }
+                                                                }
+                                                            />
+                                                            <input
+                                                                type="color"
+                                                                class="wb-color-picker"
+                                                                title="Custom color wheel"
+                                                                prop:value=move || {
+                                                                    let fc = default_style.get().fill_color;
+                                                                    if fc == "transparent" { "#ffffff".to_string() } else { fc }
+                                                                }
+                                                                on:input=move |ev| {
+                                                                    let c = event_target_value(&ev);
+                                                                    let c2 = c.clone();
+                                                                    let _ = default_style.try_update(|s| s.fill_color = c);
+                                                                    u_wheel(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                }
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })
+                                        }}
                                         {has_shape.then(move || {
                                             let u_fs = u_fill_style.clone();
                                             view! {
@@ -3907,6 +4375,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }
                                         })}
                                     </div>
+                                    }
                                 })
                             }}
 

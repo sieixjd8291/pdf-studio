@@ -5907,14 +5907,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   left: 12px;
   right: 12px;
   z-index: 24;
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   pointer-events: none;
 }
 .wb-top-left {
+  grid-column: 1;
+  justify-self: start;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -5925,13 +5926,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 /* Floating Excalidraw-style top tool dock */
 .wb-dock {
+  grid-column: 2;
+  justify-self: center;
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 2px;
   padding: 4px 6px;
-  margin: 0 auto;
+  margin: 0;
   border-radius: 12px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 96%, transparent);
@@ -6010,12 +6013,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 /* Top-right controls */
 .wb-top-right {
+  grid-column: 3;
+  justify-self: end;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
-  margin-left: auto;
+  margin-left: 0;
   flex-shrink: 0;
   max-width: 100%;
   pointer-events: auto;
@@ -6161,8 +6166,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-swatches {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
+}
+.wb-swatch-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--line);
+  margin: 0 3px;
+  flex-shrink: 0;
 }
 .wb-swatch {
   width: 22px;
@@ -6180,14 +6192,95 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-swatch.transparent {
   background: repeating-conic-gradient(#d4d4d8 0% 25%, #ffffff 0% 50%) 50% / 8px 8px;
 }
+.wb-color-trigger {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--ink) 24%, transparent);
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+.wb-color-trigger.open {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.wb-color-trigger.transparent {
+  background: repeating-conic-gradient(#d4d4d8 0% 25%, #ffffff 0% 50%) 50% / 8px 8px;
+}
+.wb-color-popover {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-color-pop-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+.wb-color-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 5px;
+}
+.wb-shade-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 5px;
+}
+.wb-shade-btn {
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  cursor: pointer;
+  padding: 0;
+  font-size: 9px;
+  font-weight: 600;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding-right: 3px;
+  padding-bottom: 1px;
+  color: rgba(255, 255, 255, 0.85);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+.wb-shade-btn.active {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.wb-hex-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wb-hex-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--muted);
+  color: var(--ink);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
 .wb-color-picker {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: transparent;
   cursor: pointer;
+  flex-shrink: 0;
 }
 .wb-seg {
   display: grid;
@@ -6472,6 +6565,20 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   width: 176px;
   height: 112px;
   cursor: pointer;
+}
+
+@media (max-width: 900px) {
+  .wb-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+  .wb-dock {
+    order: 3;
+    flex-basis: 100%;
+    overflow-x: auto;
+    justify-content: flex-start;
+  }
 }
 
 @media (max-width: 768px) {

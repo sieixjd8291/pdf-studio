@@ -743,17 +743,22 @@ pub fn try_recognize_drawn_shape(
     Some((kind, wx, wy, w, h))
 }
 
-/// Precision point-eraser for `Freehand` strokes: removes points inside `(cx, cy, radius)`
-/// and splits remaining runs into clean `Freehand` elements without touching unaffected strokes.
-/// Returns `None` if this element was not affected.
+/// Splits a `Freehand` stroke smoothly along a swept polyline of eraser positions
+/// (`sweep_pts`, in world coordinates) with fast AABB rejection so fast pointer/stylus
+/// erasing has zero jitter, zero gaps, and minimal allocations.
 #[allow(dead_code)]
-pub fn erase_freehand_points(
+pub fn erase_freehand_along_sweep<F>(
     el: &WhiteboardElement,
-    cx: f64,
-    cy: f64,
+    sweep_pts: &[(f64, f64)],
     radius: f64,
-    next_id: &mut impl FnMut() -> String,
-) -> Option<Vec<WhiteboardElement>> {
+    next_id: &mut F,
+) -> Option<Vec<WhiteboardElement>>
+where
+    F: FnMut() -> String,
+{
+    if sweep_pts.is_empty() {
+        return None;
+    }
     let ElementKind::Freehand { points, pressures } = &el.kind else {
         return None;
     };
@@ -761,9 +766,47 @@ pub fn erase_freehand_points(
         return None;
     }
 
+    // Fast AABB reject against the swept eraser path
+    let (bx1, by1, bx2, by2) = rotated_aabb(el);
+    let mut s_min_x = f64::INFINITY;
+    let mut s_min_y = f64::INFINITY;
+    let mut s_max_x = f64::NEG_INFINITY;
+    let mut s_max_y = f64::NEG_INFINITY;
+    for &(sx, sy) in sweep_pts {
+        s_min_x = s_min_x.min(sx);
+        s_min_y = s_min_y.min(sy);
+        s_max_x = s_max_x.max(sx);
+        s_max_y = s_max_y.max(sy);
+    }
+    let pad = radius + el.style.stroke_width * 0.5 + 2.0;
+    if bx2 < s_min_x - pad || bx1 > s_max_x + pad || by2 < s_min_y - pad || by1 > s_max_y + pad {
+        return None;
+    }
+
     let (el_cx, el_cy) = el.center();
-    let (lcx, lcy) = unrotate_point(cx, cy, el_cx, el_cy, el.angle);
+    let local_sweep: Vec<(f64, f64)> = if el.angle.abs() > 1e-4 {
+        sweep_pts
+            .iter()
+            .map(|&(sx, sy)| unrotate_point(sx, sy, el_cx, el_cy, el.angle))
+            .collect()
+    } else {
+        sweep_pts.to_vec()
+    };
     let r_sq = radius * radius;
+
+    let hit_point = |wx: f64, wy: f64| -> bool {
+        if local_sweep.len() == 1 {
+            let (cx, cy) = local_sweep[0];
+            (wx - cx).powi(2) + (wy - cy).powi(2) <= r_sq
+        } else {
+            for win in local_sweep.windows(2) {
+                if dist_to_segment(wx, wy, win[0].0, win[0].1, win[1].0, win[1].1) <= radius {
+                    return true;
+                }
+            }
+            false
+        }
+    };
 
     let mut erased_any = false;
     let mut runs: Vec<Vec<([f64; 2], f64)>> = Vec::new();
@@ -772,14 +815,19 @@ pub fn erase_freehand_points(
     for (i, pt) in points.iter().enumerate() {
         let wx = el.x + pt[0];
         let wy = el.y + pt[1];
-        let d_sq = (wx - lcx).powi(2) + (wy - lcy).powi(2);
-        let seg_hit = if i > 0 {
+        let mut hit = hit_point(wx, wy);
+        if !hit && i > 0 {
             let prev = points[i - 1];
-            dist_to_segment(lcx, lcy, el.x + prev[0], el.y + prev[1], wx, wy) <= radius
-        } else {
-            false
-        };
-        if d_sq <= r_sq || seg_hit {
+            let px = el.x + prev[0];
+            let py = el.y + prev[1];
+            let mx = (px + wx) * 0.5;
+            let my = (py + wy) * 0.5;
+            hit = hit_point(mx, my)
+                || local_sweep
+                    .iter()
+                    .any(|&(cx, cy)| dist_to_segment(cx, cy, px, py, wx, wy) <= radius);
+        }
+        if hit {
             erased_any = true;
             if current.len() >= 2 {
                 runs.push(std::mem::take(&mut current));
@@ -828,4 +876,18 @@ pub fn erase_freehand_points(
         pieces.push(piece);
     }
     Some(pieces)
+}
+
+#[allow(dead_code)]
+pub fn erase_freehand_points<F>(
+    el: &WhiteboardElement,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    next_id: &mut F,
+) -> Option<Vec<WhiteboardElement>>
+where
+    F: FnMut() -> String,
+{
+    erase_freehand_along_sweep(el, &[(cx, cy)], radius, next_id)
 }

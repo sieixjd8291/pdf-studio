@@ -91,13 +91,34 @@ pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaserStyle {
+    Beam,
+    Dot,
+    Trail,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BrushCursorOverlay<'a> {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub radius_px: f64,
+    pub color: &'a str,
+    pub is_eraser: bool,
+    pub is_laser: bool,
+    pub is_stylus: bool,
+}
+
 pub struct RenderOverlay<'a> {
     pub selected_ids: &'a HashSet<String>,
     pub marquee: Option<(f64, f64, f64, f64)>,
     pub lasso_points: Option<&'a [[f64; 2]]>,
     pub lasso_candidates: Option<&'a HashSet<String>>,
     pub laser_trail: &'a [TrailPoint],
+    pub laser_color: &'a str,
+    pub laser_style: LaserStyle,
     pub eraser_trail: &'a [TrailPoint],
+    pub brush_cursor: Option<BrushCursorOverlay<'a>>,
     pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
     pub is_dark: bool,
@@ -240,7 +261,14 @@ pub fn render_page_to_canvas(
 
     // Laser pointer fading trail
     if !overlay.laser_trail.is_empty() {
-        draw_laser_trail(&ctx, overlay.laser_trail, overlay.now_ms, page.camera.zoom);
+        draw_laser_trail(
+            &ctx,
+            overlay.laser_trail,
+            overlay.now_ms,
+            page.camera.zoom,
+            overlay.laser_color,
+            overlay.laser_style,
+        );
     }
 
     // Eraser drag trail
@@ -255,6 +283,11 @@ pub fn render_page_to_canvas(
     }
 
     ctx.restore();
+
+    // Screen-space brush / stylus / eraser / laser circular cursor
+    if let Some(cur) = overlay.brush_cursor {
+        draw_brush_cursor(&ctx, cur, overlay.is_dark);
+    }
 }
 
 #[allow(dead_code)]
@@ -263,6 +296,82 @@ pub struct TrailPoint {
     pub x: f64,
     pub y: f64,
     pub t: f64,
+    pub stroke_id: u32,
+}
+
+fn hex_to_rgb_tuple(hex: &str) -> (u8, u8, u8) {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&h[0..2], 16),
+            u8::from_str_radix(&h[2..4], 16),
+            u8::from_str_radix(&h[4..6], 16),
+        ) {
+            return (r, g, b);
+        }
+    }
+    (239, 68, 68)
+}
+
+fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>, is_dark: bool) {
+    ctx.save();
+    if cur.is_laser {
+        let (r, g, b) = hex_to_rgb_tuple(cur.color);
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, 9.0, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, 0.25)"));
+        ctx.fill();
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, 4.0, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&format!("rgb({r}, {g}, {b})"));
+        ctx.fill();
+        ctx.restore();
+        return;
+    }
+
+    let rad = cur.radius_px.clamp(3.0, 64.0);
+    // Outer contrast halo so cursor is readable over any background
+    ctx.begin_path();
+    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 0.8, 0.0, std::f64::consts::TAU);
+    ctx.set_stroke_style_str(if is_dark {
+        "rgba(0, 0, 0, 0.65)"
+    } else {
+        "rgba(255, 255, 255, 0.85)"
+    });
+    ctx.set_line_width(2.0);
+    ctx.stroke();
+
+    // Inner crisp ring
+    ctx.begin_path();
+    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+    if cur.is_eraser {
+        ctx.set_fill_style_str(if is_dark {
+            "rgba(248, 250, 252, 0.10)"
+        } else {
+            "rgba(15, 23, 42, 0.06)"
+        });
+        ctx.fill();
+        ctx.set_stroke_style_str(if is_dark { "#e2e8f0" } else { "#334155" });
+        ctx.set_line_width(1.3);
+        ctx.stroke();
+    } else {
+        let stroke_col = if cur.color == "transparent" {
+            if is_dark { "#e2e8f0" } else { "#1e1e1e" }
+        } else {
+            cur.color
+        };
+        ctx.set_stroke_style_str(stroke_col);
+        ctx.set_line_width(1.4);
+        ctx.stroke();
+        // Stylus hover center nib indicator
+        if cur.is_stylus || rad >= 7.0 {
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.4, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(stroke_col);
+            ctx.fill();
+        }
+    }
+    ctx.restore();
 }
 
 #[allow(dead_code)]
@@ -287,35 +396,86 @@ pub fn draw_lasso_overlay(ctx: &CanvasRenderingContext2d, poly: &[[f64; 2]], zoo
 }
 
 #[allow(dead_code)]
-pub fn draw_laser_trail(ctx: &CanvasRenderingContext2d, trail: &[TrailPoint], now_ms: f64, zoom: f64) {
-    if trail.len() < 2 {
+pub fn draw_laser_trail(
+    ctx: &CanvasRenderingContext2d,
+    trail: &[TrailPoint],
+    now_ms: f64,
+    zoom: f64,
+    color_hex: &str,
+    style: LaserStyle,
+) {
+    if trail.is_empty() {
         return;
     }
+    let (r, g, b) = hex_to_rgb_tuple(color_hex);
     let inv = 1.0 / zoom.max(0.2);
+    let max_age = match style {
+        LaserStyle::Dot => 180.0,
+        LaserStyle::Beam => 850.0,
+        LaserStyle::Trail => 1600.0,
+    };
     ctx.save();
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
-    for win in trail.windows(2) {
-        let age = (now_ms - win[1].t).max(0.0);
-        let life = (1.0 - age / 1000.0).clamp(0.0, 1.0);
-        if life <= 0.01 {
-            continue;
-        }
-        // Outer glow
-        ctx.begin_path();
-        ctx.move_to(win[0].x, win[0].y);
-        ctx.line_to(win[1].x, win[1].y);
-        ctx.set_stroke_style_str(&format!("rgba(239, 68, 68, {:.3})", life * 0.32));
-        ctx.set_line_width((10.0 * life + 2.0) * inv);
-        ctx.stroke();
 
-        // Core beam
-        ctx.begin_path();
-        ctx.move_to(win[0].x, win[0].y);
-        ctx.line_to(win[1].x, win[1].y);
-        ctx.set_stroke_style_str(&format!("rgba(239, 68, 68, {:.3})", life * 0.95));
-        ctx.set_line_width((4.0 * life + 1.0) * inv);
-        ctx.stroke();
+    if style != LaserStyle::Dot && trail.len() >= 2 {
+        for i in 1..trail.len() {
+            let p0 = trail[i - 1];
+            let p1 = trail[i];
+            // Never bridge across separate pointer-down strokes (fixes jumping-line glitch)
+            if p0.stroke_id != p1.stroke_id {
+                continue;
+            }
+            let age = (now_ms - p1.t).max(0.0);
+            let life = (1.0 - age / max_age).clamp(0.0, 1.0);
+            if life <= 0.01 {
+                continue;
+            }
+            let smooth_life = life * life;
+            let (mid_x, mid_y) = if i + 1 < trail.len() && trail[i + 1].stroke_id == p1.stroke_id {
+                ((p1.x + trail[i + 1].x) * 0.5, (p1.y + trail[i + 1].y) * 0.5)
+            } else {
+                (p1.x, p1.y)
+            };
+            let (prev_x, prev_y) = if i >= 2 && trail[i - 2].stroke_id == p0.stroke_id {
+                ((trail[i - 2].x + p0.x) * 0.5, (trail[i - 2].y + p0.y) * 0.5)
+            } else {
+                (p0.x, p0.y)
+            };
+
+            // Outer glow
+            ctx.begin_path();
+            ctx.move_to(prev_x, prev_y);
+            ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
+            ctx.set_stroke_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", smooth_life * 0.30));
+            ctx.set_line_width((11.0 * smooth_life + 2.5) * inv);
+            ctx.stroke();
+
+            // Core beam
+            ctx.begin_path();
+            ctx.move_to(prev_x, prev_y);
+            ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
+            ctx.set_stroke_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", life * 0.96));
+            ctx.set_line_width((4.2 * smooth_life + 1.0) * inv);
+            ctx.stroke();
+        }
+    }
+
+    // Crisp glowing tip dot at the newest point
+    if let Some(tip) = trail.last() {
+        let age = (now_ms - tip.t).max(0.0);
+        let life = (1.0 - age / max_age).clamp(0.0, 1.0);
+        if life > 0.05 {
+            ctx.begin_path();
+            let _ = ctx.arc(tip.x, tip.y, (9.5 * life + 2.0) * inv, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", life * 0.28));
+            ctx.fill();
+
+            ctx.begin_path();
+            let _ = ctx.arc(tip.x, tip.y, (4.2 * life + 1.0) * inv, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", life * 0.98));
+            ctx.fill();
+        }
     }
     ctx.restore();
 }
