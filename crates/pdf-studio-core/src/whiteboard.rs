@@ -288,9 +288,27 @@ impl NotebookFolder {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WhiteboardNotebook {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhiteboardPage {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notebook_id: Option<String>,
+    /// Folder placement for legacy pages without a notebook.
     #[serde(default)]
     pub folder_id: Option<String>,
     #[serde(default)]
@@ -326,6 +344,7 @@ impl WhiteboardPage {
         Self {
             id,
             name,
+            notebook_id: None,
             folder_id: None,
             order: 0,
             background_color: None,
@@ -347,6 +366,8 @@ pub struct NotebookWorkspace {
     pub schema_version: u32,
     #[serde(default)]
     pub folders: Vec<NotebookFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notebooks: Vec<WhiteboardNotebook>,
     #[serde(default)]
     pub pages: Vec<WhiteboardPage>,
     #[serde(default)]
@@ -372,6 +393,7 @@ impl NotebookWorkspace {
         Self {
             schema_version: WHITEBOARD_SCHEMA_VERSION,
             folders: Vec::new(),
+            notebooks: Vec::new(),
             active_page_id: Some(first.id.clone()),
             pages: vec![first],
             view_mode: false,
@@ -500,6 +522,38 @@ pub fn merge_notebooks(
         }
     }
 
+    let mut by_id: BTreeMap<&str, &WhiteboardNotebook> = BTreeMap::new();
+    for book in local.notebooks.iter().chain(&cloud.notebooks) {
+        if tombstones.get(&book.id).is_some_and(|&ts| ts >= book.updated_at) {
+            continue;
+        }
+        let current = by_id.entry(book.id.as_str()).or_insert(book);
+        if (book.updated_at, &book.folder_id, book.order, &book.name, book.collapsed)
+            > (current.updated_at, &current.folder_id, current.order, &current.name, current.collapsed)
+        {
+            *current = book;
+        }
+    }
+    let mut notebooks: Vec<_> = by_id.values().copied().cloned().collect();
+    for book in &mut notebooks {
+        if book.folder_id.as_ref().is_some_and(|id| !folders.iter().any(|f| &f.id == id)) {
+            book.folder_id = None;
+        }
+    }
+    notebooks.sort_by_key(|book| book.order);
+    for page in &mut pages {
+        if let Some(id) = page.notebook_id.as_deref() {
+            if let Some(book) = notebooks.iter().find(|book| book.id == id) {
+                page.folder_id.clone_from(&book.folder_id);
+            } else {
+                page.notebook_id = None;
+            }
+        }
+        if page.folder_id.as_ref().is_some_and(|id| !folders.iter().any(|f| &f.id == id)) {
+            page.folder_id = None;
+        }
+    }
+
     let mut extensions = cloud.extensions.clone();
     for (k, v) in &local.extensions {
         extensions.insert(k.clone(), v.clone());
@@ -508,6 +562,7 @@ pub fn merge_notebooks(
     NotebookWorkspace {
         schema_version: WHITEBOARD_SCHEMA_VERSION,
         folders,
+        notebooks,
         pages,
         active_page_id,
         view_mode: local.view_mode,
@@ -924,6 +979,7 @@ pub fn import_notebook_or_excalidraw_json(
         return Ok(NotebookWorkspace {
             schema_version: WHITEBOARD_SCHEMA_VERSION,
             folders: Vec::new(),
+            notebooks: Vec::new(),
             active_page_id: Some(page.id.clone()),
             pages: vec![page],
             view_mode: false,
