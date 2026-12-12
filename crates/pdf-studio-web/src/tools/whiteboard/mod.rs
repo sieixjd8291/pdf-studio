@@ -21,7 +21,7 @@ use geometry::{
     erase_freehand_points, find_arrow_endpoint_for_element, find_bindable_target,
     fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids, hit_test_handle,
     hit_test_linear_handle, hit_test_page, is_straight_two_point_linear, normalize_element_bounds,
-    resolve_binding_world_point, screen_to_world, selection_bounds, snap_coord,
+    rotate_point, screen_to_world, selection_bounds, snap_coord,
     try_recognize_drawn_shape, unrotate_point, update_bound_arrows, world_to_screen,
     wrap_text_lines, LinearHandle, ResizeHandle, SnapBindingCandidate,
 };
@@ -2431,13 +2431,30 @@ pub fn WhiteboardView() -> impl IntoView {
                     ..
                 } => {
                     let shift = ev.shift_key();
+                    let alt = ev.alt_key();
                     let is_pen = ptype == "pen";
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                    let mut arrow_binding_hi: Option<Option<String>> = None;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let cam = p.camera.clone();
                             let snap = p.snap_to_grid;
                             let gsize = p.grid_size;
+                            let is_arrow = p.elements.iter().any(|e| {
+                                e.id == element_id && matches!(e.kind, ElementKind::Arrow { .. })
+                            });
+                            let arrow_snap_cand = if is_arrow && !alt {
+                                let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                find_bindable_target(
+                                    &p.elements,
+                                    raw_wx,
+                                    raw_wy,
+                                    &element_id,
+                                    cam.zoom,
+                                )
+                            } else {
+                                None
+                            };
                             if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
                                 match &mut el.kind {
                                     ElementKind::Freehand { points, pressures } => {
@@ -2479,8 +2496,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             el.height = (max_y - min_y).max(2.0);
                                         }
                                     }
-                                    ElementKind::Line { points }
-                                    | ElementKind::Arrow { points, .. } => {
+                                    ElementKind::Line { points } => {
                                         let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
                                         let wx = snap_coord(raw_wx, snap, gsize);
                                         let wy = snap_coord(raw_wy, snap, gsize);
@@ -2494,6 +2510,42 @@ pub fn WhiteboardView() -> impl IntoView {
                                             dx = dist * ang.cos();
                                             dy = dist * ang.sin();
                                         }
+                                        if points.len() >= 2 {
+                                            points[1] = [dx, dy];
+                                        }
+                                        el.width = dx;
+                                        el.height = dy;
+                                    }
+                                    ElementKind::Arrow {
+                                        points,
+                                        end_binding,
+                                        ..
+                                    } => {
+                                        let (dx, dy) = if let Some(cand) = arrow_snap_cand {
+                                            *end_binding = Some(ArrowBinding {
+                                                element_id: cand.element_id.clone(),
+                                                fixed_point: cand.fixed_point,
+                                                gap: cand.gap,
+                                            });
+                                            arrow_binding_hi = Some(Some(cand.element_id));
+                                            (cand.snap_x - el.x, cand.snap_y - el.y)
+                                        } else {
+                                            *end_binding = None;
+                                            arrow_binding_hi = Some(None);
+                                            let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                            let wx = snap_coord(raw_wx, snap, gsize);
+                                            let wy = snap_coord(raw_wy, snap, gsize);
+                                            let mut dx = wx - el.x;
+                                            let mut dy = wy - el.y;
+                                            if shift {
+                                                let dist = dx.hypot(dy);
+                                                let step = std::f64::consts::PI / 12.0;
+                                                let ang = (dy.atan2(dx) / step).round() * step;
+                                                dx = dist * ang.cos();
+                                                dy = dist * ang.sin();
+                                            }
+                                            (dx, dy)
+                                        };
                                         if points.len() >= 2 {
                                             points[1] = [dx, dy];
                                         }
@@ -2518,25 +2570,194 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                     });
+                    if let Some(hi) = arrow_binding_hi {
+                        if let DragAction::Create {
+                            binding_highlight, ..
+                        } = &mut *drag_rc.borrow_mut()
+                        {
+                            *binding_highlight = hi;
+                        }
+                    }
+                }
+                DragAction::EditLinearPoint {
+                    element_id,
+                    point_index,
+                    ..
+                } => {
+                    let shift = ev.shift_key();
+                    let alt = ev.alt_key();
+                    let mut new_binding_hi: Option<String> = None;
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            let cam = p.camera.clone();
+                            let snap = p.snap_to_grid;
+                            let gsize = p.grid_size;
+                            let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                            let is_arrow_endpoint = p
+                                .elements
+                                .iter()
+                                .find(|e| e.id == element_id)
+                                .map(|e| {
+                                    if let ElementKind::Arrow { points, .. } = &e.kind {
+                                        points.len() >= 2
+                                            && (point_index == 0
+                                                || point_index + 1 == points.len())
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            let snap_cand = if is_arrow_endpoint && !alt {
+                                find_bindable_target(
+                                    &p.elements,
+                                    raw_wx,
+                                    raw_wy,
+                                    &element_id,
+                                    cam.zoom,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
+                                if el.angle.abs() > 1e-4 {
+                                    let (cx, cy) = el.center();
+                                    let angle = el.angle;
+                                    let (ox, oy) = (el.x, el.y);
+                                    match &mut el.kind {
+                                        ElementKind::Line { points }
+                                        | ElementKind::Arrow { points, .. } => {
+                                            for pt in points.iter_mut() {
+                                                let (rx, ry) =
+                                                    rotate_point(ox + pt[0], oy + pt[1], cx, cy, angle);
+                                                pt[0] = rx - ox;
+                                                pt[1] = ry - oy;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    el.angle = 0.0;
+                                }
+                                let (ox, oy) = (el.x, el.y);
+                                match &mut el.kind {
+                                    ElementKind::Line { points } => {
+                                        if point_index < points.len() {
+                                            let mut tx = snap_coord(raw_wx, snap, gsize);
+                                            let mut ty = snap_coord(raw_wy, snap, gsize);
+                                            if shift && points.len() == 2 {
+                                                let other_idx = 1 - point_index;
+                                                let ax = ox + points[other_idx][0];
+                                                let ay = oy + points[other_idx][1];
+                                                let dx = tx - ax;
+                                                let dy = ty - ay;
+                                                let dist = dx.hypot(dy);
+                                                let step = std::f64::consts::PI / 12.0;
+                                                let ang = (dy.atan2(dx) / step).round() * step;
+                                                tx = ax + dist * ang.cos();
+                                                ty = ay + dist * ang.sin();
+                                            }
+                                            points[point_index] = [tx - ox, ty - oy];
+                                        }
+                                    }
+                                    ElementKind::Arrow {
+                                        points,
+                                        start_binding,
+                                        end_binding,
+                                        ..
+                                    } => {
+                                        if point_index < points.len() {
+                                            let last_idx = points.len() - 1;
+                                            let (tx, ty) = if let Some(cand) = snap_cand {
+                                                let b = Some(ArrowBinding {
+                                                    element_id: cand.element_id.clone(),
+                                                    fixed_point: cand.fixed_point,
+                                                    gap: cand.gap,
+                                                });
+                                                if point_index == 0 {
+                                                    *start_binding = b;
+                                                } else if point_index == last_idx {
+                                                    *end_binding = b;
+                                                }
+                                                new_binding_hi = Some(cand.element_id);
+                                                (cand.snap_x, cand.snap_y)
+                                            } else {
+                                                if point_index == 0 {
+                                                    *start_binding = None;
+                                                } else if point_index == last_idx {
+                                                    *end_binding = None;
+                                                }
+                                                let mut tx = snap_coord(raw_wx, snap, gsize);
+                                                let mut ty = snap_coord(raw_wy, snap, gsize);
+                                                if shift && points.len() == 2 {
+                                                    let other_idx = 1 - point_index;
+                                                    let ax = ox + points[other_idx][0];
+                                                    let ay = oy + points[other_idx][1];
+                                                    let dx = tx - ax;
+                                                    let dy = ty - ay;
+                                                    let dist = dx.hypot(dy);
+                                                    let step = std::f64::consts::PI / 12.0;
+                                                    let ang = (dy.atan2(dx) / step).round() * step;
+                                                    tx = ax + dist * ang.cos();
+                                                    ty = ay + dist * ang.sin();
+                                                }
+                                                (tx, ty)
+                                            };
+                                            points[point_index] = [tx - ox, ty - oy];
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                normalize_element_bounds(el);
+                            }
+                        }
+                    });
+                    if let DragAction::EditLinearPoint {
+                        binding_highlight, ..
+                    } = &mut *drag_rc.borrow_mut()
+                    {
+                        *binding_highlight = new_binding_hi;
+                    }
                 }
                 DragAction::Move {
                     start_wx,
                     start_wy,
                     originals,
+                    ..
                 } => {
+                    let alt = ev.alt_key();
+                    let mut new_pending_snap: Option<(String, bool, SnapBindingCandidate)> = None;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
+                            let mut moved_ids = HashSet::with_capacity(originals.len());
                             for (id, ox, oy) in &originals {
                                 if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
                                     el.x = snap_coord(ox + dx, p.snap_to_grid, p.grid_size);
                                     el.y = snap_coord(oy + dy, p.snap_to_grid, p.grid_size);
+                                    moved_ids.insert(id.clone());
+                                }
+                            }
+                            update_bound_arrows(&mut p.elements, &moved_ids);
+                            if originals.len() == 1 && !alt {
+                                if let Some(moving_el) =
+                                    p.elements.iter().find(|e| e.id == originals[0].0)
+                                {
+                                    new_pending_snap = find_arrow_endpoint_for_element(
+                                        &p.elements,
+                                        moving_el,
+                                        p.camera.zoom,
+                                    );
                                 }
                             }
                         }
                     });
+                    if let DragAction::Move {
+                        pending_arrow_snap, ..
+                    } = &mut *drag_rc.borrow_mut()
+                    {
+                        *pending_arrow_snap = new_pending_snap;
+                    }
                 }
                 DragAction::Resize {
                     handle,
@@ -2550,11 +2771,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
+                            let mut moved_ids = HashSet::with_capacity(originals.len());
                             for orig in &originals {
                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == orig.id) {
                                     *el = apply_resize_to_element(orig, handle, dx, dy, keep_aspect);
+                                    moved_ids.insert(orig.id.clone());
                                 }
                             }
+                            update_bound_arrows(&mut p.elements, &moved_ids);
                         }
                     });
                 }
@@ -2573,11 +2797,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let step = std::f64::consts::PI / 12.0;
                                 delta = (delta / step).round() * step;
                             }
+                            let mut moved_ids = HashSet::with_capacity(originals.len());
                             for (id, orig_a) in &originals {
                                 if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
                                     el.angle = orig_a + delta;
+                                    moved_ids.insert(id.clone());
                                 }
                             }
+                            update_bound_arrows(&mut p.elements, &moved_ids);
                         }
                     });
                 }
@@ -2870,7 +3097,72 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = selected_ids.try_set(HashSet::new());
                     }
                 }
-                DragAction::Move { .. }
+                DragAction::Move {
+                    pending_arrow_snap, ..
+                } => {
+                    let mut updated_nb = None;
+                    let _ = notebook.try_update(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            if let Some((arrow_id, is_start, cand)) = pending_arrow_snap {
+                                if let Some(arrow) =
+                                    p.elements.iter_mut().find(|e| e.id == arrow_id)
+                                {
+                                    if arrow.angle.abs() > 1e-4 {
+                                        let (cx, cy) = arrow.center();
+                                        let angle = arrow.angle;
+                                        let (ox, oy) = (arrow.x, arrow.y);
+                                        if let ElementKind::Arrow { points, .. } = &mut arrow.kind {
+                                            for pt in points.iter_mut() {
+                                                let (rx, ry) = rotate_point(
+                                                    ox + pt[0],
+                                                    oy + pt[1],
+                                                    cx,
+                                                    cy,
+                                                    angle,
+                                                );
+                                                pt[0] = rx - ox;
+                                                pt[1] = ry - oy;
+                                            }
+                                        }
+                                        arrow.angle = 0.0;
+                                    }
+                                    let (ox, oy) = (arrow.x, arrow.y);
+                                    if let ElementKind::Arrow {
+                                        points,
+                                        start_binding,
+                                        end_binding,
+                                        ..
+                                    } = &mut arrow.kind
+                                    {
+                                        if points.len() >= 2 {
+                                            let idx = if is_start { 0 } else { points.len() - 1 };
+                                            points[idx] = [cand.snap_x - ox, cand.snap_y - oy];
+                                            let b = Some(ArrowBinding {
+                                                element_id: cand.element_id,
+                                                fixed_point: cand.fixed_point,
+                                                gap: cand.gap,
+                                            });
+                                            if is_start {
+                                                *start_binding = b;
+                                            } else {
+                                                *end_binding = b;
+                                            }
+                                        }
+                                    }
+                                    normalize_element_bounds(arrow);
+                                }
+                            }
+                            p.updated_at = now_ms();
+                            nb.updated_at = p.updated_at;
+                            updated_nb = Some(nb.clone());
+                        }
+                    });
+                    if let Some(nb) = updated_nb {
+                        persist(&nb);
+                    }
+                    redraw();
+                }
+                DragAction::EditLinearPoint { .. }
                 | DragAction::Resize { .. }
                 | DragAction::Rotate { .. }
                 | DragAction::Erase => {
