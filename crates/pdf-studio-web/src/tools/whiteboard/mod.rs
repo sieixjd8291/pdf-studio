@@ -264,6 +264,7 @@ fn is_input_focused() -> bool {
 
 /// Iterative Ramer-Douglas-Peucker decimation for freehand strokes, keeping
 /// matching pressure samples so strokes stay smooth while cutting point count.
+#[allow(dead_code)]
 fn decimate_freehand_points(points: &mut Vec<[f64; 2]>, pressures: &mut Vec<f64>, eps: f64) {
     let n = points.len();
     if n <= 6 || eps <= 0.0 {
@@ -526,7 +527,45 @@ pub fn WhiteboardView() -> impl IntoView {
     let props_panel_pinned = RwSignal::new(false);
     let drop_active = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
+    let cropping_image_id = RwSignal::new(Option::<String>::None);
+    let pdf_extract_spec = RwSignal::new(String::new());
     let render_tick = RwSignal::new(0u64);
+    fn parse_pdf_page_spec(spec: &str, total: usize) -> Vec<usize> {
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in spec.split([',', ';', ' ']) {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some((a_s, b_s)) = tok.split_once('-') {
+                if let (Ok(a), Ok(b)) = (a_s.trim().parse::<usize>(), b_s.trim().parse::<usize>()) {
+                    if a >= 1 && b >= 1 {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        if lo <= total {
+                            for p in lo..=hi.min(total) {
+                                let idx = p - 1;
+                                if seen.insert(idx) {
+                                    out.push(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(p) = tok.parse::<usize>() {
+                if p >= 1 && p <= total {
+                    let idx = p - 1;
+                    if seen.insert(idx) {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        out
+    }
     // Canvas-only text may not trigger web font downloads before the first paint.
     if let Some(doc) = web_sys::window().and_then(|window| window.document()) {
         if let Ok(fonts) = js_sys::Reflect::get(doc.as_ref(), &JsValue::from_str("fonts")) {
@@ -836,8 +875,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 eraser_trail: &eraser_snap,
                                 brush_cursor: None,
                                 now_ms: now,
-                                editing_text_id: edit_id.as_deref(),
-                                binding_highlight_id: None,
+                editing_text_id: edit_id.as_deref(),
+                cropping_image_id: None,
+                binding_highlight_id: None,
                                 is_dark: dark,
                                 on_image_loaded: None,
                             };
@@ -853,19 +893,21 @@ pub fn WhiteboardView() -> impl IntoView {
                             );
                             return;
                         }
-                        let overlay = RenderOverlay {
-                            selected_ids: &sel,
-                            marquee,
-                            lasso_points: lasso_snap.as_deref(),
-                            lasso_candidates: lasso_cands.as_ref(),
-                            laser_trail: &laser_snap,
-                            laser_color: &cur_laser_color,
-                            laser_style: cur_laser_style,
-                            eraser_trail: &eraser_snap,
-                            brush_cursor,
-                            now_ms: now,
-                            editing_text_id: edit_id.as_deref(),
-                            binding_highlight_id: binding_hi.as_deref(),
+            let crop_id = cropping_image_id.try_get_untracked().flatten();
+            let overlay = RenderOverlay {
+                selected_ids: &sel,
+                marquee,
+                lasso_points: lasso_snap.as_deref(),
+                lasso_candidates: lasso_cands.as_ref(),
+                laser_trail: &laser_snap,
+                laser_color: &cur_laser_color,
+                laser_style: cur_laser_style,
+                eraser_trail: &eraser_snap,
+                brush_cursor,
+                now_ms: now,
+                editing_text_id: edit_id.as_deref(),
+                cropping_image_id: crop_id.as_deref(),
+                binding_highlight_id: binding_hi.as_deref(),
                             is_dark: dark,
                             on_image_loaded: None,
                         };
@@ -992,6 +1034,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     data_url: data_url.clone(),
                                     natural_width: 320,
                                     natural_height: 220,
+                                    crop: None,
                                 },
                                 group_ids: Vec::new(),
                                 locked: false,
@@ -1024,9 +1067,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             let Ok(first_jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                 handle,
                                 1,
-                                1.15,
-                                960,
-                                0.76,
+                                2.0,
+                                1800,
+                                0.88,
                             )
                             .await
                             else {
@@ -1559,8 +1602,18 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = space_down.try_set(true);
                         return;
                     }
-                    if key == "Escape" {
-                        let _ = selected_ids.try_set(HashSet::new());
+                if key == "Enter" && cropping_image_id.try_get_untracked().flatten().is_some() {
+                    let _ = cropping_image_id.try_set(None);
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    return;
+                }
+                if key == "Escape" {
+                    if cropping_image_id.try_get_untracked().flatten().is_some() {
+                        let _ = cropping_image_id.try_set(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        return;
+                    }
+                    let _ = selected_ids.try_set(HashSet::new());
                         let _ = active_tool.try_set(WhiteboardTool::Select);
                         let _ = show_menu.try_set(false);
                         let _ = show_more_tools.try_set(false);
@@ -2473,9 +2526,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                         if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                             handle,
                                             (next_pg + 1) as u32,
-                                            1.15,
-                                            960,
-                                            0.76,
+                                            2.0,
+                                            1800,
+                                            0.88,
                                         )
                                         .await
                                         {
@@ -2598,52 +2651,49 @@ pub fn WhiteboardView() -> impl IntoView {
             if tool == WhiteboardTool::Pencil {
                 let id = next_uid("el");
                 let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                let style = default_style.try_get_untracked().unwrap_or_default();
+                let mut style = default_style.try_get_untracked().unwrap_or_default();
                 let is_pen = ptype == "pen";
-                let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
-                    || pressure_enabled.try_get_untracked().unwrap_or(true);
+                let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(true);
+                style.simulate_pressure = use_pressure;
                 let init_p = if use_pressure {
                     resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, is_pen)
                 } else {
                     0.5
                 };
-                let had_selection = !selected_ids.try_get_untracked().unwrap_or_default().is_empty();
-                if had_selection {
+                if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
                     let _ = selected_ids.try_set(HashSet::new());
-                    // Invalidate cache so first frame renders clean scene without selection chrome
-                    *scene_cache_rc.borrow_mut() = None;
-                } else {
-                    // Render clean scene without brush cursor into cache once
-                    let dpr = web_sys::window()
-                        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                        .unwrap_or(1.0);
-                    let empty_sel = HashSet::new();
-                    let clean_overlay = RenderOverlay {
-                        selected_ids: &empty_sel,
-                        marquee: None,
-                        lasso_points: None,
-                        lasso_candidates: None,
-                        laser_trail: &[],
-                        laser_color: "#ef4444",
-                        laser_style: LaserStyle::Beam,
-                        eraser_trail: &[],
-                        brush_cursor: None,
-                        now_ms: ts as f64,
-                        editing_text_id: None,
-                        binding_highlight_id: None,
-                        is_dark: is_dark.try_get_untracked().unwrap_or(false),
-                        on_image_loaded: None,
-                    };
-                    render_page_to_canvas(
-                        &canvas,
-                        page,
-                        rect.width().max(1.0),
-                        rect.height().max(1.0),
-                        dpr,
-                        &clean_overlay,
-                    );
-                    snapshot_canvas_to_cache(&canvas, &mut scene_cache_rc.borrow_mut());
                 }
+                // Always render clean scene without selection chrome or brush cursor into cache once
+                let dpr = web_sys::window()
+                    .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                    .unwrap_or(1.0);
+                let empty_sel = HashSet::new();
+                let clean_overlay = RenderOverlay {
+                    selected_ids: &empty_sel,
+                    marquee: None,
+                    lasso_points: None,
+                    lasso_candidates: None,
+                    laser_trail: &[],
+                    laser_color: "#ef4444",
+                    laser_style: LaserStyle::Beam,
+                    eraser_trail: &[],
+                    brush_cursor: None,
+                    now_ms: ts as f64,
+                    editing_text_id: None,
+                    cropping_image_id: None,
+                    binding_highlight_id: None,
+                    is_dark: is_dark.try_get_untracked().unwrap_or(false),
+                    on_image_loaded: None,
+                };
+                render_page_to_canvas(
+                    &canvas,
+                    page,
+                    rect.width().max(1.0),
+                    rect.height().max(1.0),
+                    dpr,
+                    &clean_overlay,
+                );
+                snapshot_canvas_to_cache(&canvas, &mut scene_cache_rc.borrow_mut());
                 let el = WhiteboardElement {
                     id,
                     x: raw_wx,
@@ -2956,8 +3006,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         .flatten();
                     if let Some(cam) = cam_opt {
                         let min_dist = (1.2 / cam.zoom.max(0.25)).clamp(0.45, 2.2);
-                        let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
-                            || pressure_enabled.try_get_untracked().unwrap_or(true);
+                        let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(true);
                         let mut changed = false;
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
                             let origin_x = active.element.x;
@@ -3315,9 +3364,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
                             let mut moved_ids = HashSet::with_capacity(originals.len());
+                            let active_crop_id = cropping_image_id.try_get_untracked().flatten();
                             for orig in &originals {
                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == orig.id) {
-                                    *el = apply_resize_to_element(orig, handle, dx, dy, keep_aspect);
+                                    *el = if active_crop_id.as_deref() == Some(orig.id.as_str()) {
+                                        geometry::apply_crop_to_element(orig, handle, dx, dy)
+                                    } else {
+                                        apply_resize_to_element(orig, handle, dx, dy, keep_aspect)
+                                    };
                                     moved_ids.insert(orig.id.clone());
                                 }
                             }
@@ -3521,7 +3575,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         let mut did_update = false;
                         let _ = notebook.try_update(|nb| {
                             if let Some(p) = nb.active_page_mut() {
-                                let cam = p.camera.clone();
                                 if convert_shape {
                                     if let ElementKind::Freehand { ref points, .. } = el.kind {
                                         if let Some((new_kind, nx, ny, nw, nh)) =
@@ -3534,14 +3587,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             el.height = nh;
                                         }
                                     }
-                                }
-                                if let ElementKind::Freehand {
-                                    ref mut points,
-                                    ref mut pressures,
-                                } = el.kind
-                                {
-                                    let eps = (0.75 / cam.zoom.max(0.5)).clamp(0.4, 1.1);
-                                    decimate_freehand_points(points, pressures, eps);
                                 }
                                 normalize_element_bounds(&mut el);
                                 let ts = now_ms();
@@ -3597,14 +3642,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             el.height = nh;
                                         }
                                     }
-                                }
-                                if let ElementKind::Freehand {
-                                    ref mut points,
-                                    ref mut pressures,
-                                } = el.kind
-                                {
-                                    let eps = (0.85 / cam.zoom.max(0.5)).clamp(0.45, 1.2);
-                                    decimate_freehand_points(points, pressures, eps);
                                 }
                                 normalize_element_bounds(el);
                                 match &mut el.kind {
@@ -3836,6 +3873,20 @@ pub fn WhiteboardView() -> impl IntoView {
         if let Some(hit) = hit_test_page(page, wx, wy) {
             if !hit.locked {
                 match &hit.kind {
+                    ElementKind::Image { .. } => {
+                        let cur_crop = cropping_image_id.try_get_untracked().flatten();
+                        let next_crop = if cur_crop.as_deref() == Some(hit.id.as_str()) {
+                            None
+                        } else {
+                            let mut sel = HashSet::new();
+                            sel.insert(hit.id.clone());
+                            let _ = selected_ids.try_set(sel);
+                            let _ = active_tool.try_set(WhiteboardTool::Select);
+                            Some(hit.id.clone())
+                        };
+                        let _ = cropping_image_id.try_set(next_crop);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    }
                     ElementKind::Text {
                         text,
                         font_size,
@@ -4023,6 +4074,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 data_url: data_url.clone(),
                                 natural_width: 320,
                                 natural_height: 220,
+                                crop: None,
                             },
                             group_ids: Vec::new(),
                             locked: false,
@@ -4468,7 +4520,95 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:wheel=on_wheel
                 />
 
-                // Excalidraw-style Right-Click Contextual Menu
+                // Floating Image Crop Bar (Excalidraw-style Crop / Done / Reset Crop)
+            {move || {
+                let sel = selected_ids.get();
+                if sel.len() != 1 {
+                    return None;
+                }
+                let nb = notebook.get();
+                if nb.view_mode {
+                    return None;
+                }
+                let page = nb.active_page()?;
+                let id = sel.iter().next()?.clone();
+                let el = page.elements.iter().find(|e| e.id == id)?;
+                let ElementKind::Image { crop, .. } = &el.kind else {
+                    return None;
+                };
+                let is_cropping = cropping_image_id.get().as_deref() == Some(id.as_str());
+                let has_crop = crop.is_some();
+                let (x1, y1, x2, _) = el.bounds();
+                let (sx, sy) = world_to_screen(&page.camera, (x1 + x2) * 0.5, y1);
+                let left = sx.max(80.0);
+                let top = (sy - 42.0).max(12.0);
+                let id_toggle = id.clone();
+                let id_reset = id.clone();
+                let push_reset = push_history.clone();
+                let persist_reset = persist.clone();
+                Some(view! {
+                    <div
+                        class="absolute z-20 -translate-x-1/2 flex items-center gap-1 rounded-lg border border-border bg-background/95 backdrop-blur px-1.5 py-1 shadow-md"
+                        style:left=format!("{left:.1}px")
+                        style:top=format!("{top:.1}px")
+                        on:pointerdown=move |ev| ev.stop_propagation()
+                    >
+                        <button
+                            type="button"
+                            class=move || {
+                                if is_cropping {
+                                    "px-2 py-1 rounded text-xs font-medium bg-sky-500 text-white hover:bg-sky-600 transition-colors"
+                                } else {
+                                    "px-2 py-1 rounded text-xs font-medium text-foreground hover:bg-muted transition-colors"
+                                }
+                            }
+                            title=if is_cropping { "Finish cropping (Enter / Esc)" } else { "Crop image (or double-click image)" }
+                            on:click=move |_| {
+                                let cur = cropping_image_id.try_get_untracked().flatten();
+                                if cur.as_deref() == Some(id_toggle.as_str()) {
+                                    let _ = cropping_image_id.try_set(None);
+                                } else {
+                                    let _ = cropping_image_id.try_set(Some(id_toggle.clone()));
+                                }
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            }
+                        >
+                            {if is_cropping { "Done" } else { "Crop" }}
+                        </button>
+                        {has_crop.then(|| view! {
+                            <button
+                                type="button"
+                                class="px-2 py-1 rounded text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                                title="Reset image crop"
+                                on:click=move |_| {
+                                    push_reset();
+                                    let ts = now_ms();
+                                    let mut updated_nb = None;
+                                    let _ = notebook.try_update(|nb_mut| {
+                                        if let Some(p) = nb_mut.active_page_mut() {
+                                            if let Some(target) = p.elements.iter_mut().find(|e| e.id == id_reset) {
+                                                geometry::reset_image_crop(target);
+                                                target.updated_at = ts;
+                                            }
+                                            p.updated_at = ts;
+                                            nb_mut.updated_at = ts;
+                                            updated_nb = Some(nb_mut.clone());
+                                        }
+                                    });
+                                    if let Some(nb_save) = updated_nb {
+                                        persist_reset(&nb_save);
+                                    }
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            >
+                                "Reset"
+                            </button>
+                        })}
+                    </div>
+                })
+            }}
+
+            // Excalidraw-style Right-Click Contextual Menu
                 {move || {
                     let cm = context_menu.get()?;
                     let sel = selected_ids.get();
@@ -5499,8 +5639,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             <button
                                 type="button"
                                 class="wb-seg-btn"
-                                style="padding:2px 7px;min-width:24px;"
+                                style="padding:4px 6px;min-width:26px;display:inline-flex;align-items:center;justify-content:center;"
                                 title="Previous PDF page"
+                                aria-label="Previous PDF page"
                                 disabled=move || cur == 0
                                 on:click=move |_| {
                                     if cur == 0 {
@@ -5529,7 +5670,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let eid = id_prev.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                                handle, (target_pg + 1) as u32, 2.0, 1800, 0.88,
                                             ).await {
                                                 let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
                                                 let url = format!("data:image/jpeg;base64,{b64}");
@@ -5545,15 +5686,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                         p_bar_prev(&saved);
                                     }
                                 }
-                            >"‹"</button>
-                            <span style="font-weight:600;min-width:44px;text-align:center;user-select:none;">
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="15 18 9 12 15 6" />
+                                </svg>
+                            </button>
+                            <span style="font-weight:600;min-width:42px;text-align:center;user-select:none;font-variant-numeric:tabular-nums;">
                                 {format!("{} / {total}", cur + 1)}
                             </span>
                             <button
                                 type="button"
                                 class="wb-seg-btn"
-                                style="padding:2px 7px;min-width:24px;"
+                                style="padding:4px 6px;min-width:26px;display:inline-flex;align-items:center;justify-content:center;"
                                 title="Next PDF page"
+                                aria-label="Next PDF page"
                                 disabled={move || cur + 1 >= total}
                                 on:click=move |_| {
                                     if cur + 1 >= total {
@@ -5582,7 +5728,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let eid = id_next.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle, (target_pg + 1) as u32, 1.15, 960, 0.76,
+                                                handle, (target_pg + 1) as u32, 2.0, 1800, 0.88,
                                             ).await {
                                                 let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
                                                 let url = format!("data:image/jpeg;base64,{b64}");
@@ -5598,13 +5744,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                         p_bar_next(&saved);
                                     }
                                 }
-                            >"›"</button>
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="9 18 15 12 9 6" />
+                                </svg>
+                            </button>
                             <span style="width:1px;height:16px;background:var(--border, #e2e8f0);" />
                             <button
                                 type="button"
                                 class="wb-seg-btn"
-                                style="padding:3px 8px;font-weight:500;"
+                                style="padding:4px 6px;min-width:26px;display:inline-flex;align-items:center;justify-content:center;"
                                 title="Extract current PDF page onto canvas"
+                                aria-label="Extract current PDF page"
                                 on:click=move |_| {
                                     let eid = id_ext_one.clone();
                                     let pages_fallback = pages_one.clone();
@@ -5648,11 +5799,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     angle: 0.0,
                                                     seed: (ts as u32).max(1),
                                                     style: ElementStyle::default(),
-                                                    kind: ElementKind::Image {
-                                                        data_url: page_url.clone(),
-                                                        natural_width: nat_w,
-                                                        natural_height: nat_h,
-                                                    },
+                                                                            kind: ElementKind::Image {
+                                                                                data_url: page_url.clone(),
+                                                                                natural_width: nat_w,
+                                                                                natural_height: nat_h,
+                                                                                crop: None,
+                                                                            },
                                                     group_ids: Vec::new(),
                                                     locked: false,
                                                     z_index: max_z + 1,
@@ -5677,19 +5829,52 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     });
                                 }
-                            >"Extract Page"</button>
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                    <polyline points="14 2 14 8 20 8" />
+                                    <path d="M12 18v-6" />
+                                    <path d="m9 15 3-3 3 3" />
+                                </svg>
+                            </button>
+                            <input
+                                type="text"
+                                placeholder="1,3-5"
+                                title="Pages to extract (e.g. 1,3-5). Leave blank to extract all."
+                                aria-label="PDF pages to extract"
+                                style="width:68px;height:24px;padding:0 6px;font-size:11px;border-radius:6px;border:1px solid var(--border, #e2e8f0);background:var(--bg, #f8fafc);color:var(--text, #0f172a);outline:none;"
+                                prop:value=move || pdf_extract_spec.get()
+                                on:input=move |ev| {
+                                    let _ = pdf_extract_spec.try_set(event_target_value(&ev));
+                                }
+                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                    ev.stop_propagation();
+                                }
+                            />
                             <button
                                 type="button"
                                 class="wb-seg-btn wb-seg-active"
-                                style="padding:3px 9px;font-weight:600;display:inline-flex;align-items:center;gap:4px;"
-                                title="Extract PDF pages onto canvas in a grid (chunked)"
+                                style="padding:4px 6px;min-width:26px;display:inline-flex;align-items:center;justify-content:center;"
+                                title="Extract specified pages (or all pages if blank)"
+                                aria-label="Extract PDF pages"
                                 on:click=move |_| {
                                     let eid = id_ext_all.clone();
                                     let pages_fallback = pages_all.clone();
                                     let persist_fn = p_bar_all.clone();
+                                    let raw_spec = pdf_extract_spec.get_untracked();
+                                    let target_indices: Vec<usize> = if raw_spec.trim().is_empty() {
+                                        (0..total.min(24)).collect()
+                                    } else {
+                                        let parsed = parse_pdf_page_spec(&raw_spec, total);
+                                        if parsed.is_empty() {
+                                            toast.error(format!("Enter valid page numbers (1-{total}), e.g. 1,3-5."));
+                                            return;
+                                        }
+                                        parsed.into_iter().take(24).collect()
+                                    };
                                     wasm_bindgen_futures::spawn_local(async move {
                                         let handle_opt = renderer::get_live_pdf_handle(&eid);
-                                        let max_extract = total.min(24);
+                                        let total_targets = target_indices.len();
                                         push_history();
                                         let pw = src_w.min(300.0);
                                         let ph = (src_h - 30.0).clamp(160.0, 390.0);
@@ -5697,19 +5882,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let mut batch: Vec<WhiteboardElement> = Vec::new();
                                         let mut batch_urls: Vec<String> = Vec::new();
                                         let ts_base = now_ms();
-                                        for i in 0..max_extract {
+                                        for (step_idx, page_idx) in target_indices.into_iter().enumerate() {
                                             crate::pdf_interop::yield_to_ui().await;
-                                            let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, i)
-                                                .or_else(|| pages_fallback.get(i).filter(|s| !s.is_empty()).cloned())
+                                            let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
                                             {
                                                 Some(u)
                                             } else if let Some(handle) = handle_opt {
                                                 crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                    handle, (i + 1) as u32, 0.95, 760, 0.68,
+                                                    handle, (page_idx + 1) as u32, 0.95, 760, 0.68,
                                                 ).await.ok().map(|jpg| {
                                                     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
                                                     let u = format!("data:image/jpeg;base64,{b64}");
-                                                    renderer::cache_pdf_page_url(&eid, i, u.clone());
+                                                    renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
                                                     u
                                                 })
                                             } else {
@@ -5726,13 +5911,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     width: pw,
                                                     height: ph,
                                                     angle: 0.0,
-                                                    seed: (ts_base as u32).wrapping_add(i as u32).max(1),
+                                                    seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                     style: ElementStyle::default(),
-                                                    kind: ElementKind::Image {
-                                                        data_url: u,
-                                                        natural_width: nat_w,
-                                                        natural_height: nat_h,
-                                                    },
+                                                                                    kind: ElementKind::Image {
+                                                                                        data_url: u,
+                                                                                        natural_width: nat_w,
+                                                                                        natural_height: nat_h,
+                                                                                        crop: None,
+                                                                                    },
                                                     group_ids: Vec::new(),
                                                     locked: false,
                                                     z_index: 0,
@@ -5740,7 +5926,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 });
                                                 extracted += 1;
                                             }
-                                            if batch.len() >= 4 || i + 1 == max_extract {
+                                            if batch.len() >= 4 || step_idx + 1 == total_targets {
                                                 if !batch.is_empty() {
                                                     let to_insert = std::mem::take(&mut batch);
                                                     let urls = std::mem::take(&mut batch_urls);
@@ -5768,22 +5954,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                             if let Some(nb_done) = notebook.try_get_untracked() {
                                                 persist_fn(&nb_done);
                                             }
-                                            if total > max_extract {
-                                                toast.success(format!("Extracted first {extracted} of {total} PDF pages."));
-                                            } else {
-                                                toast.success(format!("Extracted {extracted} PDF pages."));
-                                            }
+                                            toast.success(format!("Extracted {extracted} PDF page{}.", if extracted == 1 { "" } else { "s" }));
                                         } else {
                                             toast.error("Re-import PDF to extract uncached pages.");
                                         }
                                     });
                                 }
                             >
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                     <rect x="8" y="2" width="12" height="15" rx="2" />
                                     <path d="M4 6v14a2 2 0 0 0 2 2h10" />
                                 </svg>
-                                <span>"Extract Pages"</span>
                             </button>
                         </div>
                     })
@@ -6978,22 +7159,34 @@ pub fn WhiteboardView() -> impl IntoView {
                                 })
                             }}
 
-                            // Pen Pressure Sensitivity (only shown for Pen tool when Pen Mode is enabled)
+                            // Pen Pressure Sensitivity (always shown under Pencil / Freehand properties)
                             {move || {
                                 let (has_pen, _, _, _, _, _) = prop_ctx.get();
-                                (has_pen && pen_mode.get()).then(|| view! {
+                                let u_press_on = update_stroke.clone();
+                                let u_press_off = update_stroke.clone();
+                                has_pen.then(move || view! {
                                     <div class="wb-prop-group">
-                                        <span class="wb-prop-label">"Pen pressure"</span>
+                                        <span class="wb-prop-label">"Pressure"</span>
                                         <div class="wb-seg wb-seg-2">
                                             <button
                                                 type="button"
                                                 class=move || if pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| { let _ = pressure_enabled.try_set(true); }
+                                                title="Simulate / use pen pressure sensitivity"
+                                                on:click=move |_| {
+                                                    let _ = pressure_enabled.try_set(true);
+                                                    let _ = default_style.try_update(|s| s.simulate_pressure = true);
+                                                    u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                }
                                             >"Pressure On"</button>
                                             <button
                                                 type="button"
                                                 class=move || if !pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                on:click=move |_| { let _ = pressure_enabled.try_set(false); }
+                                                title="Uniform smooth ink width"
+                                                on:click=move |_| {
+                                                    let _ = pressure_enabled.try_set(false);
+                                                    let _ = default_style.try_update(|s| s.simulate_pressure = false);
+                                                    u_press_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                }
                                             >"Uniform"</button>
                                         </div>
                                     </div>
@@ -7287,10 +7480,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         <div class="wb-prop-divider" />
                                         <div class="wb-prop-group">
                                             <span class="wb-prop-label">{format!("PDF Page {} / {}", cur_pg + 1, total_pgs.max(1))}</span>
-                                            <div class="wb-seg wb-seg-2">
+                                            <div class="wb-seg wb-seg-4">
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
+                                                    title="Previous PDF page"
+                                                    aria-label="Previous PDF page"
                                                     disabled=move || cur_pg == 0
                                                     on:click=move |_| {
                                                         let mut out = None;
@@ -7336,10 +7531,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             p_nav1(&saved);
                                                         }
                                                     }
-                                                >"Prev"</button>
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <polyline points="15 18 9 12 15 6" />
+                                                    </svg>
+                                                </button>
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
+                                                    title="Next PDF page"
+                                                    aria-label="Next PDF page"
                                                     disabled={move || cur_pg + 1 >= total_pgs}
                                                     on:click=move |_| {
                                                         let mut out = None;
@@ -7386,13 +7587,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             p_nav2(&saved);
                                                         }
                                                     }
-                                                >"Next"</button>
-                                            </div>
-                                            <div class="wb-seg wb-seg-2" style="margin-top: 6px;">
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <polyline points="9 18 15 12 9 6" />
+                                                    </svg>
+                                                </button>
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
                                                     title="Extract current page as standalone image"
+                                                    aria-label="Extract current PDF page"
                                                     on:click=move |_| {
                                                         let eid = id_ext.clone();
                                                         let persist_fn = p_ext.clone();
@@ -7447,11 +7651,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         angle: 0.0,
                                                                         seed: (ts as u32).max(1),
                                                                         style: ElementStyle::default(),
-                                                                        kind: ElementKind::Image {
-                                                                            data_url: page_url.clone(),
-                                                                            natural_width: nw,
-                                                                            natural_height: nh,
-                                                                        },
+                                                                                                            kind: ElementKind::Image {
+                                                                                                                data_url: page_url.clone(),
+                                                                                                                natural_width: nw,
+                                                                                                                natural_height: nh,
+                                                                                                                crop: None,
+                                                                                                            },
                                                                         group_ids: Vec::new(),
                                                                         locked: false,
                                                                         z_index: max_z + 1,
@@ -7476,14 +7681,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             }
                                                         });
                                                     }
-                                                >"Extract page"</button>
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                                        <polyline points="14 2 14 8 20 8" />
+                                                        <path d="M12 18v-6" />
+                                                        <path d="m9 15 3-3 3 3" />
+                                                    </svg>
+                                                </button>
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
-                                                    title="Extract all pages onto canvas in a grid (chunked)"
+                                                    title="Extract specified pages (or all if blank)"
+                                                    aria-label="Extract PDF pages"
                                                     on:click=move |_| {
                                                         let eid = id_all.clone();
                                                         let persist_fn = p_ext_all.clone();
+                                                        let raw_spec = pdf_extract_spec.get_untracked();
                                                         wasm_bindgen_futures::spawn_local(async move {
                                                             let meta = notebook.try_get_untracked().and_then(|nb_m| {
                                                                 nb_m.active_page().and_then(|p| {
@@ -7498,8 +7712,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 })
                                                             });
                                                             let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb)) = meta else { return; };
+                                                            let target_indices: Vec<usize> = if raw_spec.trim().is_empty() {
+                                                                (0..tot.min(24)).collect()
+                                                            } else {
+                                                                let parsed = parse_pdf_page_spec(&raw_spec, tot);
+                                                                if parsed.is_empty() {
+                                                                    toast.error(format!("Enter valid page numbers (1-{tot}), e.g. 1,3-5."));
+                                                                    return;
+                                                                }
+                                                                parsed.into_iter().take(24).collect()
+                                                            };
                                                             let handle_opt = renderer::get_live_pdf_handle(&eid);
-                                                            let max_extract = tot.min(24);
+                                                            let total_targets = target_indices.len();
                                                             push_pdf();
                                                             let pw = sw.min(300.0);
                                                             let ph = (sh - 30.0).clamp(160.0, 390.0);
@@ -7507,19 +7731,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             let mut extracted = 0usize;
                                                             let mut batch = Vec::new();
                                                             let mut batch_urls = Vec::new();
-                                                            for i in 0..max_extract {
+                                                            for (step_idx, page_idx) in target_indices.into_iter().enumerate() {
                                                                 crate::pdf_interop::yield_to_ui().await;
-                                                                let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, i)
-                                                                    .or_else(|| pages_fb.get(i).filter(|s| !s.is_empty()).cloned())
+                                                                let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                    .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
                                                                 {
                                                                     Some(u)
                                                                 } else if let Some(handle) = handle_opt {
                                                                     crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                                        handle, (i + 1) as u32, 0.95, 760, 0.68,
+                                                                        handle, (page_idx + 1) as u32, 0.95, 760, 0.68,
                                                                     ).await.ok().map(|jpg| {
                                                                         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
                                                                         let u = format!("data:image/jpeg;base64,{b64}");
-                                                                        renderer::cache_pdf_page_url(&eid, i, u.clone());
+                                                                        renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
                                                                         u
                                                                     })
                                                                 } else {
@@ -7536,13 +7760,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         width: pw,
                                                                         height: ph,
                                                                         angle: 0.0,
-                                                                        seed: (ts_base as u32).wrapping_add(i as u32).max(1),
+                                                                        seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                                         style: ElementStyle::default(),
-                                                                        kind: ElementKind::Image {
-                                                                            data_url: u,
-                                                                            natural_width: nw,
-                                                                            natural_height: nh,
-                                                                        },
+                                                                                                                    kind: ElementKind::Image {
+                                                                                                                        data_url: u,
+                                                                                                                        natural_width: nw,
+                                                                                                                        natural_height: nh,
+                                                                                                                        crop: None,
+                                                                                                                    },
                                                                         group_ids: Vec::new(),
                                                                         locked: false,
                                                                         z_index: 0,
@@ -7550,7 +7775,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     });
                                                                     extracted += 1;
                                                                 }
-                                                                if batch.len() >= 4 || i + 1 == max_extract {
+                                                                if batch.len() >= 4 || step_idx + 1 == total_targets {
                                                                     if !batch.is_empty() {
                                                                         let to_insert = std::mem::take(&mut batch);
                                                                         let urls = std::mem::take(&mut batch_urls);
@@ -7578,14 +7803,33 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 if let Some(nb_done) = notebook.try_get_untracked() {
                                                                     persist_fn(&nb_done);
                                                                 }
-                                                                toast.success(format!("Extracted {extracted} PDF pages."));
+                                                                toast.success(format!("Extracted {extracted} PDF page{}.", if extracted == 1 { "" } else { "s" }));
                                                             } else {
                                                                 toast.error("Re-import PDF to extract uncached pages.");
                                                             }
                                                         });
                                                     }
-                                                >"Extract all"</button>
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <rect x="8" y="2" width="12" height="15" rx="2" />
+                                                        <path d="M4 6v14a2 2 0 0 0 2 2h10" />
+                                                    </svg>
+                                                </button>
                                             </div>
+                                            <input
+                                                type="text"
+                                                placeholder="Pages: 1,3-5 (blank = all)"
+                                                title="Custom page numbers or ranges to extract (e.g. 1,3-5)"
+                                                aria-label="PDF pages to extract"
+                                                style="margin-top:6px;width:100%;height:26px;padding:0 8px;font-size:11px;border-radius:6px;border:1px solid var(--border, #e2e8f0);background:var(--bg, #f8fafc);color:var(--text, #0f172a);outline:none;box-sizing:border-box;"
+                                                prop:value=move || pdf_extract_spec.get()
+                                                on:input=move |ev| {
+                                                    let _ = pdf_extract_spec.try_set(event_target_value(&ev));
+                                                }
+                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                    ev.stop_propagation();
+                                                }
+                                            />
                                         </div>
                                     }
                                 })
@@ -7636,32 +7880,113 @@ pub fn WhiteboardView() -> impl IntoView {
                                         <div class="wb-prop-group">
                                             <span class="wb-prop-label">"Layers"</span>
                                             <div class="wb-seg wb-seg-4">
-                                                <button type="button" class="wb-seg-btn" title="Send to back" on:click=move |_| z1("back")>"Back"</button>
-                                                <button type="button" class="wb-seg-btn" title="Send backward" on:click=move |_| z2("backward")>"-1"</button>
-                                                <button type="button" class="wb-seg-btn" title="Bring forward" on:click=move |_| z3("forward")>"+1"</button>
-                                                <button type="button" class="wb-seg-btn" title="Bring to front" on:click=move |_| z4("front")>"Front"</button>
+                                                <button type="button" class="wb-seg-btn" title="Send to back" aria-label="Send to back" on:click=move |_| z1("back")>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M12 4v12" />
+                                                        <path d="m7 11 5 5 5-5" />
+                                                        <path d="M5 20h14" />
+                                                    </svg>
+                                                </button>
+                                                <button type="button" class="wb-seg-btn" title="Send backward" aria-label="Send backward" on:click=move |_| z2("backward")>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M12 5v14" />
+                                                        <path d="m7 14 5 5 5-5" />
+                                                    </svg>
+                                                </button>
+                                                <button type="button" class="wb-seg-btn" title="Bring forward" aria-label="Bring forward" on:click=move |_| z3("forward")>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M12 19V5" />
+                                                        <path d="m7 10 5-5 5 5" />
+                                                    </svg>
+                                                </button>
+                                                <button type="button" class="wb-seg-btn" title="Bring to front" aria-label="Bring to front" on:click=move |_| z4("front")>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M5 4h14" />
+                                                        <path d="M12 20V8" />
+                                                        <path d="m7 13 5-5 5 5" />
+                                                    </svg>
+                                                </button>
                                             </div>
                                         </div>
                                         {(sel_count >= 2).then(|| view! {
                                             <div class="wb-prop-group">
                                                 <span class="wb-prop-label">"Align"</span>
                                                 <div class="wb-seg wb-seg-6">
-                                                    <button type="button" class="wb-seg-btn" title="Align left" on:click=move |_| a1("left")>"L"</button>
-                                                    <button type="button" class="wb-seg-btn" title="Align center X" on:click=move |_| a2("center-x")>"C"</button>
-                                                    <button type="button" class="wb-seg-btn" title="Align right" on:click=move |_| a3("right")>"R"</button>
-                                                    <button type="button" class="wb-seg-btn" title="Align top" on:click=move |_| a4("top")>"T"</button>
-                                                    <button type="button" class="wb-seg-btn" title="Align middle Y" on:click=move |_| a5("middle-y")>"M"</button>
-                                                    <button type="button" class="wb-seg-btn" title="Align bottom" on:click=move |_| a6("bottom")>"B"</button>
+                                                    <button type="button" class="wb-seg-btn" title="Align left" aria-label="Align left" on:click=move |_| a1("left")>
+                                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="4" y1="4" x2="4" y2="20" />
+                                                            <rect x="8" y="6" width="12" height="4" rx="1" />
+                                                            <rect x="8" y="14" width="8" height="4" rx="1" />
+                                                        </svg>
+                                                    </button>
+                                                    <button type="button" class="wb-seg-btn" title="Align center X" aria-label="Align center horizontally" on:click=move |_| a2("center-x")>
+                                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="12" y1="4" x2="12" y2="20" />
+                                                            <rect x="5" y="6" width="14" height="4" rx="1" />
+                                                            <rect x="7" y="14" width="10" height="4" rx="1" />
+                                                        </svg>
+                                                    </button>
+                                                    <button type="button" class="wb-seg-btn" title="Align right" aria-label="Align right" on:click=move |_| a3("right")>
+                                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="20" y1="4" x2="20" y2="20" />
+                                                            <rect x="4" y="6" width="12" height="4" rx="1" />
+                                                            <rect x="8" y="14" width="8" height="4" rx="1" />
+                                                        </svg>
+                                                    </button>
+                                                    <button type="button" class="wb-seg-btn" title="Align top" aria-label="Align top" on:click=move |_| a4("top")>
+                                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="4" y1="4" x2="20" y2="4" />
+                                                            <rect x="6" y="8" width="4" height="12" rx="1" />
+                                                            <rect x="14" y="8" width="4" height="8" rx="1" />
+                                                        </svg>
+                                                    </button>
+                                                    <button type="button" class="wb-seg-btn" title="Align middle Y" aria-label="Align middle vertically" on:click=move |_| a5("middle-y")>
+                                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="4" y1="12" x2="20" y2="12" />
+                                                            <rect x="6" y="5" width="4" height="14" rx="1" />
+                                                            <rect x="14" y="7" width="4" height="10" rx="1" />
+                                                        </svg>
+                                                    </button>
+                                                    <button type="button" class="wb-seg-btn" title="Align bottom" aria-label="Align bottom" on:click=move |_| a6("bottom")>
+                                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="4" y1="20" x2="20" y2="20" />
+                                                            <rect x="6" y="4" width="4" height="12" rx="1" />
+                                                            <rect x="14" y="8" width="4" height="8" rx="1" />
+                                                        </svg>
+                                                    </button>
                                                 </div>
                                             </div>
                                         })}
                                         <div class="wb-prop-group">
                                             <span class="wb-prop-label">"Actions"</span>
-                                            <div class="wb-seg wb-seg-2">
-                                                <button type="button" class="wb-seg-btn" title="Group / Ungroup (Ctrl+G)" on:click=move |_| g()>"Group"</button>
-                                                <button type="button" class="wb-seg-btn" title="Lock / Unlock (Ctrl+Shift+L)" on:click=move |_| l()>"Lock"</button>
-                                                <button type="button" class="wb-seg-btn" title="Duplicate (Ctrl+D)" on:click=move |_| d1()>"Duplicate"</button>
-                                                <button type="button" class="wb-seg-btn danger" title="Delete (Del)" on:click=move |_| d2()>"Delete"</button>
+                                            <div class="wb-seg wb-seg-4">
+                                                <button type="button" class="wb-seg-btn" title="Group / Ungroup (Ctrl+G)" aria-label="Group or ungroup" on:click=move |_| g()>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <rect x="3" y="3" width="7" height="7" rx="1" />
+                                                        <rect x="14" y="14" width="7" height="7" rx="1" />
+                                                        <path d="M10 6h4a2 2 0 0 1 2 2v6" />
+                                                        <path d="M6 10v6a2 2 0 0 0 2 2h6" />
+                                                    </svg>
+                                                </button>
+                                                <button type="button" class="wb-seg-btn" title="Lock / Unlock (Ctrl+Shift+L)" aria-label="Lock or unlock" on:click=move |_| l()>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <rect x="5" y="11" width="14" height="10" rx="2" />
+                                                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                                                    </svg>
+                                                </button>
+                                                <button type="button" class="wb-seg-btn" title="Duplicate (Ctrl+D)" aria-label="Duplicate" on:click=move |_| d1()>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <rect x="9" y="9" width="13" height="13" rx="2" />
+                                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                                    </svg>
+                                                </button>
+                                                <button type="button" class="wb-seg-btn danger" title="Delete (Del)" aria-label="Delete" on:click=move |_| d2()>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M3 6h18" />
+                                                        <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                                                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                                                    </svg>
+                                                </button>
                                             </div>
                                         </div>
                                     }

@@ -164,6 +164,7 @@ pub struct RenderOverlay<'a> {
     pub brush_cursor: Option<BrushCursorOverlay<'a>>,
     pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
+    pub cropping_image_id: Option<&'a str>,
     pub binding_highlight_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
@@ -193,6 +194,12 @@ pub fn render_page_to_canvas(
     };
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    let _ = js_sys::Reflect::set(
+        ctx.as_ref(),
+        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
+        &wasm_bindgen::JsValue::from_str("high"),
+    );
 
     // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
     let bg = match (page.background_color.as_deref(), overlay.is_dark) {
@@ -213,15 +220,14 @@ pub fn render_page_to_canvas(
         draw_grid(&ctx, page, css_w, css_h, overlay.is_dark);
     }
 
-    // Apply camera world transform
+    // Apply device-pixel-snapped camera world transform to eliminate pan shimmer/jitter
     ctx.save();
-    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
 
-    let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
-    ordered.sort_by_key(|e| e.z_index);
-
-    // Viewport culling in world coordinates so thousands of PDFs/elements stay 60fps
+    // Viewport culling BEFORE sorting so thousands of offscreen elements stay 60fps
     let z = page.camera.zoom.max(0.05);
     let margin = 120.0 / z;
     let vis_x1 = -page.camera.x / z - margin;
@@ -229,15 +235,32 @@ pub fn render_page_to_canvas(
     let vis_x2 = (css_w - page.camera.x) / z + margin;
     let vis_y2 = (css_h - page.camera.y) / z + margin;
 
-    for el in &ordered {
+    let mut visible: Vec<&WhiteboardElement> = Vec::with_capacity(page.elements.len().min(256));
+    for el in &page.elements {
         let is_editing = overlay.editing_text_id == Some(el.id.as_str());
         if is_editing && matches!(el.kind, ElementKind::Text { .. }) {
             continue;
         }
-        let (ex1, ey1, ex2, ey2) = rotated_aabb(el);
+        let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+            el.bounds()
+        } else {
+            rotated_aabb(el)
+        };
         if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
             continue;
         }
+        if ((ex2 - ex1) * z) < 0.6
+            && ((ey2 - ey1) * z) < 0.6
+            && !overlay.selected_ids.contains(&el.id)
+        {
+            continue;
+        }
+        visible.push(el);
+    }
+    visible.sort_by_key(|e| e.z_index);
+
+    for el in &visible {
+        let is_editing = overlay.editing_text_id == Some(el.id.as_str());
         draw_element(
             &ctx,
             el,
@@ -253,13 +276,98 @@ pub fn render_page_to_canvas(
             overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(edit_id)
         });
         if !hide_for_text_edit {
-            draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+            let selected_els: Vec<&WhiteboardElement> = page
+                .elements
+                .iter()
+                .filter(|e| overlay.selected_ids.contains(&e.id))
+                .collect();
+            draw_selection_chrome(&ctx, &selected_els, overlay.selected_ids, page.camera.zoom);
+        }
+    }
+
+    // Excalidraw-style Image Crop Mode overlay (ghosted full source frame + bold corner brackets)
+    if let Some(crop_id) = overlay.cropping_image_id.filter(|id| overlay.selected_ids.contains(*id)) {
+        if let Some(el) = page.elements.iter().find(|e| e.id == crop_id) {
+            if let ElementKind::Image { data_url, crop, .. } = &el.kind {
+                let (x1, y1, x2, y2) = el.bounds();
+                let w = (x2 - x1).max(1.0);
+                let h = (y2 - y1).max(1.0);
+                let c = crop.unwrap_or_default();
+                let full_w = w / c.width.clamp(0.01, 1.0);
+                let full_h = h / c.height.clamp(0.01, 1.0);
+                let full_x = x1 - c.x.clamp(0.0, 1.0) * full_w;
+                let full_y = y1 - c.y.clamp(0.0, 1.0) * full_h;
+                let inv = 1.0 / page.camera.zoom.max(0.2);
+
+                ctx.save();
+                if el.angle.abs() > 1e-4 {
+                    let cx = (x1 + x2) * 0.5;
+                    let cy = (y1 + y2) * 0.5;
+                    let _ = ctx.translate(cx, cy);
+                    let _ = ctx.rotate(el.angle);
+                    let _ = ctx.translate(-cx, -cy);
+                }
+                // Ghosted uncropped image preview outside the active crop rect
+                if let Some(img) = get_or_load_cached_image(data_url) {
+                    if img.complete() && img.natural_width() > 0 {
+                        ctx.save();
+                        ctx.set_global_alpha(0.28);
+                        let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
+                            &img, full_x, full_y, full_w, full_h,
+                        );
+                        ctx.restore();
+                        // Re-draw crisp cropped area on top of the ghosted full frame
+                        let nw = img.natural_width() as f64;
+                        let nh = img.natural_height() as f64;
+                        let sx = c.x.clamp(0.0, 1.0) * nw;
+                        let sy = c.y.clamp(0.0, 1.0) * nh;
+                        let sw = (c.width.clamp(0.01, 1.0) * nw).min(nw - sx).max(1.0);
+                        let sh = (c.height.clamp(0.01, 1.0) * nh).min(nh - sy).max(1.0);
+                        let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                            &img, sx, sy, sw, sh, x1, y1, w, h,
+                        );
+                    }
+                }
+                // Subtle full-image boundary dashed guide
+                ctx.set_stroke_style_str("rgba(148, 163, 184, 0.7)");
+                ctx.set_line_width(1.0 * inv);
+                set_stroke_dash(&ctx, StrokeStyle::Dashed, 1.0 * inv);
+                ctx.stroke_rect(full_x, full_y, full_w, full_h);
+
+                // Active crop frame + L-shaped corner brackets
+                set_stroke_dash(&ctx, StrokeStyle::Solid, 1.0);
+                ctx.set_stroke_style_str("#0ea5e9");
+                ctx.set_line_width(2.0 * inv);
+                ctx.stroke_rect(x1, y1, w, h);
+
+                let arm = (14.0 * inv).min(w * 0.3).min(h * 0.3);
+                ctx.set_line_width(3.5 * inv);
+                ctx.begin_path();
+                // NW
+                ctx.move_to(x1, y1 + arm);
+                ctx.line_to(x1, y1);
+                ctx.line_to(x1 + arm, y1);
+                // NE
+                ctx.move_to(x2 - arm, y1);
+                ctx.line_to(x2, y1);
+                ctx.line_to(x2, y1 + arm);
+                // SE
+                ctx.move_to(x2, y2 - arm);
+                ctx.line_to(x2, y2);
+                ctx.line_to(x2 - arm, y2);
+                // SW
+                ctx.move_to(x1 + arm, y2);
+                ctx.line_to(x1, y2);
+                ctx.line_to(x1, y2 - arm);
+                ctx.stroke();
+                ctx.restore();
+            }
         }
     }
 
     // Excalidraw-style element snap-binding highlight (when snapping arrow <-> element/text)
     if let Some(bind_id) = overlay.binding_highlight_id {
-        if let Some(target) = ordered.iter().find(|e| e.id == bind_id) {
+        if let Some(target) = page.elements.iter().find(|e| e.id == bind_id) {
             let inv = 1.0 / page.camera.zoom.max(0.2);
             let pad = 6.0 * inv;
             let (x1, y1, x2, y2) = target.bounds();
@@ -1292,14 +1400,26 @@ fn draw_element(
                 ctx.restore();
             }
         }
-        ElementKind::Image { data_url, .. } => {
+        ElementKind::Image { data_url, crop, .. } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(1.0);
             let h = (y2 - y1).max(1.0);
             let _ = on_image_loaded;
             if let Some(img) = get_or_load_cached_image(data_url) {
                 if img.complete() && img.natural_width() > 0 {
-                    let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                    if let Some(c) = crop {
+                        let nw = img.natural_width() as f64;
+                        let nh = img.natural_height() as f64;
+                        let sx = c.x.clamp(0.0, 1.0) * nw;
+                        let sy = c.y.clamp(0.0, 1.0) * nh;
+                        let sw = (c.width.clamp(0.01, 1.0) * nw).min(nw - sx).max(1.0);
+                        let sh = (c.height.clamp(0.01, 1.0) * nh).min(nh - sy).max(1.0);
+                        let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                            &img, sx, sy, sw, sh, x1, y1, w, h,
+                        );
+                    } else {
+                        let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                    }
                 } else {
                     ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
                     ctx.fill_rect(x1, y1, w, h);
@@ -1660,15 +1780,13 @@ fn build_pressure_ribbon(
             let mut cur_nx = -uy;
             let mut cur_ny = ux;
             if i > 0 {
-                if cur_nx * prev_nx + cur_ny * prev_ny < 0.0 {
-                    cur_nx = -cur_nx;
-                    cur_ny = -cur_ny;
+                let bx = prev_nx * 0.30 + cur_nx * 0.70;
+                let by = prev_ny * 0.30 + cur_ny * 0.70;
+                let blen = bx.hypot(by);
+                if blen > 1e-4 {
+                    cur_nx = bx / blen;
+                    cur_ny = by / blen;
                 }
-                let bx = prev_nx * 0.35 + cur_nx * 0.65;
-                let by = prev_ny * 0.35 + cur_ny * 0.65;
-                let blen = bx.hypot(by).max(1e-4);
-                cur_nx = bx / blen;
-                cur_ny = by / blen;
             }
             prev_nx = cur_nx;
             prev_ny = cur_ny;
@@ -1749,7 +1867,11 @@ pub fn freehand_to_svg_element(
         );
     }
 
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
+    if !el.style.simulate_pressure
+        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || n < 3
+        || !has_pressure_variation(pressures)
+    {
         let mut d = format!("M{:.2} {:.2}", el.x + smooth[0].0, el.y + smooth[0].1);
         for i in 1..n - 1 {
             let cx_p = el.x + smooth[i].0;
@@ -1822,7 +1944,11 @@ fn draw_smooth_freehand(
     }
 
     // Silky-smooth quadratic Bezier centerline when pressure is uniform/disabled or dashed/dotted
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
+    if !el.style.simulate_pressure
+        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || n < 3
+        || !has_pressure_variation(pressures)
+    {
         ctx.begin_path();
         ctx.move_to(el.x + smooth[0].0, el.y + smooth[0].1);
         for i in 1..n - 1 {

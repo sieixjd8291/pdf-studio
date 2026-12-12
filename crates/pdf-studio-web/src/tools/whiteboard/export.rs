@@ -304,11 +304,25 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                     ));
                 }
             }
-            ElementKind::Image { data_url, .. } => {
-                out.push_str(&format!(
-                    "<image x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
-                    escape_xml(data_url)
-                ));
+            ElementKind::Image { data_url, crop, .. } => {
+                if let Some(c) = crop {
+                    let cw = c.width.clamp(0.01, 1.0);
+                    let ch = c.height.clamp(0.01, 1.0);
+                    let full_w = ew / cw;
+                    let full_h = eh / ch;
+                    let full_x = x1 - c.x.clamp(0.0, 1.0) * full_w;
+                    let full_y = y1 - c.y.clamp(0.0, 1.0) * full_h;
+                    let clip_id = format!("crop-{}", escape_xml(&el.id));
+                    out.push_str(&format!(
+                        "<defs><clipPath id=\"{clip_id}\"><rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\"/></clipPath></defs>\n<g opacity=\"{opacity:.2}\"{rot} clip-path=\"url(#{clip_id})\"><image x=\"{full_x:.1}\" y=\"{full_y:.1}\" width=\"{full_w:.1}\" height=\"{full_h:.1}\" href=\"{}\" preserveAspectRatio=\"none\"/></g>\n",
+                        escape_xml(data_url)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "<image x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
+                        escape_xml(data_url)
+                    ));
+                }
             }
             ElementKind::PdfDocument {
                 filename,

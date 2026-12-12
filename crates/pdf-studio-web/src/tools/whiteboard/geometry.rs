@@ -341,17 +341,145 @@ pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> 
     }
 }
 
+/// Non-destructive Excalidraw-style image cropping via resize handles.
+/// Trims the visible frame in place while updating normalized `ImageCrop` coordinates.
+pub fn apply_crop_to_element(
+    orig: &WhiteboardElement,
+    handle: ResizeHandle,
+    dx: f64,
+    dy: f64,
+) -> WhiteboardElement {
+    let mut out = orig.clone();
+    let ElementKind::Image { crop, .. } = &mut out.kind else {
+        return out;
+    };
+    let c = crop.unwrap_or_default();
+    let (ox1, oy1, ox2, oy2) = orig.bounds();
+    let ow = (ox2 - ox1).max(1.0);
+    let oh = (oy2 - oy1).max(1.0);
+    let full_w = ow / c.width.clamp(0.01, 1.0);
+    let full_h = oh / c.height.clamp(0.01, 1.0);
+    let full_x = ox1 - c.x.clamp(0.0, 1.0) * full_w;
+    let full_y = oy1 - c.y.clamp(0.0, 1.0) * full_h;
+    let full_x2 = full_x + full_w;
+    let full_y2 = full_y + full_h;
+
+    // Rotate drag delta into the element's local frame
+    let (ldx, ldy) = if orig.angle.abs() > 1e-4 {
+        let cos = (-orig.angle).cos();
+        let sin = (-orig.angle).sin();
+        (dx * cos - dy * sin, dx * sin + dy * cos)
+    } else {
+        (dx, dy)
+    };
+
+    let min_w = (full_w * 0.05).max(16.0).min(full_w);
+    let min_h = (full_h * 0.05).max(16.0).min(full_h);
+
+    let mut nx1 = ox1;
+    let mut ny1 = oy1;
+    let mut nx2 = ox2;
+    let mut ny2 = oy2;
+
+    match handle {
+        ResizeHandle::NW => {
+            nx1 = (ox1 + ldx).clamp(full_x, ox2 - min_w);
+            ny1 = (oy1 + ldy).clamp(full_y, oy2 - min_h);
+        }
+        ResizeHandle::N => {
+            ny1 = (oy1 + ldy).clamp(full_y, oy2 - min_h);
+        }
+        ResizeHandle::NE => {
+            nx2 = (ox2 + ldx).clamp(ox1 + min_w, full_x2);
+            ny1 = (oy1 + ldy).clamp(full_y, oy2 - min_h);
+        }
+        ResizeHandle::E => {
+            nx2 = (ox2 + ldx).clamp(ox1 + min_w, full_x2);
+        }
+        ResizeHandle::SE => {
+            nx2 = (ox2 + ldx).clamp(ox1 + min_w, full_x2);
+            ny2 = (oy2 + ldy).clamp(oy1 + min_h, full_y2);
+        }
+        ResizeHandle::S => {
+            ny2 = (oy2 + ldy).clamp(oy1 + min_h, full_y2);
+        }
+        ResizeHandle::SW => {
+            nx1 = (ox1 + ldx).clamp(full_x, ox2 - min_w);
+            ny2 = (oy2 + ldy).clamp(oy1 + min_h, full_y2);
+        }
+        ResizeHandle::W => {
+            nx1 = (ox1 + ldx).clamp(full_x, ox2 - min_w);
+        }
+        ResizeHandle::Rotate => return out,
+    }
+
+    let cx = ((nx1 - full_x) / full_w).clamp(0.0, 0.99);
+    let cy = ((ny1 - full_y) / full_h).clamp(0.0, 0.99);
+    let cw = ((nx2 - nx1) / full_w).clamp(0.01, 1.0 - cx);
+    let ch = ((ny2 - ny1) / full_h).clamp(0.01, 1.0 - cy);
+
+    out.x = nx1;
+    out.y = ny1;
+    out.width = (nx2 - nx1).max(1.0);
+    out.height = (ny2 - ny1).max(1.0);
+    *crop = if cx <= 1e-3 && cy <= 1e-3 && cw >= 0.999 && ch >= 0.999 {
+        None
+    } else {
+        Some(pdf_studio_core::whiteboard::ImageCrop {
+            x: cx,
+            y: cy,
+            width: cw,
+            height: ch,
+        })
+    };
+    out
+}
+
+/// Restores a cropped image back to its full uncropped frame in place.
+pub fn reset_image_crop(el: &mut WhiteboardElement) {
+    let ElementKind::Image { crop, .. } = &mut el.kind else {
+        return;
+    };
+    let Some(c) = crop.take() else {
+        return;
+    };
+    let (ox1, oy1, ox2, oy2) = el.bounds();
+    let ow = (ox2 - ox1).max(1.0);
+    let oh = (oy2 - oy1).max(1.0);
+    let full_w = ow / c.width.clamp(0.01, 1.0);
+    let full_h = oh / c.height.clamp(0.01, 1.0);
+    el.x = ox1 - c.x.clamp(0.0, 1.0) * full_w;
+    el.y = oy1 - c.y.clamp(0.0, 1.0) * full_h;
+    el.width = full_w;
+    el.height = full_h;
+}
+
 pub fn hit_test_page<'a>(
     page: &'a WhiteboardPage,
     wx: f64,
     wy: f64,
 ) -> Option<&'a WhiteboardElement> {
-    let mut sorted: Vec<&WhiteboardElement> = page.elements.iter().collect();
-    sorted.sort_by_key(|e| e.z_index);
-    sorted
-        .into_iter()
-        .rev()
-        .find(|el| hit_test_element(el, wx, wy, page.camera.zoom))
+    let zoom = page.camera.zoom;
+    let pad = (14.0 / zoom.max(0.2)).max(14.0);
+    let mut best: Option<(i64, usize, &'a WhiteboardElement)> = None;
+    for (idx, el) in page.elements.iter().enumerate() {
+        if let Some((best_z, best_idx, _)) = best {
+            if el.z_index < best_z || (el.z_index == best_z && idx < best_idx) {
+                continue;
+            }
+        }
+        if el.angle.abs() <= 1e-4 {
+            let (x1, y1, x2, y2) = el.bounds();
+            let extra = pad + el.style.stroke_width * 0.5;
+            if wx < x1 - extra || wx > x2 + extra || wy < y1 - extra || wy > y2 + extra {
+                continue;
+            }
+        }
+        if hit_test_element(el, wx, wy, zoom) {
+            best = Some((el.z_index, idx, el));
+        }
+    }
+    best.map(|(_, _, el)| el)
 }
 
 pub fn selection_bounds(

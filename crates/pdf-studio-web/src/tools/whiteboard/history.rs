@@ -32,6 +32,7 @@ impl HistoryStack {
                     data_url,
                     natural_width,
                     natural_height,
+                    crop,
                 } => {
                     if !data_url.is_empty() {
                         self.blobs
@@ -51,6 +52,7 @@ impl HistoryStack {
                             data_url: String::new(),
                             natural_width: *natural_width,
                             natural_height: *natural_height,
+                            crop: *crop,
                         },
                         group_ids: el.group_ids.clone(),
                         locked: el.locked,
