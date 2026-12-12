@@ -333,7 +333,7 @@ pub fn NotebookSidebar(
                                     }.into_any()
                                 } else {
                                     view! {
-                                        <button type="button" class="wb-tree-label" title=name.clone() on:click=open on:dblclick=double_click>{name}</button>
+                                        <button type="button" class="wb-tree-label" title=name.clone() on:click=open on:dblclick=double_click>{name.clone()}</button>
                                         {(count > 0 || kind != Kind::Page).then(|| view! { <span class="wb-tree-count">{count}</span> })}
                                         <div class="wb-tree-row-actions">
                                             {if kind == Kind::Page {
