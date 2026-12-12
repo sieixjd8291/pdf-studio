@@ -88,6 +88,8 @@ enum DragAction {
     },
     Lasso {
         points: Vec<[f64; 2]>,
+        base_selection: HashSet<String>,
+        candidates: HashSet<String>,
     },
     Laser,
     Erase,
@@ -130,9 +132,10 @@ const FILL_SWATCHES: [&str; 7] = [
     "#e9ecef",
 ];
 
-const CANVAS_BG_SWATCHES: [(&str, Option<&str>); 6] = [
+const CANVAS_BG_SWATCHES: [(&str, Option<&str>); 7] = [
     ("Theme default", None),
     ("Pure white", Some("#ffffff")),
+    ("Pure black", Some("#000000")),
     ("Cool gray", Some("#f8f9fa")),
     ("Soft blue", Some("#f5faff")),
     ("Warm paper", Some("#fffce8")),
@@ -241,6 +244,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let draw_to_shape = RwSignal::new(true);
+    let pen_mode = RwSignal::new(false);
     let eraser_mode = RwSignal::new(EraserMode::Stroke);
     let eraser_radius = RwSignal::new(14.0f64);
     let minimap_open = RwSignal::new(true);
@@ -381,15 +385,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
                     let laser_snap = laser_inner.borrow().clone();
                     let eraser_snap = eraser_inner.borrow().clone();
-                    let (marquee, lasso_snap) = match &*drag_inner.borrow() {
+                    let (marquee, lasso_snap, lasso_cands) = match &*drag_inner.borrow() {
                         DragAction::Marquee {
                             start_wx,
                             start_wy,
                             curr_wx,
                             curr_wy,
-                        } => (Some((*start_wx, *start_wy, *curr_wx, *curr_wy)), None),
-                        DragAction::Lasso { points } => (None, Some(points.clone())),
-                        _ => (None, None),
+                        } => (Some((*start_wx, *start_wy, *curr_wx, *curr_wy)), None, None),
+                        DragAction::Lasso {
+                            points, candidates, ..
+                        } => (None, Some(points.clone()), Some(candidates.clone())),
+                        _ => (None, None, None),
                     };
 
                     let canvas_el: &HtmlCanvasElement = &canvas;
@@ -397,6 +403,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         selected_ids: &sel,
                         marquee,
                         lasso_points: lasso_snap.as_deref(),
+                        lasso_candidates: lasso_cands.as_ref(),
                         laser_trail: &laser_snap,
                         eraser_trail: &eraser_snap,
                         now_ms: now,
@@ -1431,6 +1438,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 let mut tr = tracker_rc.borrow_mut();
                 if ptype == "pen" {
                     tr.last_pen_ms = ts;
+                    if !pen_mode.try_get_untracked().unwrap_or(false) {
+                        let _ = pen_mode.try_set(true);
+                    }
                 }
                 if ptype == "touch" && tr.pointers.is_empty() {
                     tr.touch_start_ms = ts;
@@ -1500,8 +1510,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
 
             let tool = active_tool.try_get_untracked().unwrap_or_default();
+            let pen_active = pen_mode.try_get_untracked().unwrap_or(false);
             let is_pan = nb.view_mode
                 || tool == WhiteboardTool::Hand
+                || (pen_active && ptype == "touch")
                 || ev.button() == 1
                 || ev.button() == 2
                 || space_down.try_get_untracked().unwrap_or(false);
@@ -1528,11 +1540,16 @@ pub fn WhiteboardView() -> impl IntoView {
             }
 
             if tool == WhiteboardTool::Lasso {
-                if !ev.shift_key() {
+                let base_selection = if ev.shift_key() {
+                    selected_ids.try_get_untracked().unwrap_or_default()
+                } else {
                     let _ = selected_ids.try_set(HashSet::new());
-                }
+                    HashSet::new()
+                };
                 *drag_rc.borrow_mut() = DragAction::Lasso {
                     points: vec![[raw_wx, raw_wy]],
+                    base_selection,
+                    candidates: HashSet::new(),
                 };
                 redraw();
                 return;
@@ -2140,7 +2157,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
                 }
-                DragAction::Lasso { mut points } => {
+                DragAction::Lasso {
+                    mut points,
+                    base_selection,
+                    ..
+                } => {
                     if let Some(nb) = notebook.try_get_untracked() {
                         if let Some(p) = nb.active_page() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
@@ -2152,9 +2173,13 @@ pub fn WhiteboardView() -> impl IntoView {
                             {
                                 points.push([raw_wx, raw_wy]);
                             }
-                            let ids = elements_in_lasso(p, &points);
-                            let _ = selected_ids.try_set(ids);
-                            *drag_rc.borrow_mut() = DragAction::Lasso { points };
+                            let mut cands = elements_in_lasso(p, &points);
+                            expand_group_selection(p, &mut cands);
+                            *drag_rc.borrow_mut() = DragAction::Lasso {
+                                points,
+                                base_selection,
+                                candidates: cands,
+                            };
                             redraw();
                         }
                     }
@@ -2312,7 +2337,20 @@ pub fn WhiteboardView() -> impl IntoView {
                         persist(&nb);
                     }
                 }
-                DragAction::Marquee { .. } | DragAction::Lasso { .. } | DragAction::Laser => {
+                DragAction::Lasso {
+                    mut base_selection,
+                    candidates,
+                    ..
+                } => {
+                    base_selection.extend(candidates);
+                    let has_sel = !base_selection.is_empty();
+                    let _ = selected_ids.try_set(base_selection);
+                    if has_sel && !tool_locked.try_get_untracked().unwrap_or(false) {
+                        let _ = active_tool.try_set(WhiteboardTool::Select);
+                    }
+                    redraw();
+                }
+                DragAction::Marquee { .. } | DragAction::Laser => {
                     redraw();
                 }
                 _ => {}

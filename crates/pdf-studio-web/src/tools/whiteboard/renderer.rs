@@ -56,6 +56,7 @@ pub struct RenderOverlay<'a> {
     pub selected_ids: &'a HashSet<String>,
     pub marquee: Option<(f64, f64, f64, f64)>,
     pub lasso_points: Option<&'a [[f64; 2]]>,
+    pub lasso_candidates: Option<&'a HashSet<String>>,
     pub laser_trail: &'a [TrailPoint],
     pub eraser_trail: &'a [TrailPoint],
     pub now_ms: f64,
@@ -142,6 +143,37 @@ pub fn render_page_to_canvas(
         ctx.stroke_rect(rx, ry, rw, rh);
     ctx.restore();
 }
+
+    // Lasso live candidate preview highlights
+    if let Some(cands) = overlay.lasso_candidates {
+        if !cands.is_empty() {
+            let inv = 1.0 / page.camera.zoom.max(0.2);
+            let pad = 4.0 * inv;
+            ctx.save();
+            ctx.set_stroke_style_str("rgba(99, 102, 241, 0.85)");
+            ctx.set_fill_style_str("rgba(99, 102, 241, 0.12)");
+            ctx.set_line_width(1.6 * inv);
+            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.4 * inv);
+            for el in &ordered {
+                if !cands.contains(&el.id) {
+                    continue;
+                }
+                let (x1, y1, x2, y2) = el.bounds();
+                let cx = (x1 + x2) * 0.5;
+                let cy = (y1 + y2) * 0.5;
+                ctx.save();
+                if el.angle.abs() > 1e-4 {
+                    let _ = ctx.translate(cx, cy);
+                    let _ = ctx.rotate(el.angle);
+                    let _ = ctx.translate(-cx, -cy);
+                }
+                ctx.fill_rect(x1 - pad, y1 - pad, (x2 - x1) + pad * 2.0, (y2 - y1) + pad * 2.0);
+                ctx.stroke_rect(x1 - pad, y1 - pad, (x2 - x1) + pad * 2.0, (y2 - y1) + pad * 2.0);
+                ctx.restore();
+            }
+            ctx.restore();
+        }
+    }
 
     // Lasso polygon overlay
     if let Some(poly) = overlay.lasso_points {
