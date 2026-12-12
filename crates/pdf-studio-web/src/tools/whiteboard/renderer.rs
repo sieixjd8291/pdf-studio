@@ -247,9 +247,14 @@ pub fn render_page_to_canvas(
         );
     }
 
-    // Selection chrome
+    // Selection chrome (hidden while inline text editor is active for the selected text element)
     if !overlay.selected_ids.is_empty() {
-        draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+        let hide_for_text_edit = overlay.editing_text_id.is_some_and(|edit_id| {
+            overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(edit_id)
+        });
+        if !hide_for_text_edit {
+            draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+        }
     }
 
     // Excalidraw-style element snap-binding highlight (when snapping arrow <-> element/text)
@@ -398,6 +403,7 @@ fn hex_to_rgb_tuple(hex: &str) -> (u8, u8, u8) {
 }
 
 fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>, is_dark: bool) {
+    let _ = cur.is_stylus;
     ctx.save();
     if cur.is_laser {
         let (r, g, b) = hex_to_rgb_tuple(cur.color);
@@ -413,22 +419,21 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         return;
     }
 
-    let rad = cur.radius_px.clamp(3.0, 64.0);
-    // Outer contrast halo so cursor is readable over any background
-    ctx.begin_path();
-    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 0.8, 0.0, std::f64::consts::TAU);
-    ctx.set_stroke_style_str(if is_dark {
-        "rgba(0, 0, 0, 0.65)"
-    } else {
-        "rgba(255, 255, 255, 0.85)"
-    });
-    ctx.set_line_width(2.0);
-    ctx.stroke();
-
-    // Inner crisp ring
-    ctx.begin_path();
-    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
     if cur.is_eraser {
+        let rad = cur.radius_px.clamp(3.0, 64.0);
+        // Outer contrast halo so eraser ring is readable over any background
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 0.8, 0.0, std::f64::consts::TAU);
+        ctx.set_stroke_style_str(if is_dark {
+            "rgba(0, 0, 0, 0.65)"
+        } else {
+            "rgba(255, 255, 255, 0.85)"
+        });
+        ctx.set_line_width(2.0);
+        ctx.stroke();
+
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
         ctx.set_fill_style_str(if is_dark {
             "rgba(248, 250, 252, 0.10)"
         } else {
@@ -439,21 +444,28 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         ctx.set_line_width(1.3);
         ctx.stroke();
     } else {
-        let stroke_col = if cur.color == "transparent" {
-            if is_dark { "#e2e8f0" } else { "#1e1e1e" }
+        // Single clean filled circular dot matching selected stroke color & proportional to brush width * zoom
+        let rad = cur.radius_px.clamp(2.0, 64.0);
+        let fill_col = if cur.color == "transparent" {
+            if is_dark {
+                "#e2e8f0".to_string()
+            } else {
+                "#1e1e1e".to_string()
+            }
         } else {
-            cur.color
+            resolve_theme_stroke(cur.color, is_dark)
         };
-        ctx.set_stroke_style_str(stroke_col);
-        ctx.set_line_width(1.4);
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&fill_col);
+        ctx.fill();
+        ctx.set_stroke_style_str(if is_dark {
+            "rgba(255, 255, 255, 0.35)"
+        } else {
+            "rgba(0, 0, 0, 0.25)"
+        });
+        ctx.set_line_width(1.0);
         ctx.stroke();
-        // Stylus hover center nib indicator
-        if cur.is_stylus || rad >= 7.0 {
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.4, 0.0, std::f64::consts::TAU);
-            ctx.set_fill_style_str(stroke_col);
-            ctx.fill();
-        }
     }
     ctx.restore();
 }
