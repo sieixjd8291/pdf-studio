@@ -2548,7 +2548,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Minimap click-to-pan navigation
     let on_minimap_click = {
-        let mm_tf = minimap_transform.clone();
+        let mm_tf = StoredValue::new_local(minimap_transform.clone());
         move |ev: web_sys::MouseEvent| {
             let Some(mm) = minimap_ref.get_untracked() else {
                 return;
@@ -2560,7 +2560,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let srect = stage.get_bounding_client_rect();
             let mx = ev.client_x() as f64 - mrect.left();
             let my = ev.client_y() as f64 - mrect.top();
-            let (ox_w, oy_w, scale) = *mm_tf.borrow();
+            let (ox_w, oy_w, scale) = mm_tf.with_value(|tf| *tf.borrow());
             let wx = ox_w + mx / scale.max(1e-6);
             let wy = oy_w + my / scale.max(1e-6);
             let _ = notebook.try_update(|nb| {
