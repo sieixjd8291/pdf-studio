@@ -2970,6 +2970,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let persist_for_sidebar = persist_notebook.clone();
     let persist_for_mode_banners = persist_notebook.clone();
+    let persist_for_quick_controls = Arc::clone(&persist_notebook);
 
     view! {
         <div class="wb-shell">
@@ -3317,11 +3318,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 // Top-Right Quick Controls (Grid, Snap, Canvas Settings & Export Menu)
                 {move || {
                     let nb = notebook.get();
-                    let persist_grid = persist_notebook.clone();
-                    let persist_snap = persist_notebook.clone();
-                    let persist_bg = persist_notebook.clone();
-                    let persist_zen = persist_notebook.clone();
-                    let persist_view = persist_notebook.clone();
+                    let persist_grid = Arc::clone(&persist_for_quick_controls);
+                    let persist_snap = Arc::clone(&persist_for_quick_controls);
+                    let persist_bg = Arc::clone(&persist_for_quick_controls);
+                    let persist_zen = Arc::clone(&persist_for_quick_controls);
+                    let persist_view = Arc::clone(&persist_for_quick_controls);
                     let clr = clear_canvas.clone();
 
                     (!nb.zen_mode).then(|| view! {
