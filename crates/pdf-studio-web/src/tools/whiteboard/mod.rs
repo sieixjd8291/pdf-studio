@@ -7,7 +7,9 @@ pub mod history;
 pub mod renderer;
 pub mod sidebar;
 
+use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::toast::use_toast;
+use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{load_local_notebook, next_uid, now_ms, save_local_notebook};
 use crate::supabase::{enqueue_cloud_notebook_save, load_cloud_notebook, use_auth};
@@ -27,6 +29,7 @@ use geometry::{
 };
 use history::HistoryStack;
 use leptos::prelude::*;
+use pdf_studio_core::email_validation::validate_official_email;
 use pdf_studio_core::whiteboard::{
     export_page_to_excalidraw_json, import_notebook_or_excalidraw_json, merge_notebooks,
     ArrowBinding, ArrowRouting, Arrowhead, ElementKind, ElementStyle, EraserMode, FillStyle,
@@ -613,10 +616,24 @@ pub fn WhiteboardView() -> impl IntoView {
     let file_input_ref = NodeRef::<leptos::html::Input>::new();
     let json_input_ref = NodeRef::<leptos::html::Input>::new();
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
+    let cloud_status = RwSignal::new(if auth.user.get_untracked().is_some() {
+        "synced"
+    } else {
+        "local"
+    });
+    let account_menu_open = RwSignal::new(false);
+    let auth_modal_open = RwSignal::new(false);
+    let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
+    let profile_open = RwSignal::new(false);
 
     // Debounced local + cloud persistence so rapid pen strokes and erases never
     // block the pointerup frame with synchronous JSON serialization / localStorage writes.
     let schedule_persist = move || {
+        if auth.user.try_get_untracked().flatten().is_some() {
+            let _ = cloud_status.try_set("syncing");
+        } else {
+            let _ = cloud_status.try_set("local");
+        }
         if let Some(win) = web_sys::window() {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
@@ -628,6 +645,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some(u) = auth.user.try_get_untracked().flatten() {
                         let tombs = page_tombstones.get_value();
                         enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
+                        let _ = cloud_status.try_set("synced");
+                    } else {
+                        let _ = cloud_status.try_set("local");
                     }
                 });
             });
@@ -644,13 +664,37 @@ pub fn WhiteboardView() -> impl IntoView {
         Arc::new(move |_nb: &NotebookWorkspace| {
             schedule_persist();
         });
+    let sync_cloud_now: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let Some(u) = auth.user.try_get_untracked().flatten() else {
+            let _ = cloud_status.try_set("local");
+            return;
+        };
+        if let Some(win) = web_sys::window() {
+            if let Some(prev) = persist_timer.get_value() {
+                win.clear_timeout_with_handle(prev);
+                persist_timer.set_value(None);
+            }
+        }
+        let _ = cloud_status.try_set("syncing");
+        let _ = notebook.try_with_untracked(|latest| {
+            save_local_notebook(latest);
+            let tombs = page_tombstones.get_value();
+            enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
+        });
+        toast.info("Syncing Whiteboard to Cloud…");
+        let _ = cloud_status.try_set("synced");
+    });
 
     // Cloud notebook load when authenticated
     {
         Effect::new(move |_| {
+            let _ = account_menu_open.try_set(false);
             let Some(u) = auth.user.get() else {
+                let _ = cloud_status.try_set("local");
                 return;
             };
+            let _ = auth_modal_open.try_set(false);
+            let _ = cloud_status.try_set("syncing");
             let uid = u.uid.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some((cloud_nb, mut cloud_tombs)) = load_cloud_notebook(&uid).await {
@@ -674,6 +718,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         *local = merged;
                     });
                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                }
+                if auth.user.try_get_untracked().flatten().is_some_and(|user| user.uid == uid) {
+                    let _ = cloud_status.try_set("synced");
                 }
             });
         });
@@ -4349,6 +4396,8 @@ pub fn WhiteboardView() -> impl IntoView {
     });
 
     let persist_for_sidebar = persist_notebook.clone();
+    let sync_for_sidebar = Arc::clone(&sync_cloud_now);
+    let sync_for_account = Arc::clone(&sync_cloud_now);
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
@@ -4366,6 +4415,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let zen = notebook.get().zen_mode;
                 (sidebar_open.get() && !zen).then(|| {
                     let p_sb = persist_for_sidebar.clone();
+                    let s_sb = Arc::clone(&sync_for_sidebar);
                     view! {
                         <NotebookSidebar
                             notebook=notebook
@@ -4373,6 +4423,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             sidebar_open=sidebar_open
                             page_tombstones=page_tombstones
                             persist_notebook=p_sb
+                            cloud_status=cloud_status
+                            on_sync_now=s_sb
+                            on_open_auth=Callback::new(move |mode: AuthMode| {
+                                auth_modal_mode.set(mode);
+                                auth_modal_open.set(true);
+                            })
                         />
                     }
                 })
@@ -6346,15 +6402,148 @@ pub fn WhiteboardView() -> impl IntoView {
                     let persist_zen = Arc::clone(&persist_for_quick_controls);
                     let persist_view = Arc::clone(&persist_for_quick_controls);
                     let clr = clear_canvas.clone();
+                    let sync_acc = Arc::clone(&sync_for_account);
 
                     (!nb.zen_mode).then(|| view! {
                         <div class="wb-top-right">
+                            {move || match auth.user.get() {
+                                Some(user) => {
+                                    let initial = user
+                                        .email
+                                        .as_deref()
+                                        .and_then(|e| e.chars().next())
+                                        .unwrap_or('U')
+                                        .to_ascii_uppercase();
+                                    let email_txt = user.email.clone().unwrap_or_default();
+                                    let provider_label = user
+                                        .email
+                                        .as_deref()
+                                        .and_then(|e| validate_official_email(e).provider_name)
+                                        .unwrap_or_else(|| "Official Account".to_string());
+                                    let sync_btn = Arc::clone(&sync_acc);
+                                    view! {
+                                        <div class="latex-toolbar-account">
+                                            <button
+                                                id="btn-wb-account-profile"
+                                                type="button"
+                                                class="icon-button latex-toolbar-icon latex-account-profile"
+                                                aria-label="Whiteboard account and cloud sync"
+                                                title="Whiteboard account and cloud sync"
+                                                aria-expanded=move || account_menu_open.get().to_string()
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    let _ = show_more_tools.try_set(false);
+                                                    let _ = show_zoom_menu.try_set(false);
+                                                    let _ = account_menu_open.try_update(|v| *v = !*v);
+                                                }
+                                            >
+                                                <span aria-hidden="true">{initial.to_string()}</span>
+                                            </button>
+                                            {move || account_menu_open.get().then(|| {
+                                                let sync_click = Arc::clone(&sync_btn);
+                                                let email_inner = email_txt.clone();
+                                                let provider_inner = provider_label.clone();
+                                                view! {
+                                                    <div class="account-menu-popover" role="menu">
+                                                        <div class="account-profile-row">
+                                                            <div class="account-avatar">{initial.to_string()}</div>
+                                                            <div class="account-info">
+                                                                <span class="account-email">{email_inner}</span>
+                                                                <span class="account-provider-tag">
+                                                                    <Icon kind=IconKind::ShieldCheck size=12 />
+                                                                    <span>{provider_inner}</span>
+                                                                </span>
+                                                            </div>
+                                                        </div>
+                                                        <div class="account-menu-actions">
+                                                            <button
+                                                                type="button"
+                                                                class="btn secondary btn-sm"
+                                                                title="Sync whiteboard with Cloud now"
+                                                                on:click=move |_| {
+                                                                    let _ = account_menu_open.try_set(false);
+                                                                    sync_click();
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::Cloud size=13 />
+                                                                <span>{move || match cloud_status.get() {
+                                                                    "syncing" => "Syncing…",
+                                                                    "synced" => "Saved to Cloud",
+                                                                    "error" => "Sync error · Retry",
+                                                                    _ => "Sync Now",
+                                                                }}</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="btn secondary btn-sm"
+                                                                on:click=move |_| {
+                                                                    let _ = account_menu_open.try_set(false);
+                                                                    let _ = profile_open.try_set(true);
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::User size=13 />
+                                                                <span>"Account details"</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="btn quiet btn-sm account-signout"
+                                                                on:click=move |_| {
+                                                                    let _ = account_menu_open.try_set(false);
+                                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                                        auth.sign_out().await;
+                                                                    });
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::LogOut size=13 />
+                                                                <span>"Sign Out"</span>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })}
+                                        </div>
+                                    }.into_any()
+                                }
+                                None => view! {
+                                    <div class="auth-header-toggle" role="group" aria-label="Whiteboard account">
+                                        <button
+                                            type="button"
+                                            id="btn-signin-wb"
+                                            class="btn quiet btn-sm"
+                                            aria-label="Log in"
+                                            title="Log in"
+                                            on:click=move |_| {
+                                                let _ = auth_modal_mode.try_set(AuthMode::SignIn);
+                                                let _ = auth_modal_open.try_set(true);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::LogIn size=13 />
+                                            <span class="wb-pill-label">"Log In"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            id="btn-signup-wb"
+                                            class="btn secondary btn-sm"
+                                            aria-label="Sign up"
+                                            title="Sign up"
+                                            on:click=move |_| {
+                                                let _ = auth_modal_mode.try_set(AuthMode::SignUp);
+                                                let _ = auth_modal_open.try_set(true);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::UserPlus size=13 />
+                                            <span class="wb-pill-label">"Sign Up"</span>
+                                        </button>
+                                    </div>
+                                }.into_any(),
+                            }}
                             <div class="wb-menu-wrap">
                                 <button
                                     type="button"
                                     class="wb-pill-btn primary"
                                     title="Canvas settings, Grid, & Export"
                                     on:click=move |_| {
+                                        let _ = account_menu_open.try_set(false);
                                         let _ = show_more_tools.try_set(false);
                                         let _ = show_zoom_menu.try_set(false);
                                         let _ = show_menu.try_update(|v| *v = !*v);
@@ -8300,6 +8489,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     }}
                 </div>
             </div>
+
+            <AuthModal
+                is_open=auth_modal_open
+                initial_mode=auth_modal_mode.get()
+                on_close=Callback::new(move |_| auth_modal_open.set(false))
+            />
+
+            <UserProfile
+                is_open=profile_open
+                on_close=Callback::new(move |_| profile_open.set(false))
+            />
         </div>
     }
 }

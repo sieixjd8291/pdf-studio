@@ -1,6 +1,8 @@
 //! Whiteboard explorer: folders contain notebooks, notebooks contain pages.
+use crate::components::auth_modal::AuthMode;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{next_uid, now_ms};
+use crate::supabase::use_auth;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardNotebook, WhiteboardPage};
 use std::collections::{HashMap, HashSet};
@@ -130,7 +132,11 @@ pub fn NotebookSidebar(
     sidebar_open: RwSignal<bool>,
     page_tombstones: StoredValue<HashMap<String, u64>>,
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
+    cloud_status: RwSignal<&'static str>,
+    on_sync_now: Arc<dyn Fn() + Send + Sync>,
+    on_open_auth: Callback<AuthMode>,
 ) -> impl IntoView {
+    let auth = use_auth();
     let search = RwSignal::new(String::new());
     let show_drafts = RwSignal::new(false);
     let editing = RwSignal::new(None::<String>);
@@ -532,6 +538,47 @@ pub fn NotebookSidebar(
                         }
                     }).collect_view().into_any()
                 })}
+            </div>
+            <div
+                class="wb-sidebar-foot"
+                style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-muted, var(--secondary)); flex-shrink: 0;"
+            >
+                {move || if auth.user.get().is_some() {
+                    let status = cloud_status.get();
+                    let label = match status {
+                        "syncing" => "Syncing…",
+                        "synced" => "Saved to Cloud",
+                        "error" => "Sync error · Retry",
+                        _ => "Sync Now",
+                    };
+                    let sync_fn = Arc::clone(&on_sync_now);
+                    view! {
+                        <button
+                            type="button"
+                            class="btn quiet btn-sm"
+                            style="padding: 2px 6px; font-size: 11px; height: auto; display: inline-flex; align-items: center; gap: 5px;"
+                            title="Sync whiteboard with Cloud now"
+                            on:click=move |_| sync_fn()
+                        >
+                            <Icon kind=IconKind::Cloud size=12 />
+                            <span>{label}</span>
+                        </button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <span>"Local Storage"</span>
+                        <button
+                            type="button"
+                            class="btn quiet btn-sm"
+                            style="padding: 2px 6px; font-size: 11px; height: auto; display: inline-flex; align-items: center; gap: 4px;"
+                            title="Sign in to sync notebooks to Cloud"
+                            on:click=move |_| on_open_auth.run(AuthMode::SignIn)
+                        >
+                            <Icon kind=IconKind::LogIn size=11 />
+                            <span>"Sign in"</span>
+                        </button>
+                    }.into_any()
+                }}
             </div>
         </aside>
     }
