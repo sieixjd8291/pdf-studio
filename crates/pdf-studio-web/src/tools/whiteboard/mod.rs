@@ -3405,7 +3405,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let t_now = now_ms() as f64;
                             let sid = *laser_sid_rc.borrow();
                             let mut tr = laser_rc.borrow_mut();
-                            for (ssx, ssy, _) in samples {
+                            for (ssx, ssy, _, _) in samples {
                                 let (wx, wy) = screen_to_world(&p.camera, ssx, ssy);
                                 if let Some(last) = tr.last() {
                                     if last.stroke_id == sid && (wx - last.x).hypot(wy - last.y) < 1.2 {
@@ -3438,7 +3438,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     {
                         let mut tr = eraser_rc.borrow_mut();
-                        for (ssx, ssy, _) in &samples {
+                        for (ssx, ssy, _, _) in &samples {
                             let (wx, wy) = screen_to_world(&cam, *ssx, *ssy);
                             sweep.push((wx, wy));
                             tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: 0 });
@@ -5553,7 +5553,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 class="wb-seg-btn"
                                 style="padding:2px 7px;min-width:24px;"
                                 title="Next PDF page"
-                                disabled=move || cur + 1 >= total
+                                disabled={move || cur + 1 >= total}
                                 on:click=move |_| {
                                     if cur + 1 >= total {
                                         return;
@@ -7339,7 +7339,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 <button
                                                     type="button"
                                                     class="wb-seg-btn"
-                                                    disabled=move || cur_pg + 1 >= total_pgs
+                                                    disabled={move || cur_pg + 1 >= total_pgs}
                                                     on:click=move |_| {
                                                         let mut out = None;
                                                         let mut target_pg = None;
