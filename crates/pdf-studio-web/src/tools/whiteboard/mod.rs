@@ -54,6 +54,8 @@ enum DragAction {
         start_sy: f64,
         orig_cx: f64,
         orig_cy: f64,
+        is_right_button: bool,
+        moved: bool,
     },
     Pinch {
         start_dist: f64,
@@ -245,6 +247,74 @@ fn is_input_focused() -> bool {
         .dyn_ref::<HtmlElement>()
         .map(|el| el.is_content_editable())
         .unwrap_or(false)
+}
+
+/// Iterative Ramer-Douglas-Peucker decimation for freehand strokes, keeping
+/// matching pressure samples so strokes stay smooth while cutting point count.
+fn decimate_freehand_points(points: &mut Vec<[f64; 2]>, pressures: &mut Vec<f64>, eps: f64) {
+    let n = points.len();
+    if n <= 6 || eps <= 0.0 {
+        return;
+    }
+    let eps_sq = eps * eps;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = points[start];
+        let b = points[end];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let ab_len_sq = abx * abx + aby * aby;
+        let mut max_d_sq = -1.0f64;
+        let mut max_idx = start;
+        for (i, p) in points.iter().enumerate().take(end).skip(start + 1) {
+            let d_sq = if ab_len_sq < 1e-12 {
+                let dx = p[0] - a[0];
+                let dy = p[1] - a[1];
+                dx * dx + dy * dy
+            } else {
+                let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / ab_len_sq).clamp(0.0, 1.0);
+                let proj_x = a[0] + t * abx;
+                let proj_y = a[1] + t * aby;
+                let dx = p[0] - proj_x;
+                let dy = p[1] - proj_y;
+                dx * dx + dy * dy
+            };
+            if d_sq > max_d_sq {
+                max_d_sq = d_sq;
+                max_idx = i;
+            }
+        }
+        if max_d_sq > eps_sq {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+    let has_pressures = pressures.len() == n;
+    let mut new_pts = Vec::with_capacity(n / 2 + 2);
+    let mut new_prs = if has_pressures {
+        Vec::with_capacity(n / 2 + 2)
+    } else {
+        Vec::new()
+    };
+    for i in 0..n {
+        if keep[i] {
+            new_pts.push(points[i]);
+            if has_pressures {
+                new_prs.push(pressures[i]);
+            }
+        }
+    }
+    *points = new_pts;
+    if has_pressures {
+        *pressures = new_prs;
+    }
 }
 
 fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
@@ -454,6 +524,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let suppress_next_context_menu: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let persist_timer = StoredValue::new(Option::<i32>::None);
+    let wheel_sync_timer = StoredValue::new(Option::<i32>::None);
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
@@ -464,15 +537,36 @@ pub fn WhiteboardView() -> impl IntoView {
     let json_input_ref = NodeRef::<leptos::html::Input>::new();
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
 
-    // Persist locally and enqueue cloud sync when signed in
-    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
-        Arc::new(move |nb: &NotebookWorkspace| {
-        save_local_notebook(nb);
-        if let Some(u) = auth.user.try_get_untracked().flatten() {
-            let tombs = page_tombstones.get_value();
-            enqueue_cloud_notebook_save(u.uid, nb.clone(), tombs);
+    // Debounced local + cloud persistence so rapid pen strokes and erases never
+    // block the pointerup frame with synchronous JSON serialization / localStorage writes.
+    let schedule_persist = move || {
+        if let Some(win) = web_sys::window() {
+            if let Some(prev) = persist_timer.get_value() {
+                win.clear_timeout_with_handle(prev);
+            }
+            let cb = Closure::once(move || {
+                persist_timer.set_value(None);
+                let _ = notebook.try_with_untracked(|latest| {
+                    save_local_notebook(latest);
+                    if let Some(u) = auth.user.try_get_untracked().flatten() {
+                        let tombs = page_tombstones.get_value();
+                        enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
+                    }
+                });
+            });
+            if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                320,
+            ) {
+                persist_timer.set_value(Some(handle));
+            }
+            cb.forget();
         }
-    });
+    };
+    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
+        Arc::new(move |_nb: &NotebookWorkspace| {
+            schedule_persist();
+        });
 
     // Cloud notebook load when authenticated
     {
@@ -543,152 +637,160 @@ pub fn WhiteboardView() -> impl IntoView {
                         .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
                         .unwrap_or(1.0);
 
-                    let Some(nb) = notebook.try_get_untracked() else {
-                        return;
-                    };
-                    let Some(page) = nb.active_page() else {
-                        return;
-                    };
-                    let sel = selected_ids.try_get_untracked().unwrap_or_default();
-                    let dark = is_dark.try_get_untracked().unwrap_or(false);
-                    let edit_id = editing_text
-                        .try_get_untracked()
-                        .flatten()
-                        .map(|e| e.element_id);
-                    let now = now_ms() as f64;
-                    let cur_laser_style = laser_style.try_get_untracked().unwrap_or(LaserStyle::Beam);
-                    let cur_laser_color = laser_color
-                        .try_get_untracked()
-                        .unwrap_or_else(|| "#ef4444".to_string());
-                    let laser_ttl = match cur_laser_style {
-                        LaserStyle::Dot => 200.0,
-                        LaserStyle::Beam => 900.0,
-                        LaserStyle::Trail => 1650.0,
-                    };
-                    laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
-                    eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
-                    let laser_snap = laser_inner.borrow().clone();
-                    let eraser_snap = eraser_inner.borrow().clone();
-                    let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
-                    let cur_style = default_style.try_get_untracked().unwrap_or_default();
-                    let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
-                    let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
-                    let is_space = space_down.try_get_untracked().unwrap_or(false);
-                    let brush_cursor = if !nb.view_mode && !is_space {
-                        hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
-                            WhiteboardTool::Pencil => Some(BrushCursorOverlay {
-                                screen_x: hx,
-                                screen_y: hy,
-                                radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5)
-                                    .clamp(2.0, 64.0),
-                                color: &cur_style.stroke_color,
-                                is_eraser: false,
-                                is_laser: false,
-                                is_stylus,
-                            }),
-                            WhiteboardTool::Eraser => Some(BrushCursorOverlay {
-                                screen_x: hx,
-                                screen_y: hy,
-                                radius_px: if cur_eraser_mode == EraserMode::Point {
-                                    cur_eraser_rad
-                                } else {
-                                    10.0
-                                },
-                                color: "#64748b",
-                                is_eraser: true,
-                                is_laser: false,
-                                is_stylus,
-                            }),
-                            WhiteboardTool::Laser => Some(BrushCursorOverlay {
-                                screen_x: hx,
-                                screen_y: hy,
-                                radius_px: 6.0,
-                                color: &cur_laser_color,
-                                is_eraser: false,
-                                is_laser: true,
-                                is_stylus,
-                            }),
-                            _ => None,
-                        })
-                    } else {
-                        None
-                    };
-                    let (marquee, lasso_snap, lasso_cands, binding_hi) = match &*drag_inner.borrow()
-                    {
-                        DragAction::Marquee {
-                            start_wx,
-                            start_wy,
-                            curr_wx,
-                            curr_wy,
-                        } => (
-                            Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
-                            None,
-                            None,
-                            None,
-                        ),
-                        DragAction::Create {
-                            element_id,
-                            binding_highlight,
-                            ..
-                        } => {
-                            let text_preview =
-                                page.elements.iter().find(|e| e.id == *element_id).and_then(|el| {
-                                    if matches!(el.kind, ElementKind::Text { .. })
-                                        && (el.width.abs() > 2.0 || el.height.abs() > 2.0)
-                                    {
-                                        Some((el.x, el.y, el.x + el.width, el.y + el.height))
+                    let _ = notebook.try_with_untracked(|nb| {
+                        let Some(page) = nb.active_page() else {
+                            return;
+                        };
+                        let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                        let dark = is_dark.try_get_untracked().unwrap_or(false);
+                        let edit_id = editing_text
+                            .try_get_untracked()
+                            .flatten()
+                            .map(|e| e.element_id);
+                        let now = now_ms() as f64;
+                        let cur_laser_style =
+                            laser_style.try_get_untracked().unwrap_or(LaserStyle::Beam);
+                        let cur_laser_color = laser_color
+                            .try_get_untracked()
+                            .unwrap_or_else(|| "#ef4444".to_string());
+                        let laser_ttl = match cur_laser_style {
+                            LaserStyle::Dot => 200.0,
+                            LaserStyle::Beam => 900.0,
+                            LaserStyle::Trail => 1650.0,
+                        };
+                        laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
+                        eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
+                        let laser_snap = laser_inner.borrow().clone();
+                        let eraser_snap = eraser_inner.borrow().clone();
+                        let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+                        let cur_style = default_style.try_get_untracked().unwrap_or_default();
+                        let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
+                        let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
+                        let is_space = space_down.try_get_untracked().unwrap_or(false);
+                        let brush_cursor = if !nb.view_mode && !is_space {
+                            hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
+                                WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                                    screen_x: hx,
+                                    screen_y: hy,
+                                    radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5)
+                                        .clamp(2.0, 64.0),
+                                    color: &cur_style.stroke_color,
+                                    is_eraser: false,
+                                    is_laser: false,
+                                    is_stylus,
+                                }),
+                                WhiteboardTool::Eraser => Some(BrushCursorOverlay {
+                                    screen_x: hx,
+                                    screen_y: hy,
+                                    radius_px: if cur_eraser_mode == EraserMode::Point {
+                                        cur_eraser_rad
                                     } else {
-                                        None
-                                    }
-                                });
-                            (text_preview, None, None, binding_highlight.clone())
-                        }
-                        DragAction::EditLinearPoint {
-                            binding_highlight, ..
-                        } => (None, None, None, binding_highlight.clone()),
-                        DragAction::Move {
-                            pending_arrow_snap, ..
-                        } => (
-                            None,
-                            None,
-                            None,
-                            pending_arrow_snap
-                                .as_ref()
-                                .map(|(_, _, cand)| cand.element_id.clone()),
-                        ),
-                        DragAction::Lasso {
-                            points, candidates, ..
-                        } => (None, Some(points.clone()), Some(candidates.clone()), None),
-                        _ => (None, None, None, None),
-                    };
+                                        10.0
+                                    },
+                                    color: "#64748b",
+                                    is_eraser: true,
+                                    is_laser: false,
+                                    is_stylus,
+                                }),
+                                WhiteboardTool::Laser => Some(BrushCursorOverlay {
+                                    screen_x: hx,
+                                    screen_y: hy,
+                                    radius_px: 6.0,
+                                    color: &cur_laser_color,
+                                    is_eraser: false,
+                                    is_laser: true,
+                                    is_stylus,
+                                }),
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        };
+                        let (marquee, lasso_snap, lasso_cands, binding_hi) =
+                            match &*drag_inner.borrow() {
+                                DragAction::Marquee {
+                                    start_wx,
+                                    start_wy,
+                                    curr_wx,
+                                    curr_wy,
+                                } => (
+                                    Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                                DragAction::Create {
+                                    element_id,
+                                    binding_highlight,
+                                    ..
+                                } => {
+                                    let text_preview = page
+                                        .elements
+                                        .iter()
+                                        .find(|e| e.id == *element_id)
+                                        .and_then(|el| {
+                                            if matches!(el.kind, ElementKind::Text { .. })
+                                                && (el.width.abs() > 2.0 || el.height.abs() > 2.0)
+                                            {
+                                                Some((
+                                                    el.x,
+                                                    el.y,
+                                                    el.x + el.width,
+                                                    el.y + el.height,
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    (text_preview, None, None, binding_highlight.clone())
+                                }
+                                DragAction::EditLinearPoint {
+                                    binding_highlight, ..
+                                } => (None, None, None, binding_highlight.clone()),
+                                DragAction::Move {
+                                    pending_arrow_snap, ..
+                                } => (
+                                    None,
+                                    None,
+                                    None,
+                                    pending_arrow_snap
+                                        .as_ref()
+                                        .map(|(_, _, cand)| cand.element_id.clone()),
+                                ),
+                                DragAction::Lasso {
+                                    points, candidates, ..
+                                } => (None, Some(points.clone()), Some(candidates.clone()), None),
+                                _ => (None, None, None, None),
+                            };
 
-                    let canvas_el: &HtmlCanvasElement = &canvas;
-                    let overlay = RenderOverlay {
-                        selected_ids: &sel,
-                        marquee,
-                        lasso_points: lasso_snap.as_deref(),
-                        lasso_candidates: lasso_cands.as_ref(),
-                        laser_trail: &laser_snap,
-                        laser_color: &cur_laser_color,
-                        laser_style: cur_laser_style,
-                        eraser_trail: &eraser_snap,
-                        brush_cursor,
-                        now_ms: now,
-                        editing_text_id: edit_id.as_deref(),
-                        binding_highlight_id: binding_hi.as_deref(),
-                        is_dark: dark,
-                        on_image_loaded: None,
-                    };
-                    render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                    if minimap_open.try_get_untracked().unwrap_or(false) {
-                        if let Some(mm_canvas) = minimap_ref.get_untracked() {
-                            let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
-                            *mm_tf_inner.borrow_mut() = tf;
+                        let canvas_el: &HtmlCanvasElement = &canvas;
+                        let overlay = RenderOverlay {
+                            selected_ids: &sel,
+                            marquee,
+                            lasso_points: lasso_snap.as_deref(),
+                            lasso_candidates: lasso_cands.as_ref(),
+                            laser_trail: &laser_snap,
+                            laser_color: &cur_laser_color,
+                            laser_style: cur_laser_style,
+                            eraser_trail: &eraser_snap,
+                            brush_cursor,
+                            now_ms: now,
+                            editing_text_id: edit_id.as_deref(),
+                            binding_highlight_id: binding_hi.as_deref(),
+                            is_dark: dark,
+                            on_image_loaded: None,
+                        };
+                        render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                        if minimap_open.try_get_untracked().unwrap_or(false) {
+                            if let Some(mm_canvas) = minimap_ref.get_untracked() {
+                                let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
+                                *mm_tf_inner.borrow_mut() = tf;
+                            }
                         }
-                    }
-                    if !laser_snap.is_empty() || !eraser_snap.is_empty() {
-                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                    }
+                        if !laser_snap.is_empty() || !eraser_snap.is_empty() {
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        }
+                    });
                 });
                 let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
                 cb.forget();
@@ -712,16 +814,16 @@ pub fn WhiteboardView() -> impl IntoView {
     }
 
     let push_history = move || {
-        if let Some(nb) = notebook.try_get_untracked() {
+        let _ = notebook.try_with_untracked(|nb| {
             if let Some(page) = nb.active_page() {
                 history_map.update_value(|map| {
                     map.entry(page.id.clone())
                         .or_default()
-                        .push(page.elements.clone());
+                        .push(&page.elements);
                 });
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
             }
-        }
+        });
     };
 
     // Universal file / PDF / image / JSON importer (used by file picker, drag-drop, & Ctrl+V paste)
@@ -1007,28 +1109,28 @@ pub fn WhiteboardView() -> impl IntoView {
     let do_undo = {
         let persist = persist_notebook.clone();
         move || {
-            let mut updated_nb = None;
+            let mut did_change = false;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     let prev = history_map
                         .try_update_value(|map| {
                             map.entry(page.id.clone())
                                 .or_default()
-                                .undo(page.elements.clone())
+                                .undo(&page.elements)
                         })
                         .flatten();
                     if let Some(prev) = prev {
                         page.elements = prev;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
-                        updated_nb = Some(nb.clone());
+                        did_change = true;
                     }
                 }
             });
-            if let Some(nb) = updated_nb {
+            if did_change {
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
-                persist(&nb);
+                let _ = notebook.try_with_untracked(|nb| persist(nb));
             }
         }
     };
@@ -1036,28 +1138,28 @@ pub fn WhiteboardView() -> impl IntoView {
     let do_redo = {
         let persist = persist_notebook.clone();
         move || {
-            let mut updated_nb = None;
+            let mut did_change = false;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     let next = history_map
                         .try_update_value(|map| {
                             map.entry(page.id.clone())
                                 .or_default()
-                                .redo(page.elements.clone())
+                                .redo(&page.elements)
                         })
                         .flatten();
                     if let Some(next) = next {
                         page.elements = next;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
-                        updated_nb = Some(nb.clone());
+                        did_change = true;
                     }
                 }
             });
-            if let Some(nb) = updated_nb {
+            if did_change {
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
-                persist(&nb);
+                let _ = notebook.try_with_untracked(|nb| persist(nb));
             }
         }
     };
@@ -1832,12 +1934,15 @@ pub fn WhiteboardView() -> impl IntoView {
         let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
         let last_erase_rc = last_erase_world.clone();
+        let suppress_ctx_rc = suppress_next_context_menu.clone();
         let redraw = schedule_redraw.clone();
         let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
         move |ev: web_sys::PointerEvent| {
-            if ev.button() != 2 {
+            if ev.button() == 2 {
+                *suppress_ctx_rc.borrow_mut() = false;
+            } else {
                 let _ = context_menu.try_set(None);
                 let _ = ctx_toast.try_set(None);
             }
@@ -1948,6 +2053,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     start_sy: sy,
                     orig_cx: page.camera.x,
                     orig_cy: page.camera.y,
+                    is_right_button: ev.button() == 2,
+                    moved: false,
                 };
                 return;
             }
@@ -2567,16 +2674,18 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     });
                 }
-                if let Some(nb) = notebook.try_get_untracked() {
+                let _ = notebook.try_with_untracked(|nb| {
                     if let Some(p) = nb.active_page() {
                         *drag_rc.borrow_mut() = DragAction::Pan {
                             start_sx: sx,
                             start_sy: sy,
                             orig_cx: p.camera.x,
                             orig_cy: p.camera.y,
+                            is_right_button: false,
+                            moved: true,
                         };
                     }
-                }
+                });
             }
 
             let action = drag_rc.borrow().clone();
@@ -2602,13 +2711,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mid_y = (pts[0].1 + pts[1].1) * 0.5;
                             let new_z = (orig_zoom * (curr_dist / start_dist)).clamp(0.1, 6.0);
                             let ratio = new_z / orig_zoom;
-                            let _ = notebook.try_update(|nb| {
+                            notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
                                     p.camera.zoom = new_z;
                                     p.camera.x = mid_x - (start_mid_x - orig_cx) * ratio;
                                     p.camera.y = mid_y - (start_mid_y - orig_cy) * ratio;
                                 }
                             });
+                            redraw();
                         }
                     }
                 }
@@ -2617,13 +2727,29 @@ pub fn WhiteboardView() -> impl IntoView {
                     start_sy,
                     orig_cx,
                     orig_cy,
+                    is_right_button,
+                    moved,
                 } => {
-                    let _ = notebook.try_update(|nb| {
+                    let dx = sx - start_sx;
+                    let dy = sy - start_sy;
+                    if is_right_button && !moved {
+                        if dx.hypot(dy) <= 4.0 {
+                            return;
+                        }
+                        if let DragAction::Pan {
+                            moved: ref mut m, ..
+                        } = &mut *drag_rc.borrow_mut()
+                        {
+                            *m = true;
+                        }
+                    }
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
-                            p.camera.x = orig_cx + (sx - start_sx);
-                            p.camera.y = orig_cy + (sy - start_sy);
+                            p.camera.x = orig_cx + dx;
+                            p.camera.y = orig_cy + dy;
                         }
                     });
+                    redraw();
                 }
                 DragAction::Create {
                     element_id,
@@ -2636,7 +2762,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let is_pen = ptype == "pen";
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                     let mut arrow_binding_hi: Option<Option<String>> = None;
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let cam = p.camera.clone();
                             let snap = p.snap_to_grid;
@@ -2779,6 +2905,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             *binding_highlight = hi;
                         }
                     }
+                    redraw();
                 }
                 DragAction::EditLinearPoint {
                     element_id,
@@ -2788,7 +2915,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let shift = ev.shift_key();
                     let alt = ev.alt_key();
                     let mut new_binding_hi: Option<String> = None;
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let cam = p.camera.clone();
                             let snap = p.snap_to_grid;
@@ -2917,6 +3044,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     {
                         *binding_highlight = new_binding_hi;
                     }
+                    redraw();
                 }
                 DragAction::Move {
                     start_wx,
@@ -2926,7 +3054,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } => {
                     let alt = ev.alt_key();
                     let mut new_pending_snap: Option<(String, bool, SnapBindingCandidate)> = None;
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
@@ -2959,6 +3087,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     {
                         *pending_arrow_snap = new_pending_snap;
                     }
+                    redraw();
                 }
                 DragAction::Resize {
                     handle,
@@ -2967,7 +3096,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     originals,
                 } => {
                     let keep_aspect = ev.shift_key();
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
@@ -2982,6 +3111,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             update_bound_arrows(&mut p.elements, &moved_ids);
                         }
                     });
+                    redraw();
                 }
                 DragAction::Rotate {
                     cx,
@@ -2990,7 +3120,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     originals,
                 } => {
                     let snap_15 = ev.shift_key();
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let mut delta = (raw_wy - cy).atan2(raw_wx - cx) - start_angle;
@@ -3008,11 +3138,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             update_bound_arrows(&mut p.elements, &moved_ids);
                         }
                     });
+                    redraw();
                 }
                 DragAction::Marquee {
                     start_wx, start_wy, ..
                 } => {
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             *drag_rc.borrow_mut() = DragAction::Marquee {
@@ -3025,14 +3156,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = selected_ids.try_set(ids);
                             redraw();
                         }
-                    }
+                    });
                 }
                 DragAction::Lasso {
                     mut points,
                     base_selection,
                     ..
                 } => {
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let min_d = (2.5 / p.camera.zoom.max(0.25)).clamp(1.0, 6.0);
@@ -3052,10 +3183,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             };
                             redraw();
                         }
-                    }
+                    });
                 }
                 DragAction::Laser => {
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
                             let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                             let t_now = now_ms() as f64;
@@ -3073,7 +3204,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             drop(tr);
                             redraw();
                         }
-                    }
+                    });
                 }
                 DragAction::Erase => {
                     let emode = eraser_mode.try_get_untracked().unwrap_or_default();
@@ -3081,8 +3212,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                     let t_now = now_ms() as f64;
                     let cam_opt = notebook
-                        .try_get_untracked()
-                        .and_then(|nb| nb.active_page().map(|p| p.camera.clone()));
+                        .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
+                        .flatten();
                     let Some(cam) = cam_opt else {
                         return;
                     };
@@ -3104,7 +3235,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         *last_erase_rc.borrow_mut() = Some(last_pt);
                     }
 
-                    let _ = notebook.try_update(|nb| {
+                    notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             match emode {
                                 EraserMode::Stroke => {
@@ -3155,6 +3286,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
         let last_erase_rc = last_erase_world.clone();
+        let suppress_ctx_rc = suppress_next_context_menu.clone();
         let persist = persist_notebook.clone();
         let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
@@ -3166,11 +3298,26 @@ pub fn WhiteboardView() -> impl IntoView {
                 let _ = canvas.release_pointer_capture(ev.pointer_id());
             }
             match action {
+                DragAction::Pan {
+                    is_right_button,
+                    moved,
+                    ..
+                } => {
+                    if is_right_button && moved {
+                        *suppress_ctx_rc.borrow_mut() = true;
+                    }
+                    if moved || !is_right_button {
+                        let _ = notebook.try_update(|_| {});
+                    }
+                }
+                DragAction::Pinch { .. } => {
+                    let _ = notebook.try_update(|_| {});
+                }
                 DragAction::Create { element_id, .. } => {
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
                     let convert_shape = curr_tool == WhiteboardTool::Pencil
-                                && draw_to_shape.try_get_untracked().unwrap_or(false);
-                    let mut updated_nb = None;
+                        && draw_to_shape.try_get_untracked().unwrap_or(false);
+                    let mut did_update = false;
                     let mut open_editor: Option<TextEditState> = None;
                     let dark_now = is_dark.try_get_untracked().unwrap_or(false);
                     let _ = notebook.try_update(|nb| {
@@ -3189,6 +3336,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                             el.height = nh;
                                         }
                                     }
+                                }
+                                if let ElementKind::Freehand {
+                                    ref mut points,
+                                    ref mut pressures,
+                                } = el.kind
+                                {
+                                    let eps = (0.85 / cam.zoom.max(0.5)).clamp(0.45, 1.2);
+                                    decimate_freehand_points(points, pressures, eps);
                                 }
                                 normalize_element_bounds(el);
                                 match &mut el.kind {
@@ -3278,11 +3433,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             p.updated_at = now_ms();
                             nb.updated_at = p.updated_at;
-                            updated_nb = Some(nb.clone());
+                            did_update = true;
                         }
                     });
-                    if let Some(nb) = updated_nb {
-                        persist(&nb);
+                    if did_update {
+                        let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                     if let Some(ed) = open_editor {
                         let _ = editing_text.try_set(Some(ed));
@@ -3302,7 +3457,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 DragAction::Move {
                     pending_arrow_snap, ..
                 } => {
-                    let mut updated_nb = None;
+                    let mut did_update = false;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             if let Some((arrow_id, is_start, cand)) = pending_arrow_snap {
@@ -3356,11 +3511,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             p.updated_at = now_ms();
                             nb.updated_at = p.updated_at;
-                            updated_nb = Some(nb.clone());
+                            did_update = true;
                         }
                     });
-                    if let Some(nb) = updated_nb {
-                        persist(&nb);
+                    if did_update {
+                        let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                     redraw();
                 }
@@ -3368,16 +3523,16 @@ pub fn WhiteboardView() -> impl IntoView {
                 | DragAction::Resize { .. }
                 | DragAction::Rotate { .. }
                 | DragAction::Erase => {
-                    let mut updated_nb = None;
+                    let mut did_update = false;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             p.updated_at = now_ms();
                             nb.updated_at = p.updated_at;
-                            updated_nb = Some(nb.clone());
+                            did_update = true;
                         }
                     });
-                    if let Some(nb) = updated_nb {
-                        persist(&nb);
+                    if did_update {
+                        let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                 }
                 DragAction::Lasso {
@@ -3499,35 +3654,55 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     // Smooth cursor-centered wheel zoom & trackpad two-finger pan
-    let on_wheel = move |ev: web_sys::WheelEvent| {
-        ev.prevent_default();
-        let Some(canvas) = canvas_ref.get_untracked() else {
-            return;
-        };
-        let rect = canvas.get_bounding_client_rect();
-        let sx = ev.client_x() as f64 - rect.left();
-        let sy = ev.client_y() as f64 - rect.top();
-        let dx = ev.delta_x();
-        let dy = ev.delta_y();
-        let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
+    let on_wheel = {
+        let redraw = schedule_redraw.clone();
+        move |ev: web_sys::WheelEvent| {
+            ev.prevent_default();
+            let Some(canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = canvas.get_bounding_client_rect();
+            let sx = ev.client_x() as f64 - rect.left();
+            let sy = ev.client_y() as f64 - rect.top();
+            let dx = ev.delta_x();
+            let dy = ev.delta_y();
+            let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
 
-        let _ = notebook.try_update(|nb| {
-            if let Some(page) = nb.active_page_mut() {
-                if zoom_gesture {
-                    let step = (-dy * 0.0022).clamp(-0.22, 0.22);
-                    let factor = step.exp();
-                    let old_z = page.camera.zoom;
-                    let new_z = (old_z * factor).clamp(0.1, 6.0);
-                    let ratio = new_z / old_z;
-                    page.camera.x = sx - (sx - page.camera.x) * ratio;
-                    page.camera.y = sy - (sy - page.camera.y) * ratio;
-                    page.camera.zoom = new_z;
-                } else {
-                    page.camera.x -= dx;
-                    page.camera.y -= dy;
+            notebook.update_untracked(|nb| {
+                if let Some(page) = nb.active_page_mut() {
+                    if zoom_gesture {
+                        let step = (-dy * 0.0022).clamp(-0.22, 0.22);
+                        let factor = step.exp();
+                        let old_z = page.camera.zoom;
+                        let new_z = (old_z * factor).clamp(0.1, 6.0);
+                        let ratio = new_z / old_z;
+                        page.camera.x = sx - (sx - page.camera.x) * ratio;
+                        page.camera.y = sy - (sy - page.camera.y) * ratio;
+                        page.camera.zoom = new_z;
+                    } else {
+                        page.camera.x -= dx;
+                        page.camera.y -= dy;
+                    }
                 }
+            });
+            redraw();
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = wheel_sync_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                }
+                let cb = Closure::once(move || {
+                    wheel_sync_timer.set_value(None);
+                    let _ = notebook.try_update(|_| {});
+                });
+                if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    140,
+                ) {
+                    wheel_sync_timer.set_value(Some(handle));
+                }
+                cb.forget();
             }
-        });
+        }
     };
 
     // Image insertion
@@ -3944,49 +4119,61 @@ pub fn WhiteboardView() -> impl IntoView {
                             redraw();
                         }
                     }
-                    on:contextmenu=move |ev: web_sys::MouseEvent| {
-                        ev.prevent_default();
-                        let _ = show_menu.try_set(false);
-                        let _ = show_more_tools.try_set(false);
-                        let _ = show_zoom_menu.try_set(false);
-                        let _ = open_color_popover.try_set(None);
-                        let Some(canvas) = canvas_ref.get_untracked() else {
-                            return;
-                        };
-                        let rect = canvas.get_bounding_client_rect();
-                        let sx = ev.client_x() as f64 - rect.left();
-                        let sy = ev.client_y() as f64 - rect.top();
-                        let Some(nb) = notebook.try_get_untracked() else {
-                            return;
-                        };
-                        let Some(page) = nb.active_page() else {
-                            return;
-                        };
-                        let (wx, wy) = screen_to_world(&page.camera, sx, sy);
-                        let cur_sel = selected_ids.try_get_untracked().unwrap_or_default();
-                        if let Some(hit) = hit_test_page(page, wx, wy) {
-                            if !cur_sel.contains(&hit.id) {
-                                let mut next_sel = HashSet::new();
-                                next_sel.insert(hit.id.clone());
-                                expand_group_selection(page, &mut next_sel);
-                                let _ = selected_ids.try_set(next_sel);
+                    on:contextmenu={
+                        let suppress_ctx_rc = suppress_next_context_menu.clone();
+                        move |ev: web_sys::MouseEvent| {
+                            ev.prevent_default();
+                            if *suppress_ctx_rc.borrow() {
+                                *suppress_ctx_rc.borrow_mut() = false;
+                                return;
                             }
+                            let _ = show_menu.try_set(false);
+                            let _ = show_more_tools.try_set(false);
+                            let _ = show_zoom_menu.try_set(false);
+                            let _ = open_color_popover.try_set(None);
+                            let Some(canvas) = canvas_ref.get_untracked() else {
+                                return;
+                            };
+                            let rect = canvas.get_bounding_client_rect();
+                            let sx = ev.client_x() as f64 - rect.left();
+                            let sy = ev.client_y() as f64 - rect.top();
+                            let _ = notebook.try_with_untracked(|nb| {
+                                let Some(page) = nb.active_page() else {
+                                    return;
+                                };
+                                let (wx, wy) = screen_to_world(&page.camera, sx, sy);
+                                let cur_sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                let has_sel = if let Some(hit) = hit_test_page(page, wx, wy) {
+                                    if !cur_sel.contains(&hit.id) {
+                                        let mut next_sel = HashSet::new();
+                                        next_sel.insert(hit.id.clone());
+                                        expand_group_selection(page, &mut next_sel);
+                                        let _ = selected_ids.try_set(next_sel);
+                                    }
+                                    true
+                                } else {
+                                    if !cur_sel.is_empty() {
+                                        let _ = selected_ids.try_set(HashSet::new());
+                                    }
+                                    false
+                                };
+                                let menu_w = 248.0;
+                                let menu_h = if has_sel { 490.0 } else { 156.0 };
+                                let stage_w = rect.width().max(menu_w + 16.0);
+                                let stage_h = rect.height().max(menu_h + 16.0);
+                                let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
+                                let clamped_y = sy.clamp(8.0, (stage_h - menu_h - 8.0).max(8.0));
+                                let flip_sub_left = clamped_x + menu_w + 186.0 > stage_w;
+                                let _ = context_menu.try_set(Some(ContextMenuState {
+                                    screen_x: clamped_x,
+                                    screen_y: clamped_y,
+                                    world_x: wx,
+                                    world_y: wy,
+                                    arrange_open: false,
+                                    flip_sub_left,
+                                }));
+                            });
                         }
-                        let menu_w = 248.0;
-                        let menu_h = 490.0;
-                        let stage_w = rect.width().max(menu_w + 16.0);
-                        let stage_h = rect.height().max(menu_h + 16.0);
-                        let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
-                        let clamped_y = sy.clamp(8.0, (stage_h - menu_h - 8.0).max(8.0));
-                        let flip_sub_left = clamped_x + menu_w + 186.0 > stage_w;
-                        let _ = context_menu.try_set(Some(ContextMenuState {
-                            screen_x: clamped_x,
-                            screen_y: clamped_y,
-                            world_x: wx,
-                            world_y: wy,
-                            arrange_open: false,
-                            flip_sub_left,
-                        }));
                     }
                     on:dblclick=on_dblclick
                     on:wheel=on_wheel
@@ -4000,9 +4187,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let can_group = sel.len() >= 2;
                     let has_clip = clipboard.with(|items| !items.is_empty());
                     let has_copied_style = copied_style.get().is_some();
-                    let (all_grouped, all_locked, has_text_sel) = notebook
-                        .try_get_untracked()
-                        .and_then(|nb| {
+                    let (all_grouped, all_locked, has_text_sel, show_grid_now) = notebook
+                        .try_with_untracked(|nb| {
                             let p = nb.active_page()?;
                             let items: Vec<&WhiteboardElement> =
                                 p.elements.iter().filter(|e| sel.contains(&e.id)).collect();
@@ -4012,12 +4198,15 @@ pub fn WhiteboardView() -> impl IntoView {
                             let ht = items
                                 .iter()
                                 .any(|e| matches!(e.kind, ElementKind::Text { .. }));
-                            Some((ag, al, ht))
+                            Some((ag, al, ht, p.show_grid))
                         })
-                        .unwrap_or((false, false, false));
+                        .flatten()
+                        .unwrap_or((false, false, false, false));
 
                     let del_cut = del_for_ctx.clone();
                     let persist_paste = persist_for_ctx.clone();
+                    let persist_paste_blank = persist_for_ctx.clone();
+                    let persist_grid_blank = persist_for_ctx.clone();
                     let persist_frame = persist_for_ctx.clone();
                     let persist_style = persist_for_ctx.clone();
                     let persist_wrap = persist_for_ctx.clone();
@@ -4042,11 +4231,119 @@ pub fn WhiteboardView() -> impl IntoView {
                         <div
                             class="wb-ctx-menu"
                             role="menu"
-                            aria-label="Selection context menu"
+                            aria-label=if has_sel { "Selection context menu" } else { "Canvas context menu" }
                             style:left=format!("{:.0}px", cm.screen_x)
                             style:top=format!("{:.0}px", cm.screen_y)
                             on:contextmenu=move |ev: web_sys::MouseEvent| ev.prevent_default()
                         >
+                            {(!has_sel).then(move || {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        disabled=!has_clip
+                                        on:click=move |_| {
+                                            let items = clipboard.try_get_untracked().unwrap_or_default();
+                                            if !items.is_empty() {
+                                                push_history();
+                                                let mut min_x = f64::INFINITY;
+                                                let mut min_y = f64::INFINITY;
+                                                for el in &items {
+                                                    let (x1, y1, _, _) = el.bounds();
+                                                    min_x = min_x.min(x1);
+                                                    min_y = min_y.min(y1);
+                                                }
+                                                let dx = if min_x.is_finite() { wx_paste - min_x } else { 20.0 };
+                                                let dy = if min_y.is_finite() { wy_paste - min_y } else { 20.0 };
+                                                let ts = now_ms();
+                                                let mut new_sel = HashSet::new();
+                                                let _ = notebook.try_update(|nb| {
+                                                    if let Some(p) = nb.active_page_mut() {
+                                                        let mut z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                        for item in items {
+                                                            z += 1;
+                                                            let mut c = item;
+                                                            c.id = next_uid("el");
+                                                            c.x += dx;
+                                                            c.y += dy;
+                                                            c.z_index = z;
+                                                            c.updated_at = ts;
+                                                            new_sel.insert(c.id.clone());
+                                                            p.elements.push(c);
+                                                        }
+                                                        p.updated_at = ts;
+                                                        nb.updated_at = ts;
+                                                    }
+                                                });
+                                                let _ = selected_ids.try_set(new_sel);
+                                                let _ = notebook.try_with_untracked(|nb| persist_paste_blank(nb));
+                                            }
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>"Paste"</span>
+                                        <span class="wb-menu-kbd">"Ctrl+V"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_with_untracked(|nb| {
+                                                if let Some(p) = nb.active_page() {
+                                                    let all: HashSet<String> = p
+                                                        .elements
+                                                        .iter()
+                                                        .filter(|e| !e.locked)
+                                                        .map(|e| e.id.clone())
+                                                        .collect();
+                                                    let _ = selected_ids.try_set(all);
+                                                }
+                                            });
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>"Select all"</span>
+                                        <span class="wb-menu-kbd">"Ctrl+A"</span>
+                                    </button>
+                                    <div class="wb-menu-sep" />
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    p.camera.zoom = 1.0;
+                                                    p.camera.x = 0.0;
+                                                    p.camera.y = 0.0;
+                                                }
+                                            });
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>"Reset view"</span>
+                                        <span class="wb-menu-kbd">"100%"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    p.show_grid = !p.show_grid;
+                                                    p.updated_at = now_ms();
+                                                    nb.updated_at = p.updated_at;
+                                                }
+                                            });
+                                            let _ = notebook.try_with_untracked(|nb| persist_grid_blank(nb));
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <span>{if show_grid_now { "Hide grid" } else { "Show grid" }}</span>
+                                        <span class="wb-menu-kbd">"Ctrl+'"</span>
+                                    </button>
+                                }
+                            })}
+                            {has_sel.then(move || view! {
                             // Group 1: Cut / Copy / Paste
                             <button
                                 type="button"
@@ -4672,6 +4969,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 <span>"Delete"</span>
                                 <span class="wb-menu-kbd">"Delete"</span>
                             </button>
+                            })}
                         </div>
                     })
                 }}
