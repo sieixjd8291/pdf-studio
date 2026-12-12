@@ -15,8 +15,9 @@ mod extra_tests {
         resolve_chapters_from_toc_hits,
     };
     use super::workspace::{
-        describe_auth_error, merge_workspaces, normalize_supabase_url, sanitize_file_name,
-        unique_name, LatexFileNode, LatexProjectNode, LatexRootNode, LatexWorkspaceState,
+        describe_auth_error, merge_workspaces, normalize_supabase_url, resolve_main_file_id,
+        sanitize_file_name, unique_name, LatexFileNode, LatexProjectNode, LatexRootNode,
+        LatexWorkspaceState,
     };
     use std::collections::HashMap;
 
