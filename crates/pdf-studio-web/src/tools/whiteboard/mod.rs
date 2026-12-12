@@ -34,8 +34,9 @@ use pdf_studio_core::whiteboard::{
     WhiteboardTool,
 };
 use renderer::{
-    preload_whiteboard_image, render_minimap, render_page_to_canvas, BrushCursorOverlay,
-    LaserStyle, RenderOverlay, TrailPoint,
+    preload_whiteboard_image, render_active_stroke_over_cache, render_minimap,
+    render_page_to_canvas, render_single_element_overlay, snapshot_canvas_to_cache,
+    BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
 };
 use sidebar::NotebookSidebar;
 use std::cell::RefCell;
@@ -71,6 +72,9 @@ enum DragAction {
         start_wy: f64,
         started_at: u64,
         binding_highlight: Option<String>,
+    },
+    Freehand {
+        started_at: u64,
     },
     Move {
         start_wx: f64,
@@ -108,6 +112,15 @@ enum DragAction {
     },
     Laser,
     Erase,
+}
+
+#[derive(Clone)]
+struct ActiveFreehandStroke {
+    element: WhiteboardElement,
+    last_sample_ms: f64,
+    smooth_pressure: f64,
+    stream_x: f64,
+    stream_y: f64,
 }
 
 #[derive(Clone)]
@@ -338,7 +351,12 @@ fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
 
 /// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
 /// using `PointerEvent.getCoalescedEvents()` when supported by the browser.
-fn extract_coalesced_samples(ev: &web_sys::PointerEvent, rect_left: f64, rect_top: f64) -> Vec<(f64, f64, f64)> {
+/// Returns `(screen_x, screen_y, raw_pressure, time_stamp_ms)`.
+fn extract_coalesced_samples(
+    ev: &web_sys::PointerEvent,
+    rect_left: f64,
+    rect_top: f64,
+) -> Vec<(f64, f64, f64, f64)> {
     let mut out = Vec::new();
     if let Ok(func_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getCoalescedEvents")) {
         if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
@@ -350,6 +368,7 @@ fn extract_coalesced_samples(ev: &web_sys::PointerEvent, rect_left: f64, rect_to
                                 pe.client_x() as f64 - rect_left,
                                 pe.client_y() as f64 - rect_top,
                                 pe.pressure() as f64,
+                                pe.time_stamp(),
                             ));
                         }
                     }
@@ -362,21 +381,34 @@ fn extract_coalesced_samples(ev: &web_sys::PointerEvent, rect_left: f64, rect_to
             ev.client_x() as f64 - rect_left,
             ev.client_y() as f64 - rect_top,
             ev.pressure() as f64,
+            ev.time_stamp(),
         ));
     }
     out
 }
 
-/// Synthesizes smooth natural pressure from velocity when hardware reports constant mouse pressure.
-fn resolve_brush_pressure(raw_pressure: f64, dist_world: f64, is_pen: bool) -> f64 {
+/// Synthesizes smooth, dt-safe EMA-damped pressure from velocity when hardware
+/// reports constant mouse pressure, or clean smoothed pressure for stylus input.
+fn resolve_brush_pressure_damped(
+    raw_pressure: f64,
+    dist_world: f64,
+    dt_ms: f64,
+    prev_pressure: f64,
+    is_pen: bool,
+) -> f64 {
     if is_pen && raw_pressure > 0.01 {
-        return raw_pressure.clamp(0.15, 1.0);
+        let target = raw_pressure.clamp(0.15, 1.0);
+        return (prev_pressure * 0.25 + target * 0.75).clamp(0.15, 1.0);
     }
     if raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
-        return raw_pressure.clamp(0.15, 1.0);
+        let target = raw_pressure.clamp(0.15, 1.0);
+        return (prev_pressure * 0.30 + target * 0.70).clamp(0.15, 1.0);
     }
-    // Faster strokes slightly thinner, slower strokes slightly fuller (Excalidraw feel)
-    (0.76 - (dist_world / 42.0).min(0.42)).clamp(0.28, 0.85)
+    // Clamp dt so coalesced event bursts (dt ~ 0ms) never cause velocity/width spikes
+    let safe_dt = dt_ms.clamp(4.0, 64.0);
+    let velocity = (dist_world / safe_dt).clamp(0.0, 2.8);
+    let target = (0.72 - velocity * 0.22).clamp(0.28, 0.76);
+    (prev_pressure * 0.72 + target * 0.28).clamp(0.26, 0.78)
 }
 
 #[derive(Clone, Debug)]
@@ -488,6 +520,10 @@ pub fn WhiteboardView() -> impl IntoView {
     let laser_color = RwSignal::new("#ef4444".to_string());
     let laser_style = RwSignal::new(LaserStyle::Beam);
     let minimap_open = RwSignal::new(false);
+    let snap_to_objects = RwSignal::new(false);
+    let arrow_binding_enabled = RwSignal::new(true);
+    let snap_to_midpoints = RwSignal::new(true);
+    let props_panel_pinned = RwSignal::new(false);
     let drop_active = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
     let render_tick = RwSignal::new(0u64);
@@ -516,6 +552,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let history_map = StoredValue::new(HashMap::<String, HistoryStack>::new());
     let clipboard = RwSignal::new(Vec::<WhiteboardElement>::new());
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
+    let active_freehand: Rc<RefCell<Option<ActiveFreehandStroke>>> = Rc::new(RefCell::new(None));
+    let scene_cache: Rc<RefCell<Option<HtmlCanvasElement>>> = Rc::new(RefCell::new(None));
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let laser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
@@ -606,6 +644,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
         let drag_rc = drag_state.clone();
+        let active_fh_rc = active_freehand.clone();
+        let scene_cache_rc = scene_cache.clone();
         let laser_rc = laser_trail.clone();
         let eraser_rc = eraser_trail.clone();
         let hover_rc = hover_cursor.clone();
@@ -617,6 +657,8 @@ pub fn WhiteboardView() -> impl IntoView {
             *raf_flag.borrow_mut() = true;
             let flag_inner = raf_flag.clone();
             let drag_inner = drag_rc.clone();
+            let active_fh_inner = active_fh_rc.clone();
+            let scene_cache_inner = scene_cache_rc.clone();
             let laser_inner = laser_rc.clone();
             let eraser_inner = eraser_rc.clone();
             let hover_inner = hover_rc.clone();
@@ -764,6 +806,53 @@ pub fn WhiteboardView() -> impl IntoView {
                             };
 
                         let canvas_el: &HtmlCanvasElement = &canvas;
+                        // Zero-lag O(1) fast path while drawing a freehand stroke:
+                        // blit cached scene bitmap and render ONLY the active stroke + cursor.
+                        if let Some(active_stroke) = active_fh_inner.borrow().as_ref() {
+                            let blitted = scene_cache_inner.borrow().as_ref().is_some_and(|cache| {
+                                render_active_stroke_over_cache(
+                                    canvas_el,
+                                    cache,
+                                    page,
+                                    &active_stroke.element,
+                                    css_w,
+                                    css_h,
+                                    dpr,
+                                    brush_cursor,
+                                    dark,
+                                )
+                            });
+                            if blitted {
+                                return;
+                            }
+                            let overlay = RenderOverlay {
+                                selected_ids: &sel,
+                                marquee: None,
+                                lasso_points: None,
+                                lasso_candidates: None,
+                                laser_trail: &laser_snap,
+                                laser_color: &cur_laser_color,
+                                laser_style: cur_laser_style,
+                                eraser_trail: &eraser_snap,
+                                brush_cursor: None,
+                                now_ms: now,
+                                editing_text_id: edit_id.as_deref(),
+                                binding_highlight_id: None,
+                                is_dark: dark,
+                                on_image_loaded: None,
+                            };
+                            render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                            snapshot_canvas_to_cache(canvas_el, &mut scene_cache_inner.borrow_mut());
+                            render_single_element_overlay(
+                                canvas_el,
+                                page,
+                                &active_stroke.element,
+                                dpr,
+                                brush_cursor,
+                                dark,
+                            );
+                            return;
+                        }
                         let overlay = RenderOverlay {
                             selected_ids: &sel,
                             marquee,
@@ -1507,23 +1596,43 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                                 return;
                             }
+                            "s" => {
+                                ev.prevent_default();
+                                let mut next_val = false;
+                                let _ = snap_to_objects.try_update(|v| {
+                                    *v = !*v;
+                                    next_val = *v;
+                                });
+                                let _ = ctx_toast.try_set(Some(if next_val {
+                                    "Snap to objects enabled".to_string()
+                                } else {
+                                    "Snap to objects disabled".to_string()
+                                }));
+                                return;
+                            }
+                            "/" => {
+                                ev.prevent_default();
+                                let _ = props_panel_pinned.try_update(|v| *v = !*v);
+                                return;
+                            }
                             "c" if shift => {
+                                ev.prevent_default();
                                 let sel = selected_ids.try_get_untracked().unwrap_or_default();
-                                if !sel.is_empty() {
-                                    ev.prevent_default();
-                                    if let Some(nb) = notebook.try_get_untracked() {
-                                        if let Some(page) = nb.active_page() {
-                                            let mut temp = page.clone();
+                                if let Some(nb) = notebook.try_get_untracked() {
+                                    if let Some(page) = nb.active_page() {
+                                        let mut temp = page.clone();
+                                        let msg = if !sel.is_empty() {
                                             temp.elements.retain(|e| sel.contains(&e.id));
-                                            if let Ok(url) = export_page_png_data_url(
-                                                &temp,
-                                                is_dark.try_get_untracked().unwrap_or(false),
-                                            ) {
-                                                copy_png_data_url_to_clipboard(&url);
-                                                let _ = ctx_toast.try_set(Some(
-                                                    "Copied selection as PNG".to_string(),
-                                                ));
-                                            }
+                                            "Copied selection as PNG"
+                                        } else {
+                                            "Copied canvas as PNG"
+                                        };
+                                        if let Ok(url) = export_page_png_data_url(
+                                            &temp,
+                                            is_dark.try_get_untracked().unwrap_or(false),
+                                        ) {
+                                            copy_png_data_url_to_clipboard(&url);
+                                            let _ = ctx_toast.try_set(Some(msg.to_string()));
                                         }
                                     }
                                 }
@@ -1929,6 +2038,8 @@ pub fn WhiteboardView() -> impl IntoView {
     // Canvas pointer down (mouse, stylus, multi-touch pinch/pan, palm rejection)
     let on_pointer_down = {
         let drag_rc = drag_state.clone();
+        let active_fh_rc = active_freehand.clone();
+        let scene_cache_rc = scene_cache.clone();
         let tracker_rc = touch_tracker.clone();
         let laser_rc = laser_trail.clone();
         let laser_sid_rc = laser_stroke_id.clone();
@@ -1988,7 +2099,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 if touch_pts.len() >= 2 {
                     // Cancel any accidental 1-finger stroke started within last 180ms
                     let prev_action = drag_rc.borrow().clone();
-                    if let DragAction::Create {
+                    if let DragAction::Freehand { started_at } = prev_action {
+                        if ts.saturating_sub(started_at) < 180 {
+                            *active_fh_rc.borrow_mut() = None;
+                        }
+                    } else if let DragAction::Create {
                         element_id,
                         started_at,
                         ..
@@ -2477,14 +2592,94 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             }
 
-            // Drawing tools: Rectangle, Diamond, Ellipse, Arrow, Line, Pencil
+            // Fast-path zero-lag Freehand (Pencil): keep active stroke in Rc<RefCell<...>>
+            // and snapshot the existing scene once so pointermove never mutates `notebook`
+            // or re-renders other elements.
+            if tool == WhiteboardTool::Pencil {
+                let id = next_uid("el");
+                let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                let style = default_style.try_get_untracked().unwrap_or_default();
+                let is_pen = ptype == "pen";
+                let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
+                    || pressure_enabled.try_get_untracked().unwrap_or(true);
+                let init_p = if use_pressure {
+                    resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, is_pen)
+                } else {
+                    0.5
+                };
+                let had_selection = !selected_ids.try_get_untracked().unwrap_or_default().is_empty();
+                if had_selection {
+                    let _ = selected_ids.try_set(HashSet::new());
+                    // Invalidate cache so first frame renders clean scene without selection chrome
+                    *scene_cache_rc.borrow_mut() = None;
+                } else {
+                    // Render clean scene without brush cursor into cache once
+                    let dpr = web_sys::window()
+                        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                        .unwrap_or(1.0);
+                    let empty_sel = HashSet::new();
+                    let clean_overlay = RenderOverlay {
+                        selected_ids: &empty_sel,
+                        marquee: None,
+                        lasso_points: None,
+                        lasso_candidates: None,
+                        laser_trail: &[],
+                        laser_color: "#ef4444",
+                        laser_style: LaserStyle::Beam,
+                        eraser_trail: &[],
+                        brush_cursor: None,
+                        now_ms: ts as f64,
+                        editing_text_id: None,
+                        binding_highlight_id: None,
+                        is_dark: is_dark.try_get_untracked().unwrap_or(false),
+                        on_image_loaded: None,
+                    };
+                    render_page_to_canvas(
+                        &canvas,
+                        page,
+                        rect.width().max(1.0),
+                        rect.height().max(1.0),
+                        dpr,
+                        &clean_overlay,
+                    );
+                    snapshot_canvas_to_cache(&canvas, &mut scene_cache_rc.borrow_mut());
+                }
+                let el = WhiteboardElement {
+                    id,
+                    x: raw_wx,
+                    y: raw_wy,
+                    width: 1.0,
+                    height: 1.0,
+                    angle: 0.0,
+                    seed: ((ts & 0xFFFF_FFFF) as u32).wrapping_mul(2654435761).max(1),
+                    style,
+                    kind: ElementKind::Freehand {
+                        points: vec![[0.0, 0.0]],
+                        pressures: vec![init_p],
+                    },
+                    group_ids: Vec::new(),
+                    locked: false,
+                    z_index: max_z + 1,
+                    updated_at: ts,
+                };
+                *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
+                    element: el,
+                    last_sample_ms: ev.time_stamp(),
+                    smooth_pressure: init_p,
+                    stream_x: raw_wx,
+                    stream_y: raw_wy,
+                });
+                *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
+                redraw();
+                return;
+            }
+
+            // Drawing tools: Rectangle, Diamond, Ellipse, Arrow, Line, StickyNote, Frame
             push();
             let id = next_uid("el");
             let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
             let min_z = page.elements.iter().map(|e| e.z_index).min().unwrap_or(0);
             let mut style = default_style.try_get_untracked().unwrap_or_default();
-            let is_pen = ptype == "pen";
-            let init_p = resolve_brush_pressure(ev.pressure() as f64, 0.0, is_pen);
             let mut arrow_start_snap: Option<SnapBindingCandidate> = None;
             let kind = match tool {
                 WhiteboardTool::Rectangle => ElementKind::Rectangle,
@@ -2494,8 +2689,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     points: vec![[0.0, 0.0], [1.0, 1.0]],
                 },
                 WhiteboardTool::Arrow => {
-                    arrow_start_snap =
-                        find_bindable_target(&page.elements, raw_wx, raw_wy, "", page.camera.zoom);
+                    arrow_start_snap = if arrow_binding_enabled.try_get_untracked().unwrap_or(true) {
+                        find_bindable_target(&page.elements, raw_wx, raw_wy, "", page.camera.zoom)
+                    } else {
+                        None
+                    };
                     let start_binding = arrow_start_snap.as_ref().map(|c| ArrowBinding {
                         element_id: c.element_id.clone(),
                         fixed_point: c.fixed_point,
@@ -2512,10 +2710,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         end_binding: None,
                     }
                 }
-                WhiteboardTool::Pencil => ElementKind::Freehand {
-                    points: vec![[0.0, 0.0]],
-                    pressures: vec![init_p],
-                },
                 WhiteboardTool::StickyNote => {
                     if style.fill_color == "transparent" {
                         style.fill_color = "#fff3bf".to_string();
@@ -2605,6 +2799,7 @@ pub fn WhiteboardView() -> impl IntoView {
     // Canvas pointer move (coalesced high-frequency strokes + pinch-zoom + pan)
     let on_pointer_move = {
         let drag_rc = drag_state.clone();
+        let active_fh_rc = active_freehand.clone();
         let tracker_rc = touch_tracker.clone();
         let laser_rc = laser_trail.clone();
         let laser_sid_rc = laser_stroke_id.clone();
@@ -2667,7 +2862,9 @@ pub fn WhiteboardView() -> impl IntoView {
 
             if long_press_pan && !matches!(&*drag_rc.borrow(), DragAction::Pan { .. } | DragAction::Pinch { .. }) {
                 let prev = drag_rc.borrow().clone();
-                if let DragAction::Create { element_id, .. } = prev {
+                if matches!(prev, DragAction::Freehand { .. }) {
+                    *active_fh_rc.borrow_mut() = None;
+                } else if let DragAction::Create { element_id, .. } = prev {
                     let _ = notebook.try_update(|nb_m| {
                         if let Some(p) = nb_m.active_page_mut() {
                             p.elements.retain(|e| e.id != element_id);
@@ -2751,6 +2948,61 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                     redraw();
                 }
+                DragAction::Freehand { .. } => {
+                    let is_pen = ptype == "pen";
+                    let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                    let cam_opt = notebook
+                        .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
+                        .flatten();
+                    if let Some(cam) = cam_opt {
+                        let min_dist = (1.2 / cam.zoom.max(0.25)).clamp(0.45, 2.2);
+                        let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
+                            || pressure_enabled.try_get_untracked().unwrap_or(true);
+                        let mut changed = false;
+                        if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
+                            let origin_x = active.element.x;
+                            let origin_y = active.element.y;
+                            if let ElementKind::Freehand { points, pressures } =
+                                &mut active.element.kind
+                            {
+                                for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
+                                    let (rw_x, rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
+                                    // Excalidraw-style input point streamlining (EMA position smoothing)
+                                    active.stream_x += (rw_x - active.stream_x) * 0.58;
+                                    active.stream_y += (rw_y - active.stream_y) * 0.58;
+                                    let rx = active.stream_x - origin_x;
+                                    let ry = active.stream_y - origin_y;
+                                    if let Some(last) = points.last() {
+                                        let d = (rx - last[0]).hypot(ry - last[1]);
+                                        if d >= min_dist {
+                                            let dt = (sample_ts - active.last_sample_ms).max(0.0);
+                                            active.last_sample_ms = sample_ts;
+                                            let p_val = if use_pressure {
+                                                let next_p = resolve_brush_pressure_damped(
+                                                    raw_p,
+                                                    d,
+                                                    dt,
+                                                    active.smooth_pressure,
+                                                    is_pen,
+                                                );
+                                                active.smooth_pressure = next_p;
+                                                next_p
+                                            } else {
+                                                0.5
+                                            };
+                                            points.push([rx, ry]);
+                                            pressures.push(p_val);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if changed || ptype != "touch" {
+                            redraw();
+                        }
+                    }
+                }
                 DragAction::Create {
                     element_id,
                     start_wx,
@@ -2759,8 +3011,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } => {
                     let shift = ev.shift_key();
                     let alt = ev.alt_key();
-                    let is_pen = ptype == "pen";
-                    let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                    let allow_bind = arrow_binding_enabled.try_get_untracked().unwrap_or(true);
                     let mut arrow_binding_hi: Option<Option<String>> = None;
                     notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
@@ -2770,7 +3021,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let is_arrow = p.elements.iter().any(|e| {
                                 e.id == element_id && matches!(e.kind, ElementKind::Arrow { .. })
                             });
-                            let arrow_snap_cand = if is_arrow && !alt {
+                            let arrow_snap_cand = if is_arrow && !alt && allow_bind {
                                 let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
                                 find_bindable_target(
                                     &p.elements,
@@ -2784,45 +3035,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             };
                             if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
                                 match &mut el.kind {
-                                    ElementKind::Freehand { points, pressures } => {
-                                        let min_dist = (1.3 / cam.zoom.max(0.25)).clamp(0.5, 2.5);
-                                        let mut changed = false;
-                                        for (sample_sx, sample_sy, raw_p) in samples {
-                                            let (rw_x, rw_y) =
-                                                screen_to_world(&cam, sample_sx, sample_sy);
-                                            let rx = rw_x - el.x;
-                                            let ry = rw_y - el.y;
-                                            if let Some(last) = points.last() {
-                                                let d = (rx - last[0]).hypot(ry - last[1]);
-                                                if d >= min_dist {
-                                                    let use_pressure = !pen_mode.try_get_untracked().unwrap_or(false)
-                                                        || pressure_enabled.try_get_untracked().unwrap_or(true);
-                                                    let p_val = if use_pressure {
-                                                        resolve_brush_pressure(raw_p, d, is_pen)
-                                                    } else {
-                                                        0.5
-                                                    };
-                                                    points.push([rx, ry]);
-                                                    pressures.push(p_val);
-                                                    changed = true;
-                                                }
-                                            }
-                                        }
-                                        if changed {
-                                            let mut min_x = 0.0f64;
-                                            let mut min_y = 0.0f64;
-                                            let mut max_x = 0.0f64;
-                                            let mut max_y = 0.0f64;
-                                            for pt in points.iter() {
-                                                min_x = min_x.min(pt[0]);
-                                                min_y = min_y.min(pt[1]);
-                                                max_x = max_x.max(pt[0]);
-                                                max_y = max_y.max(pt[1]);
-                                            }
-                                            el.width = (max_x - min_x).max(2.0);
-                                            el.height = (max_y - min_y).max(2.0);
-                                        }
-                                    }
+                                    ElementKind::Freehand { .. } => {}
                                     ElementKind::Line { points } => {
                                         let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
                                         let wx = snap_coord(raw_wx, snap, gsize);
@@ -3284,10 +3497,12 @@ pub fn WhiteboardView() -> impl IntoView {
     // Canvas pointer up / cancel
     let finish_pointer = {
         let drag_rc = drag_state.clone();
+        let active_fh_rc = active_freehand.clone();
         let tracker_rc = touch_tracker.clone();
         let last_erase_rc = last_erase_world.clone();
         let suppress_ctx_rc = suppress_next_context_menu.clone();
         let persist = persist_notebook.clone();
+        let push = push_history;
         let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             tracker_rc.borrow_mut().pointers.remove(&ev.pointer_id());
@@ -3298,6 +3513,52 @@ pub fn WhiteboardView() -> impl IntoView {
                 let _ = canvas.release_pointer_capture(ev.pointer_id());
             }
             match action {
+                DragAction::Freehand { .. } => {
+                    if let Some(active) = active_fh_rc.borrow_mut().take() {
+                        push();
+                        let convert_shape = draw_to_shape.try_get_untracked().unwrap_or(false);
+                        let mut el = active.element;
+                        let mut did_update = false;
+                        let _ = notebook.try_update(|nb| {
+                            if let Some(p) = nb.active_page_mut() {
+                                let cam = p.camera.clone();
+                                if convert_shape {
+                                    if let ElementKind::Freehand { ref points, .. } = el.kind {
+                                        if let Some((new_kind, nx, ny, nw, nh)) =
+                                            try_recognize_drawn_shape(el.x, el.y, points)
+                                        {
+                                            el.kind = new_kind;
+                                            el.x = nx;
+                                            el.y = ny;
+                                            el.width = nw;
+                                            el.height = nh;
+                                        }
+                                    }
+                                }
+                                if let ElementKind::Freehand {
+                                    ref mut points,
+                                    ref mut pressures,
+                                } = el.kind
+                                {
+                                    let eps = (0.75 / cam.zoom.max(0.5)).clamp(0.4, 1.1);
+                                    decimate_freehand_points(points, pressures, eps);
+                                }
+                                normalize_element_bounds(&mut el);
+                                let ts = now_ms();
+                                el.updated_at = ts;
+                                p.elements.push(el);
+                                p.updated_at = ts;
+                                nb.updated_at = ts;
+                                did_update = true;
+                            }
+                        });
+                        if did_update {
+                            let _ = notebook.try_with_untracked(|nb| persist(nb));
+                        }
+                        let _ = selected_ids.try_set(HashSet::new());
+                    }
+                    redraw();
+                }
                 DragAction::Pan {
                     is_right_button,
                     moved,
@@ -3996,7 +4257,8 @@ pub fn WhiteboardView() -> impl IntoView {
         if nb.zen_mode || nb.view_mode {
             return false;
         }
-        !selected_ids.get().is_empty()
+        props_panel_pinned.get()
+            || !selected_ids.get().is_empty()
             || !matches!(
                 active_tool.get(),
                 WhiteboardTool::Select
@@ -4121,10 +4383,21 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     on:contextmenu={
                         let suppress_ctx_rc = suppress_next_context_menu.clone();
+                        let drag_rc = drag_state.clone();
                         move |ev: web_sys::MouseEvent| {
                             ev.prevent_default();
                             if *suppress_ctx_rc.borrow() {
                                 *suppress_ctx_rc.borrow_mut() = false;
+                                return;
+                            }
+                            if matches!(
+                                &*drag_rc.borrow(),
+                                DragAction::Pan {
+                                    is_right_button: true,
+                                    moved: true,
+                                    ..
+                                }
+                            ) {
                                 return;
                             }
                             let _ = show_menu.try_set(false);
@@ -4143,7 +4416,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                 };
                                 let (wx, wy) = screen_to_world(&page.camera, sx, sy);
                                 let cur_sel = selected_ids.try_get_untracked().unwrap_or_default();
-                                let has_sel = if let Some(hit) = hit_test_page(page, wx, wy) {
+                                let pad = 6.0 / page.camera.zoom.max(0.25);
+                                let inside_current_sel_box = if !cur_sel.is_empty() {
+                                    selection_bounds(&page.elements, &cur_sel).is_some_and(
+                                        |(x1, y1, x2, y2)| {
+                                            wx >= x1 - pad
+                                                && wx <= x2 + pad
+                                                && wy >= y1 - pad
+                                                && wy <= y2 + pad
+                                        },
+                                    )
+                                } else {
+                                    false
+                                };
+                                let has_sel = if inside_current_sel_box {
+                                    true
+                                } else if let Some(hit) = hit_test_page(page, wx, wy) {
                                     if !cur_sel.contains(&hit.id) {
                                         let mut next_sel = HashSet::new();
                                         next_sel.insert(hit.id.clone());
@@ -4157,8 +4445,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     false
                                 };
-                                let menu_w = 248.0;
-                                let menu_h = if has_sel { 490.0 } else { 156.0 };
+                                let menu_w = 264.0;
+                                let menu_h = if has_sel { 530.0 } else { 392.0 };
                                 let stage_w = rect.width().max(menu_w + 16.0);
                                 let stage_h = rect.height().max(menu_h + 16.0);
                                 let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
@@ -4187,7 +4475,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     let can_group = sel.len() >= 2;
                     let has_clip = clipboard.with(|items| !items.is_empty());
                     let has_copied_style = copied_style.get().is_some();
-                    let (all_grouped, all_locked, has_text_sel, show_grid_now) = notebook
+                    let snap_obj_now = snap_to_objects.get();
+                    let arrow_bind_now = arrow_binding_enabled.get();
+                    let snap_mid_now = snap_to_midpoints.get();
+                    let minimap_now = minimap_open.get();
+                    let (
+                        all_grouped,
+                        all_locked,
+                        has_text_sel,
+                        has_text_or_sticky_sel,
+                        show_grid_now,
+                        zen_now,
+                        view_now,
+                    ) = notebook
                         .try_with_untracked(|nb| {
                             let p = nb.active_page()?;
                             let items: Vec<&WhiteboardElement> =
@@ -4198,15 +4498,23 @@ pub fn WhiteboardView() -> impl IntoView {
                             let ht = items
                                 .iter()
                                 .any(|e| matches!(e.kind, ElementKind::Text { .. }));
-                            Some((ag, al, ht, p.show_grid))
+                            let hts = items.iter().any(|e| {
+                                matches!(
+                                    e.kind,
+                                    ElementKind::Text { .. } | ElementKind::StickyNote { .. }
+                                )
+                            });
+                            Some((ag, al, ht, hts, p.grid_enabled, nb.zen_mode, nb.view_mode))
                         })
                         .flatten()
-                        .unwrap_or((false, false, false, false));
+                        .unwrap_or((false, false, false, false, false, false, false));
 
                     let del_cut = del_for_ctx.clone();
                     let persist_paste = persist_for_ctx.clone();
                     let persist_paste_blank = persist_for_ctx.clone();
                     let persist_grid_blank = persist_for_ctx.clone();
+                    let persist_zen_blank = persist_for_ctx.clone();
+                    let persist_view_blank = persist_for_ctx.clone();
                     let persist_frame = persist_for_ctx.clone();
                     let persist_style = persist_for_ctx.clone();
                     let persist_wrap = persist_for_ctx.clone();
@@ -4238,6 +4546,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         >
                             {(!has_sel).then(move || {
                                 view! {
+                                    // Paste
                                     <button
                                         type="button"
                                         class="wb-menu-item"
@@ -4281,9 +4590,64 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let _ = context_menu.try_set(None);
                                         }
                                     >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
                                         <span>"Paste"</span>
                                         <span class="wb-menu-kbd">"Ctrl+V"</span>
                                     </button>
+
+                                    <div class="wb-menu-sep" />
+
+                                    // Copy to clipboard as PNG / SVG
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            if let Some(nb) = notebook.try_get_untracked() {
+                                                if let Some(p) = nb.active_page() {
+                                                    if let Ok(url) = export_page_png_data_url(
+                                                        p,
+                                                        is_dark.try_get_untracked().unwrap_or(false),
+                                                    ) {
+                                                        copy_png_data_url_to_clipboard(&url);
+                                                        let _ = ctx_toast.try_set(Some(
+                                                            "Copied canvas as PNG".to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <Icon kind=IconKind::Image size=14 />
+                                        <span>"Copy to clipboard as PNG"</span>
+                                        <span class="wb-menu-kbd">"Shift+Alt+C"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            if let Some(nb) = notebook.try_get_untracked() {
+                                                if let Some(p) = nb.active_page() {
+                                                    let svg = export_page_to_svg(
+                                                        p,
+                                                        is_dark.try_get_untracked().unwrap_or(false),
+                                                    );
+                                                    copy_text_to_clipboard(&svg);
+                                                    let _ = ctx_toast.try_set(Some(
+                                                        "Copied canvas as SVG".to_string(),
+                                                    ));
+                                                }
+                                            }
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <Icon kind=IconKind::Code2 size=14 />
+                                        <span>"Copy to clipboard as SVG"</span>
+                                    </button>
+
+                                    <div class="wb-menu-sep" />
+
+                                    // Select all
                                     <button
                                         type="button"
                                         class="wb-menu-item"
@@ -4302,34 +4666,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let _ = context_menu.try_set(None);
                                         }
                                     >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1" stroke-dasharray="none"/></svg>
                                         <span>"Select all"</span>
                                         <span class="wb-menu-kbd">"Ctrl+A"</span>
                                     </button>
+
                                     <div class="wb-menu-sep" />
+
+                                    // Toggle grid
                                     <button
                                         type="button"
                                         class="wb-menu-item"
                                         on:click=move |_| {
                                             let _ = notebook.try_update(|nb| {
                                                 if let Some(p) = nb.active_page_mut() {
-                                                    p.camera.zoom = 1.0;
-                                                    p.camera.x = 0.0;
-                                                    p.camera.y = 0.0;
-                                                }
-                                            });
-                                            let _ = context_menu.try_set(None);
-                                        }
-                                    >
-                                        <span>"Reset view"</span>
-                                        <span class="wb-menu-kbd">"100%"</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="wb-menu-item"
-                                        on:click=move |_| {
-                                            let _ = notebook.try_update(|nb| {
-                                                if let Some(p) = nb.active_page_mut() {
-                                                    p.show_grid = !p.show_grid;
+                                                    p.grid_enabled = !p.grid_enabled;
                                                     p.updated_at = now_ms();
                                                     nb.updated_at = p.updated_at;
                                                 }
@@ -4338,8 +4689,113 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let _ = context_menu.try_set(None);
                                         }
                                     >
-                                        <span>{if show_grid_now { "Hide grid" } else { "Show grid" }}</span>
-                                        <span class="wb-menu-kbd">"Ctrl+'"</span>
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
+                                        <span>"Toggle grid"</span>
+                                        <span class="wb-menu-kbd">{if show_grid_now { "✓  Ctrl+'" } else { "Ctrl+'" }}</span>
+                                    </button>
+
+                                    // Snap to objects
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = snap_to_objects.try_update(|v| *v = !*v);
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15V7a6 6 0 0 1 12 0v8"/><path d="M6 11h3v4H6z"/><path d="M15 11h3v4h-3z"/></svg>
+                                        <span>"Snap to objects"</span>
+                                        <span class="wb-menu-kbd">{if snap_obj_now { "✓  Alt+S" } else { "Alt+S" }}</span>
+                                    </button>
+
+                                    // Arrow binding (checkmark toggle)
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = arrow_binding_enabled.try_update(|v| *v = !*v);
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h12"/><path d="M12 8l4 4-4 4"/><path d="M20 5v14"/></svg>
+                                        <span>"Arrow binding"</span>
+                                        <span class="wb-menu-kbd">{if arrow_bind_now { "✓" } else { "" }}</span>
+                                    </button>
+
+                                    // Snap to midpoints (checkmark toggle)
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = snap_to_midpoints.try_update(|v| *v = !*v);
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v6M12 15v6"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <span>"Snap to midpoints"</span>
+                                        <span class="wb-menu-kbd">{if snap_mid_now { "✓" } else { "" }}</span>
+                                    </button>
+
+                                    // Zen mode
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_update(|nb| {
+                                                nb.zen_mode = !nb.zen_mode;
+                                            });
+                                            let _ = notebook.try_with_untracked(|nb| persist_zen_blank(nb));
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg>
+                                        <span>"Zen mode"</span>
+                                        <span class="wb-menu-kbd">{if zen_now { "✓  Alt+Z" } else { "Alt+Z" }}</span>
+                                    </button>
+
+                                    // View mode
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = notebook.try_update(|nb| {
+                                                nb.view_mode = !nb.view_mode;
+                                            });
+                                            let _ = notebook.try_with_untracked(|nb| persist_view_blank(nb));
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <span>"View mode"</span>
+                                        <span class="wb-menu-kbd">{if view_now { "✓  Alt+R" } else { "Alt+R" }}</span>
+                                    </button>
+
+                                    // Minimap (checkmark toggle)
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = minimap_open.try_update(|v| *v = !*v);
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+                                        <span>"Minimap"</span>
+                                        <span class="wb-menu-kbd">{if minimap_now { "✓" } else { "" }}</span>
+                                    </button>
+
+                                    // Canvas & Shape properties
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let _ = props_panel_pinned.try_update(|v| *v = !*v);
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                                        <span>"Canvas & Shape properties"</span>
+                                        <span class="wb-menu-kbd">"Alt+/"</span>
                                     </button>
                                 }
                             })}
@@ -4591,7 +5047,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             <button
                                 type="button"
                                 class="wb-menu-item"
-                                disabled=!has_sel
+                                disabled=!has_text_or_sticky_sel
                                 on:click=move |_| {
                                     let s = selected_ids.try_get_untracked().unwrap_or_default();
                                     if let Some(nb) = notebook.try_get_untracked() {
@@ -4712,7 +5168,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             <button
                                 type="button"
                                 class="wb-menu-item"
-                                disabled=!can_group
+                                disabled=!(can_group || all_grouped)
                                 on:click=move |_| {
                                     grp_act();
                                     let _ = context_menu.try_set(None);

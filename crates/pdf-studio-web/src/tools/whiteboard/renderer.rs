@@ -379,6 +379,122 @@ pub fn render_page_to_canvas(
     }
 }
 
+/// Snapshots the current main canvas bitmap into a reusable offscreen `<canvas>`
+/// so active freehand drawing can blit existing elements in O(1) via `drawImage`.
+pub fn snapshot_canvas_to_cache(
+    src: &HtmlCanvasElement,
+    cache: &mut Option<HtmlCanvasElement>,
+) {
+    let w = src.width();
+    let h = src.height();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let off = if let Some(existing) = cache.as_ref() {
+        existing.clone()
+    } else {
+        let Some(doc) = web_sys::window().and_then(|win| win.document()) else {
+            return;
+        };
+        let Ok(el) = doc.create_element("canvas") else {
+            return;
+        };
+        let Ok(off_canvas) = el.dyn_into::<HtmlCanvasElement>() else {
+            return;
+        };
+        *cache = Some(off_canvas.clone());
+        off_canvas
+    };
+    if off.width() != w {
+        off.set_width(w);
+    }
+    if off.height() != h {
+        off.set_height(h);
+    }
+    if let Ok(Some(raw_ctx)) = off.get_context("2d") {
+        if let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() {
+            let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            ctx.clear_rect(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.draw_image_with_html_canvas_element(src, 0.0, 0.0);
+        }
+    }
+}
+
+/// Fast-path O(1) frame renderer for active freehand strokes: blits the cached
+/// scene bitmap and draws only the in-progress stroke + brush cursor.
+pub fn render_active_stroke_over_cache(
+    canvas: &HtmlCanvasElement,
+    cache: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    active_el: &WhiteboardElement,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) -> bool {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if cache.width() != target_w || cache.height() != target_h {
+        return false;
+    }
+    if canvas.width() != target_w {
+        canvas.set_width(target_w);
+    }
+    if canvas.height() != target_h {
+        canvas.set_height(target_h);
+    }
+    let Ok(Some(raw_ctx)) = canvas.get_context("2d") else {
+        return false;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return false;
+    };
+
+    // O(1) pixel-aligned blit of cached scene
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    let _ = ctx.draw_image_with_html_canvas_element(cache, 0.0, 0.0);
+
+    // Draw only the active freehand stroke in world space
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.save();
+    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    draw_element(&ctx, active_el, is_dark, None, false);
+    ctx.restore();
+
+    if let Some(cur) = brush_cursor {
+        draw_brush_cursor(&ctx, cur, is_dark);
+    }
+    true
+}
+
+/// Draws a single WhiteboardElement onto an already-rendered canvas (fallback when cache is absent).
+pub fn render_single_element_overlay(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    active_el: &WhiteboardElement,
+    dpr: f64,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) {
+    let Ok(Some(raw_ctx)) = canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.save();
+    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    draw_element(&ctx, active_el, is_dark, None, false);
+    ctx.restore();
+    if let Some(cur) = brush_cursor {
+        draw_brush_cursor(&ctx, cur, is_dark);
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct TrailPoint {
@@ -1426,7 +1542,7 @@ pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
     }
 }
 
-/// Streamline EMA + distance filter + Chaikin corner-cutting for silky-smooth, jitter-free strokes.
+/// Streamline EMA + distance filter for silky-smooth, jitter-free Excalidraw strokes.
 pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f64, f64, f64)> {
     let n = points.len();
     if n == 0 {
@@ -1435,7 +1551,7 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
     let pressure_at = |i: usize| -> f64 {
         let raw = pressures.get(i).copied().unwrap_or(0.5);
         if raw > 0.01 {
-            raw.clamp(0.1, 1.0)
+            raw.clamp(0.12, 1.0)
         } else {
             0.5
         }
@@ -1444,8 +1560,8 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         return vec![(points[0][0], points[0][1], pressure_at(0))];
     }
 
-    // 1. Streamline EMA + minimum-distance filter to eliminate raw pointer jitter
-    let alpha = 0.48_f64;
+    // Streamline EMA + minimum-distance filter (perfect-freehand parity, streamline = 0.5)
+    let alpha = 0.52_f64;
     let mut filtered: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
     let mut sx = points[0][0];
     let mut sy = points[0][1];
@@ -1460,19 +1576,20 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         if is_last {
             sx = rx;
             sy = ry;
-            sp = sp * 0.4 + rp * 0.6;
+            sp = sp * 0.55 + rp * 0.45;
         } else {
             sx += (rx - sx) * alpha;
             sy += (ry - sy) * alpha;
-            sp += (rp - sp) * 0.45;
+            sp += (rp - sp) * 0.32;
         }
         let last = *filtered.last().unwrap();
         let dist = (sx - last.0).hypot(sy - last.1);
-        if dist >= 1.1 || is_last {
-            if is_last && dist < 0.25 && filtered.len() > 1 {
+        if dist >= 1.2 || is_last {
+            if is_last && dist < 0.35 && filtered.len() > 1 {
                 if let Some(tail) = filtered.last_mut() {
                     tail.0 = sx;
                     tail.1 = sy;
+                    tail.2 = sp;
                 }
             } else {
                 filtered.push((sx, sy, sp));
@@ -1480,29 +1597,7 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         }
     }
 
-    if filtered.len() < 3 {
-        return filtered;
-    }
-
-    // 2. One Chaikin subdivision pass (preserving exact start/end points) for C1 smoothness
-    let mut smooth: Vec<(f64, f64, f64)> = Vec::with_capacity(filtered.len() * 2);
-    smooth.push(filtered[0]);
-    for win in filtered.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        smooth.push((
-            a.0 * 0.75 + b.0 * 0.25,
-            a.1 * 0.75 + b.1 * 0.25,
-            a.2 * 0.75 + b.2 * 0.25,
-        ));
-        smooth.push((
-            a.0 * 0.25 + b.0 * 0.75,
-            a.1 * 0.25 + b.1 * 0.75,
-            a.2 * 0.25 + b.2 * 0.75,
-        ));
-    }
-    smooth.push(*filtered.last().unwrap());
-    smooth
+    filtered
 }
 
 fn has_pressure_variation(pressures: &[f64]) -> bool {
@@ -1517,38 +1612,64 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
             max_p = max_p.max(p);
         }
     }
-    min_p.is_finite() && (max_p - min_p) > 0.04
+    min_p.is_finite() && (max_p - min_p) > 0.03
 }
 
+/// Builds a stable, blob-free variable-width stroke outline with arc-length
+/// start/end tapering and damped normals (`perfect-freehand` parity).
 fn build_pressure_ribbon(
     el: &WhiteboardElement,
     pts: &[(f64, f64, f64)],
     base_w: f64,
-) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, (f64, f64), (f64, f64)) {
     let n = pts.len();
+    let mut cum_len = Vec::with_capacity(n);
+    cum_len.push(0.0_f64);
+    for i in 1..n {
+        let d = (pts[i].0 - pts[i - 1].0).hypot(pts[i].1 - pts[i - 1].1);
+        cum_len.push(cum_len[i - 1] + d);
+    }
+    let total_len = *cum_len.last().unwrap_or(&0.0);
+    let taper_dist = (base_w * 2.8).clamp(5.0, 22.0).min(total_len * 0.32);
+
     let mut left_pts = Vec::with_capacity(n);
     let mut right_pts = Vec::with_capacity(n);
     let mut prev_nx = 0.0_f64;
     let mut prev_ny = 1.0_f64;
-    let mut prev_r = base_w * 0.5;
+    let mut prev_r = base_w * 0.42;
+    let mut start_tan = (1.0_f64, 0.0_f64);
+    let mut end_tan = (1.0_f64, 0.0_f64);
 
     for i in 0..n {
         let px = el.x + pts[i].0;
         let py = el.y + pts[i].1;
-        let i0 = i.saturating_sub(2);
-        let i1 = (i + 2).min(n - 1);
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(n - 1);
         let tx = pts[i1].0 - pts[i0].0;
         let ty = pts[i1].1 - pts[i0].1;
         let len = tx.hypot(ty);
         let (nx, ny) = if len > 1e-3 {
-            let cur_nx = -ty / len;
-            let cur_ny = tx / len;
-            // Prevent sudden normal flip
-            let (cur_nx, cur_ny) = if i > 0 && (cur_nx * prev_nx + cur_ny * prev_ny) < -0.5 {
-                (-cur_nx, -cur_ny)
-            } else {
-                (cur_nx, cur_ny)
-            };
+            let ux = tx / len;
+            let uy = ty / len;
+            if i == 0 {
+                start_tan = (ux, uy);
+            }
+            if i == n - 1 {
+                end_tan = (ux, uy);
+            }
+            let mut cur_nx = -uy;
+            let mut cur_ny = ux;
+            if i > 0 {
+                if cur_nx * prev_nx + cur_ny * prev_ny < 0.0 {
+                    cur_nx = -cur_nx;
+                    cur_ny = -cur_ny;
+                }
+                let bx = prev_nx * 0.35 + cur_nx * 0.65;
+                let by = prev_ny * 0.35 + cur_ny * 0.65;
+                let blen = bx.hypot(by).max(1e-4);
+                cur_nx = bx / blen;
+                cur_ny = by / blen;
+            }
             prev_nx = cur_nx;
             prev_ny = cur_ny;
             (cur_nx, cur_ny)
@@ -1556,22 +1677,51 @@ fn build_pressure_ribbon(
             (prev_nx, prev_ny)
         };
 
-        let p = pts[i].2.clamp(0.12, 1.0);
-        let taper = if i == 0 || i == n - 1 {
-            0.5
-        } else if i == 1 || i == n - 2 {
-            0.8
+        let p = pts[i].2.clamp(0.15, 1.0);
+        // Smooth arc-length taper at start & end (no harsh step or bead)
+        let s_taper = if taper_dist > 1e-3 && cum_len[i] < taper_dist {
+            let t = (cum_len[i] / taper_dist).clamp(0.0, 1.0);
+            0.45 + 0.55 * (t * (2.0 - t))
         } else {
             1.0
         };
-        let target_r = (base_w * (0.28 + p * 0.85) * taper).max(0.4);
-        let r = prev_r * 0.4 + target_r * 0.6;
+        let dist_end = (total_len - cum_len[i]).max(0.0);
+        let e_taper = if taper_dist > 1e-3 && dist_end < taper_dist {
+            let t = (dist_end / taper_dist).clamp(0.0, 1.0);
+            0.45 + 0.55 * (t * (2.0 - t))
+        } else {
+            1.0
+        };
+        let taper = s_taper.min(e_taper);
+
+        // At p = 0.5, pressure_scale = 1.0 => exact radius = base_w * 0.5 (diameter = base_w)
+        let pressure_scale = 0.65 + p * 0.70;
+        let target_r = (base_w * 0.5 * pressure_scale * taper).max(0.45);
+        let r = if i == 0 {
+            target_r
+        } else {
+            prev_r * 0.55 + target_r * 0.45
+        };
         prev_r = r;
 
         left_pts.push((px + nx * r, py + ny * r));
         right_pts.push((px - nx * r, py - ny * r));
     }
-    (left_pts, right_pts)
+
+    let start_r = ((left_pts[0].0 - right_pts[0].0).hypot(left_pts[0].1 - right_pts[0].1) * 0.5).max(0.45);
+    let end_r = ((left_pts[n - 1].0 - right_pts[n - 1].0)
+        .hypot(left_pts[n - 1].1 - right_pts[n - 1].1)
+        * 0.5)
+        .max(0.45);
+    let start_cap = (
+        el.x + pts[0].0 - start_tan.0 * start_r * 1.15,
+        el.y + pts[0].1 - start_tan.1 * start_r * 1.15,
+    );
+    let end_cap = (
+        el.x + pts[n - 1].0 + end_tan.0 * end_r * 1.15,
+        el.y + pts[n - 1].1 + end_tan.1 * end_r * 1.15,
+    );
+    (left_pts, right_pts, start_cap, end_cap)
 }
 
 /// Converts a Freehand element to a faithful SVG `<circle>` or `<path>` matching canvas rendering.
@@ -1593,7 +1743,7 @@ pub fn freehand_to_svg_element(
     if n == 1 {
         let cx = el.x + smooth[0].0;
         let cy = el.y + smooth[0].1;
-        let r = base_w * 0.52;
+        let r = base_w * 0.5;
         return format!(
             "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n"
         );
@@ -1615,7 +1765,7 @@ pub fn freehand_to_svg_element(
         );
     }
 
-    let (left_pts, right_pts) = build_pressure_ribbon(el, &smooth, base_w);
+    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon(el, &smooth, base_w);
     let mut d = format!("M{:.2} {:.2}", left_pts[0].0, left_pts[0].1);
     for i in 1..left_pts.len() - 1 {
         let mx = (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
@@ -1623,11 +1773,10 @@ pub fn freehand_to_svg_element(
         d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", left_pts[i].0, left_pts[i].1));
     }
     let l_last = left_pts[left_pts.len() - 1];
-    let end_p = (el.x + smooth[n - 1].0, el.y + smooth[n - 1].1);
     let r_last = right_pts[right_pts.len() - 1];
     d.push_str(&format!(
         " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2}",
-        l_last.0, l_last.1, end_p.0, end_p.1, r_last.0, r_last.1
+        l_last.0, l_last.1, end_cap.0, end_cap.1, r_last.0, r_last.1
     ));
     for i in (1..right_pts.len() - 1).rev() {
         let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
@@ -1635,10 +1784,9 @@ pub fn freehand_to_svg_element(
         d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", right_pts[i].0, right_pts[i].1));
     }
     let r_first = right_pts[0];
-    let start_p = (el.x + smooth[0].0, el.y + smooth[0].1);
     d.push_str(&format!(
         " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2} Z",
-        r_first.0, r_first.1, start_p.0, start_p.1, left_pts[0].0, left_pts[0].1
+        r_first.0, r_first.1, start_cap.0, start_cap.1, left_pts[0].0, left_pts[0].1
     ));
     format!("<path d=\"{d}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n")
 }
@@ -1656,12 +1804,15 @@ fn draw_smooth_freehand(
         return;
     }
     let base_w = el.style.stroke_width.max(1.0);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+
     if n == 1 {
         ctx.begin_path();
         let _ = ctx.arc(
             el.x + smooth[0].0,
             el.y + smooth[0].1,
-            base_w * 0.52,
+            base_w * 0.5,
             0.0,
             std::f64::consts::TAU,
         );
@@ -1683,12 +1834,13 @@ fn draw_smooth_freehand(
         }
         let last = smooth[n - 1];
         ctx.line_to(el.x + last.0, el.y + last.1);
+        ctx.set_line_width(base_w);
         ctx.stroke();
         return;
     }
 
-    // Variable-width pressure-sensitive ribbon outline (active when pen pressure varies)
-    let (left_pts, right_pts) = build_pressure_ribbon(el, &smooth, base_w);
+    // Stable variable-width pressure-sensitive ribbon outline with round caps
+    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon(el, &smooth, base_w);
     ctx.begin_path();
     ctx.move_to(left_pts[0].0, left_pts[0].1);
     for i in 1..left_pts.len() - 1 {
@@ -1699,9 +1851,8 @@ fn draw_smooth_freehand(
     let l_last = left_pts[left_pts.len() - 1];
     ctx.line_to(l_last.0, l_last.1);
 
-    let end_p = (el.x + smooth[n - 1].0, el.y + smooth[n - 1].1);
     let r_last = right_pts[right_pts.len() - 1];
-    ctx.quadratic_curve_to(end_p.0, end_p.1, r_last.0, r_last.1);
+    ctx.quadratic_curve_to(end_cap.0, end_cap.1, r_last.0, r_last.1);
 
     for i in (1..right_pts.len() - 1).rev() {
         let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
@@ -1710,8 +1861,7 @@ fn draw_smooth_freehand(
     }
     let r_first = right_pts[0];
     ctx.line_to(r_first.0, r_first.1);
-    let start_p = (el.x + smooth[0].0, el.y + smooth[0].1);
-    ctx.quadratic_curve_to(start_p.0, start_p.1, left_pts[0].0, left_pts[0].1);
+    ctx.quadratic_curve_to(start_cap.0, start_cap.1, left_pts[0].0, left_pts[0].1);
     ctx.close_path();
 
     ctx.set_fill_style_str(stroke_color);
