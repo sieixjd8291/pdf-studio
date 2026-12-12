@@ -232,6 +232,26 @@ pub fn WhiteboardView() -> impl IntoView {
     let show_menu = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
     let render_tick = RwSignal::new(0u64);
+    // Canvas-only text may not trigger web font downloads before the first paint.
+    if let Some(doc) = web_sys::window().and_then(|window| window.document()) {
+        if let Ok(fonts) = js_sys::Reflect::get(doc.as_ref(), &JsValue::from_str("fonts")) {
+            if let Some(load) = js_sys::Reflect::get(&fonts, &JsValue::from_str("load"))
+                .ok()
+                .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+            {
+                for family in ["Virgil", "Nunito", "Cascadia Code"] {
+                    let spec = JsValue::from_str(&format!("16px '{family}'"));
+                    let Ok(result) = load.call1(&fonts, &spec) else { continue };
+                    let Ok(promise) = result.dyn_into::<js_sys::Promise>() else { continue };
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if JsFuture::from(promise).await.is_ok() {
+                            let _ = render_tick.try_update(|tick| *tick = tick.wrapping_add(1));
+                        }
+                    });
+                }
+            }
+        }
+    }
     let history_version = RwSignal::new(0u64);
 
     let history_map = StoredValue::new(HashMap::<String, HistoryStack>::new());
