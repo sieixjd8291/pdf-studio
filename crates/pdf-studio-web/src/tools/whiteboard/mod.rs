@@ -558,7 +558,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let bytes = js_sys::Uint8Array::new(&ab).to_vec();
                     match crate::pdf_interop::open_pdf_document(&bytes).await {
                         Ok(info) => {
-                            let count = info.page_count.min(6);
+                            let count = info.num_pages.min(6);
                             let mut rendered_urls: Vec<String> = Vec::new();
                             for page_num in 1..=count {
                                 if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
@@ -2942,7 +2942,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let _ = show_more_tools.try_update(|v| *v = !*v);
                                         }
                                     >
-                                        <Icon kind=IconKind::MoreHorizontal size=16 />
+                                        <Icon kind=IconKind::MoreVertical size=16 />
                                         <span class="wb-tooltip">"More tools"</span>
                                     </button>
                                     {move || show_more_tools.get().then(|| view! {
@@ -3004,7 +3004,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     let _ = draw_to_shape.try_update(|v| *v = !*v);
                                                 }
                                             >
-                                                <Icon kind=IconKind::Wand2 size=14 />
+                                                <Icon kind=IconKind::WandSparkles size=14 />
                                                 <span>"Draw-to-shape"</span>
                                                 <span class="wb-menu-kbd">{move || if draw_to_shape.get() { "On" } else { "Off" }}</span>
                                             </button>
