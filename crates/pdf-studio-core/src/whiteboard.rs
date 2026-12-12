@@ -96,6 +96,7 @@ pub enum WhiteboardTool {
     Image,
     Eraser,
     Frame,
+    StickyNote,
     Laser,
     BucketFill,
     Lasso,
@@ -209,15 +210,41 @@ pub enum ElementKind {
         font_family: FontFamily,
         #[serde(default)]
         align: TextAlign,
+        /// When `Some(w)`, text wraps to `w` in world pixels; when `None`, auto-expands per line.
+        #[serde(default)]
+        wrap_width: Option<f64>,
+    },
+    StickyNote {
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_sticky_font_size")]
+        font_size: f64,
+        #[serde(default)]
+        font_family: FontFamily,
+        #[serde(default)]
+        align: TextAlign,
     },
     Image {
         data_url: String,
         natural_width: u32,
         natural_height: u32,
     },
+    PdfDocument {
+        filename: String,
+        /// Rendered page image data URLs (0-indexed).
+        pages: Vec<String>,
+        #[serde(default)]
+        current_page: usize,
+        #[serde(default = "default_pdf_natural_w")]
+        natural_width: u32,
+        #[serde(default = "default_pdf_natural_h")]
+        natural_height: u32,
+    },
     Frame {
         #[serde(default)]
         label: String,
+        #[serde(default)]
+        clip_content: bool,
     },
     FileCard {
         filename: String,
@@ -237,6 +264,18 @@ fn default_start_head() -> Arrowhead {
 
 fn default_font_size() -> f64 {
     20.0
+}
+
+fn default_sticky_font_size() -> f64 {
+    16.0
+}
+
+fn default_pdf_natural_w() -> u32 {
+    612
+}
+
+fn default_pdf_natural_h() -> u32 {
+    792
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -778,6 +817,7 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         font_size,
                         font_family,
                         align,
+                        wrap_width,
                     } => {
                         map.insert("type".into(), "text".into());
                         map.insert("text".into(), text.clone().into());
@@ -798,6 +838,31 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                                 TextAlign::Right => "right",
                             }),
                         );
+                        if let Some(w) = wrap_width {
+                            map.insert(
+                                "customData".into(),
+                                serde_json::json!({ "wrapWidth": w }),
+                            );
+                        }
+                    }
+                    ElementKind::StickyNote {
+                        text,
+                        font_size,
+                        font_family,
+                        align,
+                    } => {
+                        map.insert("type".into(), "rectangle".into());
+                        map.insert(
+                            "customData".into(),
+                            serde_json::json!({
+                                "pdfStudioStickyNote": {
+                                    "text": text,
+                                    "fontSize": font_size,
+                                    "fontFamily": font_family,
+                                    "align": align
+                                }
+                            }),
+                        );
                     }
                     ElementKind::Image {
                         data_url,
@@ -814,9 +879,39 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                             }),
                         );
                     }
-                    ElementKind::Frame { label } => {
+                    ElementKind::PdfDocument {
+                        filename,
+                        pages,
+                        current_page,
+                        natural_width,
+                        natural_height,
+                    } => {
+                        map.insert("type".into(), "image".into());
+                        map.insert(
+                            "customData".into(),
+                            serde_json::json!({
+                                "pdfStudioPdfDocument": {
+                                    "filename": filename,
+                                    "pages": pages,
+                                    "currentPage": current_page,
+                                    "naturalWidth": natural_width,
+                                    "naturalHeight": natural_height
+                                }
+                            }),
+                        );
+                    }
+                    ElementKind::Frame {
+                        label,
+                        clip_content,
+                    } => {
                         map.insert("type".into(), "frame".into());
                         map.insert("name".into(), label.clone().into());
+                        if *clip_content {
+                            map.insert(
+                                "customData".into(),
+                                serde_json::json!({ "clipContent": true }),
+                            );
+                        }
                     }
                     ElementKind::FileCard {
                         filename,
@@ -1109,29 +1204,111 @@ pub fn import_notebook_or_excalidraw_json(
                                 Some("right") => TextAlign::Right,
                                 _ => TextAlign::Left,
                             },
+                            wrap_width: item
+                                .get("customData")
+                                .and_then(|c| c.get("wrapWidth"))
+                                .and_then(|v| v.as_f64()),
                         },
                         "image" => {
                             let cd = item.get("customData");
-                            let data_url = cd
-                                .and_then(|c| c.get("dataUrl"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let nw = cd
-                                .and_then(|c| c.get("naturalWidth"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(width.max(1.0) as u64) as u32;
-                            let nh = cd
-                                .and_then(|c| c.get("naturalHeight"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(height.max(1.0) as u64) as u32;
-                            ElementKind::Image {
-                                data_url,
-                                natural_width: nw,
-                                natural_height: nh,
+                            if let Some(pdf_doc) = cd.and_then(|c| c.get("pdfStudioPdfDocument")) {
+                                let filename = pdf_doc
+                                    .get("filename")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Document.pdf")
+                                    .to_string();
+                                let pages = pdf_doc
+                                    .get("pages")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|p| p.as_str().map(|s| s.to_string()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let current_page = pdf_doc
+                                    .get("currentPage")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    as usize;
+                                let nw = pdf_doc
+                                    .get("naturalWidth")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(612) as u32;
+                                let nh = pdf_doc
+                                    .get("naturalHeight")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(792) as u32;
+                                ElementKind::PdfDocument {
+                                    filename,
+                                    pages,
+                                    current_page,
+                                    natural_width: nw,
+                                    natural_height: nh,
+                                }
+                            } else {
+                                let data_url = cd
+                                    .and_then(|c| c.get("dataUrl"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let nw = cd
+                                    .and_then(|c| c.get("naturalWidth"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(width.max(1.0) as u64)
+                                    as u32;
+                                let nh = cd
+                                    .and_then(|c| c.get("naturalHeight"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(height.max(1.0) as u64)
+                                    as u32;
+                                ElementKind::Image {
+                                    data_url,
+                                    natural_width: nw,
+                                    natural_height: nh,
+                                }
                             }
                         }
-                        _ => ElementKind::Rectangle,
+                        "frame" => ElementKind::Frame {
+                            label: item
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Frame")
+                                .to_string(),
+                            clip_content: item
+                                .get("customData")
+                                .and_then(|c| c.get("clipContent"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        },
+                        _ => {
+                            if let Some(sn) = item
+                                .get("customData")
+                                .and_then(|c| c.get("pdfStudioStickyNote"))
+                            {
+                                ElementKind::StickyNote {
+                                    text: sn
+                                        .get("text")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    font_size: sn
+                                        .get("fontSize")
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(16.0),
+                                    font_family: sn
+                                        .get("fontFamily")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_default(),
+                                    align: sn
+                                        .get("align")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_default(),
+                                }
+                            } else {
+                                ElementKind::Rectangle
+                            }
+                        }
                     }
                 };
 

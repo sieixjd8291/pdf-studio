@@ -226,7 +226,9 @@ pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> 
         }
         ElementKind::Rectangle
         | ElementKind::Text { .. }
+        | ElementKind::StickyNote { .. }
         | ElementKind::Image { .. }
+        | ElementKind::PdfDocument { .. }
         | ElementKind::FileCard { .. }
         | ElementKind::Custom(_) => {
             let (x1, y1, x2, y2) = el.bounds();
@@ -414,10 +416,99 @@ pub fn apply_resize_to_element(
                 pt[1] = ny - el.y;
             }
         }
+        ElementKind::Text {
+            text,
+            font_size,
+            wrap_width,
+            ..
+        } => {
+            if matches!(
+                handle,
+                ResizeHandle::E
+                    | ResizeHandle::W
+                    | ResizeHandle::Ne
+                    | ResizeHandle::Nw
+                    | ResizeHandle::Se
+                    | ResizeHandle::Sw
+            ) {
+                let w = nw.max(60.0);
+                *wrap_width = Some(w);
+                let lines = wrap_text_lines(text, w, *font_size);
+                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(nh);
+            }
+        }
         _ => {}
     }
 
     el
+}
+
+/// Word-wraps text to fit inside `max_width` world pixels at `font_size`.
+pub fn wrap_text_lines(text: &str, max_width: f64, font_size: f64) -> Vec<String> {
+    let char_w = (font_size * 0.56).max(4.0);
+    let max_chars = ((max_width / char_w).floor() as usize).max(4);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut cur_len = 0usize;
+        for word in raw_line.split_inclusive(' ') {
+            let wlen = word.chars().count();
+            if cur_len > 0 && cur_len + wlen > max_chars {
+                out.push(current.trim_end().to_string());
+                current.clear();
+                cur_len = 0;
+            }
+            if wlen > max_chars && cur_len == 0 {
+                let mut chunk = String::new();
+                let mut clen = 0usize;
+                for ch in word.chars() {
+                    if clen >= max_chars {
+                        out.push(chunk);
+                        chunk = String::new();
+                        clen = 0;
+                    }
+                    chunk.push(ch);
+                    clen += 1;
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                    cur_len = clen;
+                }
+            } else {
+                current.push_str(word);
+                cur_len += wlen;
+            }
+        }
+        if !current.is_empty() {
+            out.push(current.trim_end().to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Returns IDs of all unlocked non-frame elements whose center falls inside `frame`.
+pub fn frame_contained_element_ids(page: &WhiteboardPage, frame: &WhiteboardElement) -> Vec<String> {
+    let (fx1, fy1, fx2, fy2) = frame.bounds();
+    page.elements
+        .iter()
+        .filter(|el| {
+            el.id != frame.id
+                && !el.locked
+                && !matches!(el.kind, ElementKind::Frame { .. })
+                && {
+                    let (cx, cy) = el.center();
+                    cx >= fx1 && cx <= fx2 && cy >= fy1 && cy <= fy2
+                }
+        })
+        .map(|el| el.id.clone())
+        .collect()
 }
 
 pub fn fit_camera_to_bounds(
