@@ -382,28 +382,28 @@ pub fn apply_crop_to_element(
     let mut ny2 = oy2;
 
     match handle {
-        ResizeHandle::NW => {
+        ResizeHandle::Nw => {
             nx1 = (ox1 + ldx).clamp(full_x, ox2 - min_w);
             ny1 = (oy1 + ldy).clamp(full_y, oy2 - min_h);
         }
         ResizeHandle::N => {
             ny1 = (oy1 + ldy).clamp(full_y, oy2 - min_h);
         }
-        ResizeHandle::NE => {
+        ResizeHandle::Ne => {
             nx2 = (ox2 + ldx).clamp(ox1 + min_w, full_x2);
             ny1 = (oy1 + ldy).clamp(full_y, oy2 - min_h);
         }
         ResizeHandle::E => {
             nx2 = (ox2 + ldx).clamp(ox1 + min_w, full_x2);
         }
-        ResizeHandle::SE => {
+        ResizeHandle::Se => {
             nx2 = (ox2 + ldx).clamp(ox1 + min_w, full_x2);
             ny2 = (oy2 + ldy).clamp(oy1 + min_h, full_y2);
         }
         ResizeHandle::S => {
             ny2 = (oy2 + ldy).clamp(oy1 + min_h, full_y2);
         }
-        ResizeHandle::SW => {
+        ResizeHandle::Sw => {
             nx1 = (ox1 + ldx).clamp(full_x, ox2 - min_w);
             ny2 = (oy2 + ldy).clamp(oy1 + min_h, full_y2);
         }

@@ -4401,6 +4401,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
+    let persist_for_crop = persist_notebook.clone();
     let persist_for_pdf_bar = persist_notebook.clone();
     let del_for_ctx = delete_selected.clone();
     let dup_for_ctx = duplicate_selected.clone();
@@ -4628,7 +4629,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let id_toggle = id.clone();
                 let id_reset = id.clone();
                 let push_reset = push_history.clone();
-                let persist_reset = persist.clone();
+                let persist_reset = persist_for_crop.clone();
                 Some(view! {
                     <div
                         class="absolute z-20 -translate-x-1/2 flex items-center gap-1 rounded-lg border border-border bg-background/95 backdrop-blur px-1.5 py-1 shadow-md"
@@ -6907,6 +6908,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let upd_op = update_selected_elements.clone();
                     let update_background = update_selected_elements.clone();
                     let update_stroke = update_selected_elements.clone();
+                    let update_pressure = update_selected_elements.clone();
                     let update_shape = update_selected_elements.clone();
                     let update_arrow = update_selected_elements.clone();
                     let update_typography = update_selected_elements.clone();
@@ -7398,8 +7400,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Pen Pressure Sensitivity (always shown under Pencil / Freehand properties)
                             {move || {
                                 let (has_pen, _, _, _, _, _) = prop_ctx.get();
-                                let u_press_on = update_stroke.clone();
-                                let u_press_off = update_stroke.clone();
+                                let u_press_on = update_pressure.clone();
+                                let u_press_off = update_pressure.clone();
                                 has_pen.then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Pressure"</span>
