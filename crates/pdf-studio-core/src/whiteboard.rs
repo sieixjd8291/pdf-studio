@@ -951,14 +951,25 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                             }),
                         );
                     }
-                    let crop = cd
-                        .and_then(|c| c.get("crop"))
-                        .and_then(|v| serde_json::from_value::<ImageCrop>(v.clone()).ok());
                     ElementKind::Image {
                         data_url,
-                        natural_width: nw,
-                        natural_height: nh,
+                        natural_width,
+                        natural_height,
                         crop,
+                    } => {
+                        map.insert("type".into(), "image".into());
+                        map.insert(
+                            "customData".into(),
+                            serde_json::json!({
+                                "pdfStudio": {
+                                    "kind": "image",
+                                    "dataUrl": data_url,
+                                    "naturalWidth": natural_width,
+                                    "naturalHeight": natural_height,
+                                    "crop": crop
+                                }
+                            }),
+                        );
                     }
                     ElementKind::PdfDocument {
                         filename,
@@ -1371,26 +1382,15 @@ pub fn import_notebook_or_excalidraw_json(
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(height.max(1.0) as u64)
                                     as u32;
-            ElementKind::Image {
-                data_url,
-                natural_width,
-                natural_height,
-                crop,
-            } => {
-                map.insert("type".into(), "image".into());
-                map.insert(
-                    "customData".into(),
-                    serde_json::json!({
-                        "pdfStudio": {
-                            "kind": "image",
-                            "dataUrl": data_url,
-                            "naturalWidth": natural_width,
-                            "naturalHeight": natural_height,
-                            "crop": crop
-                        }
-                    }),
-                );
-            }
+                                let crop = cd
+                                    .and_then(|c| c.get("crop"))
+                                    .and_then(|v| serde_json::from_value::<ImageCrop>(v.clone()).ok());
+                                ElementKind::Image {
+                                    data_url,
+                                    natural_width: nw,
+                                    natural_height: nh,
+                                    crop,
+                                }
                             }
                         }
                         "frame" => ElementKind::Frame {
