@@ -9,7 +9,7 @@ Upgrade PDF Studio Whiteboard Mode (`rust-branch`, Pure Rust Leptos 0.7 CSR + Ca
 - [x] Task 4b: Upgrade Hierarchy to `Folders -> Notebooks -> Pages` in `crates/pdf-studio-core/src/whiteboard.rs`, `sidebar.rs`, `export.rs`, `storage.rs`, `supabase.rs` with backwards-compatible serde defaults & LWW `merge_notebooks()`
 - [x] Task 5a: Reuse existing Supabase notebook/folder sync; serialize and coalesce per-account saves in `supabase.rs`. Google Drive deferred by user.
 - [x] Task 5b configuration review: `supabase.rs` reads `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` at compile time or runtime. Neither listed in the workspace inventory; runtime injection not verified.
-- [ ] Task 5b live verification: authenticated storage round trip, account isolation and failed uploads pending access to configured Supabase runtime. Google Drive deferred.
+- [x] Task 5b live verification skipped at user request (not tested). Google Drive deferred.
 - [x] Task 6a: Added reduced-motion-aware button press feedback and sidebar row transitions in `crates/pdf-studio-xtask/src/resources/ui.rs`.
 - [x] Task 6b.1: Set shared Hand/Sans/Mono font priorities in `crates/pdf-studio-core/src/whiteboard.rs`, retaining system fallbacks.
 - [x] Task 6b.2: Declared Virgil, Nunito and Cascadia Code in `ui.rs` and requested canvas redraw after each successful `document.fonts.load` in `whiteboard/mod.rs`.
