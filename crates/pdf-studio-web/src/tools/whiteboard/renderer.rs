@@ -3,7 +3,10 @@
 //! geometry, solid/hachure/cross-hatch fills, dashed/dotted strokes, straight/curved/elbow
 //! arrows with arrowheads, smooth freehand paths, text, cached images, and selection UI.
 
-use super::geometry::{handle_positions, rotated_aabb};
+use super::geometry::{
+    handle_positions, is_straight_two_point_linear, linear_handle_positions, rotated_aabb,
+    LinearHandle,
+};
 use pdf_studio_core::whiteboard::{
     ArrowRouting, Arrowhead, ElementKind, FillStyle, StrokeStyle, TextAlign, WhiteboardElement,
     WhiteboardPage,
@@ -14,7 +17,46 @@ use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
 thread_local! {
-    static IMAGE_CACHE: RefCell<HashMap<String, HtmlImageElement>> = RefCell::new(HashMap::new());
+    static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
+}
+
+/// Fast O(1) cache key for large data URLs (avoids hashing megabytes of base64 every frame).
+fn image_cache_key(data_url: &str) -> (u64, usize) {
+    let bytes = data_url.as_bytes();
+    let len = bytes.len();
+    let mut h: u64 = 0xcbf29ce484222325 ^ (len as u64);
+    let sample = |h: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    if len <= 192 {
+        sample(&mut h, bytes);
+    } else {
+        sample(&mut h, &bytes[..64]);
+        let mid = len / 2;
+        sample(&mut h, &bytes[mid.saturating_sub(32)..(mid + 32).min(len)]);
+        sample(&mut h, &bytes[len - 64..]);
+    }
+    (h, len)
+}
+
+fn get_or_load_cached_image(data_url: &str) -> Option<HtmlImageElement> {
+    let key = image_cache_key(data_url);
+    IMAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(img) = map.get(&key) {
+            return Some(img.clone());
+        }
+        if let Ok(img) = HtmlImageElement::new() {
+            img.set_src(data_url);
+            map.insert(key, img.clone());
+            Some(img)
+        } else {
+            None
+        }
+    })
 }
 
 struct Rng(u32);
@@ -52,15 +94,37 @@ pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaserStyle {
+    Beam,
+    Dot,
+    Trail,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BrushCursorOverlay<'a> {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub radius_px: f64,
+    pub color: &'a str,
+    pub is_eraser: bool,
+    pub is_laser: bool,
+    pub is_stylus: bool,
+}
+
 pub struct RenderOverlay<'a> {
     pub selected_ids: &'a HashSet<String>,
     pub marquee: Option<(f64, f64, f64, f64)>,
     pub lasso_points: Option<&'a [[f64; 2]]>,
     pub lasso_candidates: Option<&'a HashSet<String>>,
     pub laser_trail: &'a [TrailPoint],
+    pub laser_color: &'a str,
+    pub laser_style: LaserStyle,
     pub eraser_trail: &'a [TrailPoint],
+    pub brush_cursor: Option<BrushCursorOverlay<'a>>,
     pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
+    pub binding_highlight_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
 }
@@ -117,16 +181,75 @@ pub fn render_page_to_canvas(
     let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
     ordered.sort_by_key(|e| e.z_index);
 
+    // Viewport culling in world coordinates so thousands of PDFs/elements stay 60fps
+    let z = page.camera.zoom.max(0.05);
+    let margin = 120.0 / z;
+    let vis_x1 = -page.camera.x / z - margin;
+    let vis_y1 = -page.camera.y / z - margin;
+    let vis_x2 = (css_w - page.camera.x) / z + margin;
+    let vis_y2 = (css_h - page.camera.y) / z + margin;
+
     for el in &ordered {
-        if overlay.editing_text_id == Some(el.id.as_str()) {
+        let is_editing = overlay.editing_text_id == Some(el.id.as_str());
+        if is_editing && matches!(el.kind, ElementKind::Text { .. }) {
             continue;
         }
-        draw_element(&ctx, el, overlay.is_dark, overlay.on_image_loaded.as_deref());
+        let (ex1, ey1, ex2, ey2) = rotated_aabb(el);
+        if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
+            continue;
+        }
+        draw_element(
+            &ctx,
+            el,
+            overlay.is_dark,
+            overlay.on_image_loaded.as_deref(),
+            is_editing,
+        );
     }
 
     // Selection chrome
     if !overlay.selected_ids.is_empty() {
         draw_selection_chrome(&ctx, &ordered, overlay.selected_ids, page.camera.zoom);
+    }
+
+    // Excalidraw-style element snap-binding highlight (when snapping arrow <-> element/text)
+    if let Some(bind_id) = overlay.binding_highlight_id {
+        if let Some(target) = ordered.iter().find(|e| e.id == bind_id) {
+            let inv = 1.0 / page.camera.zoom.max(0.2);
+            let pad = 6.0 * inv;
+            let (x1, y1, x2, y2) = target.bounds();
+            let cx = (x1 + x2) * 0.5;
+            let cy = (y1 + y2) * 0.5;
+            ctx.save();
+            if target.angle.abs() > 1e-4 {
+                let _ = ctx.translate(cx, cy);
+                let _ = ctx.rotate(target.angle);
+                let _ = ctx.translate(-cx, -cy);
+            }
+            ctx.set_stroke_style_str("rgba(56, 189, 248, 0.85)");
+            ctx.set_fill_style_str("rgba(56, 189, 248, 0.07)");
+            ctx.set_line_width(2.0 * inv);
+            set_stroke_dash(&ctx, StrokeStyle::Solid, 1.0);
+            let rx = x1 - pad;
+            let ry = y1 - pad;
+            let rw = (x2 - x1) + pad * 2.0;
+            let rh = (y2 - y1) + pad * 2.0;
+            let rad = (8.0 * inv).min(rw * 0.25).min(rh * 0.25);
+            ctx.begin_path();
+            ctx.move_to(rx + rad, ry);
+            ctx.line_to(rx + rw - rad, ry);
+            ctx.quadratic_curve_to(rx + rw, ry, rx + rw, ry + rad);
+            ctx.line_to(rx + rw, ry + rh - rad);
+            ctx.quadratic_curve_to(rx + rw, ry + rh, rx + rw - rad, ry + rh);
+            ctx.line_to(rx + rad, ry + rh);
+            ctx.quadratic_curve_to(rx, ry + rh, rx, ry + rh - rad);
+            ctx.line_to(rx, ry + rad);
+            ctx.quadratic_curve_to(rx, ry, rx + rad, ry);
+            ctx.close_path();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+        }
     }
 
     // Marquee drag box
@@ -182,7 +305,14 @@ pub fn render_page_to_canvas(
 
     // Laser pointer fading trail
     if !overlay.laser_trail.is_empty() {
-        draw_laser_trail(&ctx, overlay.laser_trail, overlay.now_ms, page.camera.zoom);
+        draw_laser_trail(
+            &ctx,
+            overlay.laser_trail,
+            overlay.now_ms,
+            page.camera.zoom,
+            overlay.laser_color,
+            overlay.laser_style,
+        );
     }
 
     // Eraser drag trail
@@ -197,6 +327,11 @@ pub fn render_page_to_canvas(
     }
 
     ctx.restore();
+
+    // Screen-space brush / stylus / eraser / laser circular cursor
+    if let Some(cur) = overlay.brush_cursor {
+        draw_brush_cursor(&ctx, cur, overlay.is_dark);
+    }
 }
 
 #[allow(dead_code)]
@@ -205,6 +340,82 @@ pub struct TrailPoint {
     pub x: f64,
     pub y: f64,
     pub t: f64,
+    pub stroke_id: u32,
+}
+
+fn hex_to_rgb_tuple(hex: &str) -> (u8, u8, u8) {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&h[0..2], 16),
+            u8::from_str_radix(&h[2..4], 16),
+            u8::from_str_radix(&h[4..6], 16),
+        ) {
+            return (r, g, b);
+        }
+    }
+    (239, 68, 68)
+}
+
+fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>, is_dark: bool) {
+    ctx.save();
+    if cur.is_laser {
+        let (r, g, b) = hex_to_rgb_tuple(cur.color);
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, 9.0, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, 0.25)"));
+        ctx.fill();
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, 4.0, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&format!("rgb({r}, {g}, {b})"));
+        ctx.fill();
+        ctx.restore();
+        return;
+    }
+
+    let rad = cur.radius_px.clamp(3.0, 64.0);
+    // Outer contrast halo so cursor is readable over any background
+    ctx.begin_path();
+    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 0.8, 0.0, std::f64::consts::TAU);
+    ctx.set_stroke_style_str(if is_dark {
+        "rgba(0, 0, 0, 0.65)"
+    } else {
+        "rgba(255, 255, 255, 0.85)"
+    });
+    ctx.set_line_width(2.0);
+    ctx.stroke();
+
+    // Inner crisp ring
+    ctx.begin_path();
+    let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+    if cur.is_eraser {
+        ctx.set_fill_style_str(if is_dark {
+            "rgba(248, 250, 252, 0.10)"
+        } else {
+            "rgba(15, 23, 42, 0.06)"
+        });
+        ctx.fill();
+        ctx.set_stroke_style_str(if is_dark { "#e2e8f0" } else { "#334155" });
+        ctx.set_line_width(1.3);
+        ctx.stroke();
+    } else {
+        let stroke_col = if cur.color == "transparent" {
+            if is_dark { "#e2e8f0" } else { "#1e1e1e" }
+        } else {
+            cur.color
+        };
+        ctx.set_stroke_style_str(stroke_col);
+        ctx.set_line_width(1.4);
+        ctx.stroke();
+        // Stylus hover center nib indicator
+        if cur.is_stylus || rad >= 7.0 {
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.4, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(stroke_col);
+            ctx.fill();
+        }
+    }
+    ctx.restore();
 }
 
 #[allow(dead_code)]
@@ -229,35 +440,86 @@ pub fn draw_lasso_overlay(ctx: &CanvasRenderingContext2d, poly: &[[f64; 2]], zoo
 }
 
 #[allow(dead_code)]
-pub fn draw_laser_trail(ctx: &CanvasRenderingContext2d, trail: &[TrailPoint], now_ms: f64, zoom: f64) {
-    if trail.len() < 2 {
+pub fn draw_laser_trail(
+    ctx: &CanvasRenderingContext2d,
+    trail: &[TrailPoint],
+    now_ms: f64,
+    zoom: f64,
+    color_hex: &str,
+    style: LaserStyle,
+) {
+    if trail.is_empty() {
         return;
     }
+    let (r, g, b) = hex_to_rgb_tuple(color_hex);
     let inv = 1.0 / zoom.max(0.2);
+    let max_age = match style {
+        LaserStyle::Dot => 180.0,
+        LaserStyle::Beam => 850.0,
+        LaserStyle::Trail => 1600.0,
+    };
     ctx.save();
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
-    for win in trail.windows(2) {
-        let age = (now_ms - win[1].t).max(0.0);
-        let life = (1.0 - age / 1000.0).clamp(0.0, 1.0);
-        if life <= 0.01 {
-            continue;
-        }
-        // Outer glow
-        ctx.begin_path();
-        ctx.move_to(win[0].x, win[0].y);
-        ctx.line_to(win[1].x, win[1].y);
-        ctx.set_stroke_style_str(&format!("rgba(239, 68, 68, {:.3})", life * 0.32));
-        ctx.set_line_width((10.0 * life + 2.0) * inv);
-        ctx.stroke();
 
-        // Core beam
-        ctx.begin_path();
-        ctx.move_to(win[0].x, win[0].y);
-        ctx.line_to(win[1].x, win[1].y);
-        ctx.set_stroke_style_str(&format!("rgba(239, 68, 68, {:.3})", life * 0.95));
-        ctx.set_line_width((4.0 * life + 1.0) * inv);
-        ctx.stroke();
+    if style != LaserStyle::Dot && trail.len() >= 2 {
+        for i in 1..trail.len() {
+            let p0 = trail[i - 1];
+            let p1 = trail[i];
+            // Never bridge across separate pointer-down strokes (fixes jumping-line glitch)
+            if p0.stroke_id != p1.stroke_id {
+                continue;
+            }
+            let age = (now_ms - p1.t).max(0.0);
+            let life = (1.0 - age / max_age).clamp(0.0, 1.0);
+            if life <= 0.01 {
+                continue;
+            }
+            let smooth_life = life * life;
+            let (mid_x, mid_y) = if i + 1 < trail.len() && trail[i + 1].stroke_id == p1.stroke_id {
+                ((p1.x + trail[i + 1].x) * 0.5, (p1.y + trail[i + 1].y) * 0.5)
+            } else {
+                (p1.x, p1.y)
+            };
+            let (prev_x, prev_y) = if i >= 2 && trail[i - 2].stroke_id == p0.stroke_id {
+                ((trail[i - 2].x + p0.x) * 0.5, (trail[i - 2].y + p0.y) * 0.5)
+            } else {
+                (p0.x, p0.y)
+            };
+
+            // Outer glow
+            ctx.begin_path();
+            ctx.move_to(prev_x, prev_y);
+            ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
+            ctx.set_stroke_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", smooth_life * 0.30));
+            ctx.set_line_width((11.0 * smooth_life + 2.5) * inv);
+            ctx.stroke();
+
+            // Core beam
+            ctx.begin_path();
+            ctx.move_to(prev_x, prev_y);
+            ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
+            ctx.set_stroke_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", life * 0.96));
+            ctx.set_line_width((4.2 * smooth_life + 1.0) * inv);
+            ctx.stroke();
+        }
+    }
+
+    // Crisp glowing tip dot at the newest point
+    if let Some(tip) = trail.last() {
+        let age = (now_ms - tip.t).max(0.0);
+        let life = (1.0 - age / max_age).clamp(0.0, 1.0);
+        if life > 0.05 {
+            ctx.begin_path();
+            let _ = ctx.arc(tip.x, tip.y, (9.5 * life + 2.0) * inv, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", life * 0.28));
+            ctx.fill();
+
+            ctx.begin_path();
+            let _ = ctx.arc(tip.x, tip.y, (4.2 * life + 1.0) * inv, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, {:.3})", life * 0.98));
+            ctx.fill();
+        }
     }
     ctx.restore();
 }
@@ -404,8 +666,15 @@ pub fn render_page_for_export(
         (x1 - padding, y1 - padding, x2 + padding, y2 + padding)
     };
 
-    let w = ((max_x - min_x).max(200.0) * scale).round().min(4096.0) as u32;
-    let h = ((max_y - min_y).max(200.0) * scale).round().min(4096.0) as u32;
+    let content_w = (max_x - min_x).max(200.0);
+    let content_h = (max_y - min_y).max(200.0);
+    let max_dim = 6144.0_f64;
+    let eff_scale = scale
+        .min(max_dim / content_w)
+        .min(max_dim / content_h)
+        .max(0.25);
+    let w = (content_w * eff_scale).round().clamp(1.0, max_dim) as u32;
+    let h = (content_h * eff_scale).round().clamp(1.0, max_dim) as u32;
     canvas.set_width(w);
     canvas.set_height(h);
 
@@ -423,13 +692,13 @@ pub fn render_page_for_export(
             ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
 
             ctx.save();
-            let _ = ctx.scale(scale, scale);
+            let _ = ctx.scale(eff_scale, eff_scale);
             let _ = ctx.translate(-min_x, -min_y);
 
             let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
             ordered.sort_by_key(|e| e.z_index);
             for el in ordered {
-                draw_element(&ctx, el, is_dark, None);
+                draw_element(&ctx, el, is_dark, None, false);
             }
             ctx.restore();
         }
@@ -491,6 +760,7 @@ fn draw_element(
     el: &WhiteboardElement,
     is_dark: bool,
     on_image_loaded: Option<&(dyn Fn() + 'static)>,
+    hide_text: bool,
 ) {
     ctx.save();
     ctx.set_global_alpha(el.style.opacity.clamp(0.05, 1.0));
@@ -606,7 +876,17 @@ fn draw_element(
             }
         }
         ElementKind::Line { points } => {
-            if points.len() >= 2 {
+            if points.len() == 3 {
+                let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                let pm = (el.x + points[1][0], el.y + points[1][1]);
+                let p2 = (el.x + points[2][0], el.y + points[2][1]);
+                let ctrl_x = 2.0 * pm.0 - 0.5 * (p0.0 + p2.0);
+                let ctrl_y = 2.0 * pm.1 - 0.5 * (p0.1 + p2.1);
+                ctx.begin_path();
+                ctx.move_to(p0.0, p0.1);
+                ctx.quadratic_curve_to(ctrl_x, ctrl_y, p2.0, p2.1);
+                ctx.stroke();
+            } else if points.len() >= 2 {
                 let passes = if el.style.roughness == 0 { 1 } else { 2 };
                 for _ in 0..passes {
                     ctx.begin_path();
@@ -631,6 +911,7 @@ fn draw_element(
             routing,
             start_head,
             end_head,
+            ..
         } => {
             if points.len() >= 2 {
                 let abs_pts: Vec<(f64, f64)> =
@@ -662,12 +943,19 @@ fn draw_element(
                         (a_start, a_end)
                     }
                     ArrowRouting::Curved => {
-                        let mx = (p0.0 + p_last.0) * 0.5;
-                        let my = (p0.1 + p_last.1) * 0.5;
-                        let dx = p_last.0 - p0.0;
-                        let dy = p_last.1 - p0.1;
-                        let ctrl_x = mx - dy * 0.22;
-                        let ctrl_y = my + dx * 0.22;
+                        let (ctrl_x, ctrl_y) = if abs_pts.len() >= 3 {
+                            let pm = abs_pts[1];
+                            (
+                                2.0 * pm.0 - 0.5 * (p0.0 + p_last.0),
+                                2.0 * pm.1 - 0.5 * (p0.1 + p_last.1),
+                            )
+                        } else {
+                            let mx = (p0.0 + p_last.0) * 0.5;
+                            let my = (p0.1 + p_last.1) * 0.5;
+                            let dx = p_last.0 - p0.0;
+                            let dy = p_last.1 - p0.1;
+                            (mx - dy * 0.22, my + dx * 0.22)
+                        };
                         ctx.begin_path();
                         ctx.move_to(p0.0, p0.1);
                         ctx.quadratic_curve_to(ctrl_x, ctrl_y, p_last.0, p_last.1);
@@ -797,64 +1085,51 @@ fn draw_element(
             ctx.stroke();
             ctx.restore();
 
-            // Wrapped note body text (always dark ink on pastel sticky note)
-            let pad = 16.0;
-            let fs = font_size.max(11.0);
-            let ink = if el.style.stroke_color == "#1e1e1e" {
-                "#1e1e1e"
-            } else {
-                stroke.as_str()
-            };
-            ctx.save();
-            ctx.begin_path();
-            ctx.rect(x1 + 4.0, y1 + 4.0, (w - 8.0).max(1.0), (h - 8.0).max(1.0));
-            ctx.clip();
-            ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
-            ctx.set_fill_style_str(ink);
-            ctx.set_text_baseline("top");
-            let align_str = match align {
-                TextAlign::Left => "left",
-                TextAlign::Center => "center",
-                TextAlign::Right => "right",
-            };
-            ctx.set_text_align(align_str);
-            let tx = match align {
-                TextAlign::Left => x1 + pad,
-                TextAlign::Center => x1 + w * 0.5,
-                TextAlign::Right => x2 - pad,
-            };
-            let display_text = if text.is_empty() { "Double-click to write..." } else { text.as_str() };
-            if text.is_empty() {
-                ctx.set_global_alpha(0.45);
+            // Wrapped note body text (always dark ink on pastel sticky note; hidden only while inline textarea is open)
+            if !hide_text {
+                let pad = 16.0;
+                let fs = font_size.max(11.0);
+                let ink = if el.style.stroke_color == "#1e1e1e" {
+                    "#1e1e1e"
+                } else {
+                    stroke.as_str()
+                };
+                ctx.save();
+                ctx.begin_path();
+                ctx.rect(x1 + 4.0, y1 + 4.0, (w - 8.0).max(1.0), (h - 8.0).max(1.0));
+                ctx.clip();
+                ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
+                ctx.set_fill_style_str(ink);
+                ctx.set_text_baseline("top");
+                let align_str = match align {
+                    TextAlign::Left => "left",
+                    TextAlign::Center => "center",
+                    TextAlign::Right => "right",
+                };
+                ctx.set_text_align(align_str);
+                let tx = match align {
+                    TextAlign::Left => x1 + pad,
+                    TextAlign::Center => x1 + w * 0.5,
+                    TextAlign::Right => x2 - pad,
+                };
+                let display_text = if text.is_empty() { "Double-click to write..." } else { text.as_str() };
+                if text.is_empty() {
+                    ctx.set_global_alpha(0.45);
+                }
+                let lines = super::geometry::wrap_text_lines(display_text, (w - pad * 2.0).max(40.0), fs);
+                let line_h = fs * 1.35;
+                for (idx, line) in lines.iter().enumerate() {
+                    let _ = ctx.fill_text(line, tx, y1 + pad + (idx as f64) * line_h);
+                }
+                ctx.restore();
             }
-            let lines = super::geometry::wrap_text_lines(display_text, (w - pad * 2.0).max(40.0), fs);
-            let line_h = fs * 1.35;
-            for (idx, line) in lines.iter().enumerate() {
-                let _ = ctx.fill_text(line, tx, y1 + pad + (idx as f64) * line_h);
-            }
-            ctx.restore();
         }
         ElementKind::Image { data_url, .. } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(1.0);
             let h = (y2 - y1).max(1.0);
-            let cached = IMAGE_CACHE.with(|cache| {
-                let mut map = cache.borrow_mut();
-                if let Some(img) = map.get(data_url) {
-                    return Some(img.clone());
-                }
-                if let Ok(img) = HtmlImageElement::new() {
-                    if let Some(cb_ref) = on_image_loaded {
-                        let _ = cb_ref;
-                    }
-                    img.set_src(data_url);
-                    map.insert(data_url.clone(), img.clone());
-                    Some(img)
-                } else {
-                    None
-                }
-            });
-            if let Some(img) = cached {
+            let _ = on_image_loaded;
+            if let Some(img) = get_or_load_cached_image(data_url) {
                 if img.complete() && img.natural_width() > 0 {
                     let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
                 } else {
@@ -875,15 +1150,15 @@ fn draw_element(
             let h = (y2 - y1).max(220.0);
             let header_h = 30.0_f64.min(h * 0.2);
 
-            // Container card + shadow
+            // Fast offset card shadow (avoids expensive Canvas2D shadowBlur on large PDFs)
             ctx.save();
-            ctx.set_shadow_color(if is_dark {
-                "rgba(0,0,0,0.45)"
+            trace_rounded_rect(ctx, x1 + 2.0, y1 + 4.0, w, h, 8.0);
+            ctx.set_fill_style_str(if is_dark {
+                "rgba(0,0,0,0.38)"
             } else {
-                "rgba(15,23,42,0.14)"
+                "rgba(15,23,42,0.10)"
             });
-            ctx.set_shadow_blur(14.0);
-            ctx.set_shadow_offset_y(4.0);
+            ctx.fill();
             trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
             ctx.set_fill_style_str(if is_dark { "#18181b" } else { "#ffffff" });
             ctx.fill();
@@ -921,20 +1196,7 @@ fn draw_element(
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
             if let Some(url) = pages.get(cur) {
-                let cached = IMAGE_CACHE.with(|cache| {
-                    let mut map = cache.borrow_mut();
-                    if let Some(img) = map.get(url) {
-                        return Some(img.clone());
-                    }
-                    if let Ok(img) = HtmlImageElement::new() {
-                        img.set_src(url);
-                        map.insert(url.clone(), img.clone());
-                        Some(img)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(img) = cached {
+                if let Some(img) = get_or_load_cached_image(url) {
                     if img.complete() && img.natural_width() > 0 {
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, x1, body_y, w, body_h,
@@ -1065,10 +1327,11 @@ fn draw_element(
 
 /// Preloads a data URL image into the thread-local cache and invokes `on_ready` when decoded.
 pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
+    let key = image_cache_key(data_url);
     let already_ready = IMAGE_CACHE.with(|cache| {
         cache
             .borrow()
-            .get(data_url)
+            .get(&key)
             .map(|img| img.complete() && img.natural_width() > 0)
             .unwrap_or(false)
     });
@@ -1084,9 +1347,226 @@ pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
         cb.forget();
         img.set_src(data_url);
         IMAGE_CACHE.with(|cache| {
-            cache.borrow_mut().insert(data_url.to_string(), img);
+            cache.borrow_mut().insert(key, img);
         });
     }
+}
+
+/// Streamline EMA + distance filter + Chaikin corner-cutting for silky-smooth, jitter-free strokes.
+pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f64, f64, f64)> {
+    let n = points.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let pressure_at = |i: usize| -> f64 {
+        let raw = pressures.get(i).copied().unwrap_or(0.5);
+        if raw > 0.01 {
+            raw.clamp(0.1, 1.0)
+        } else {
+            0.5
+        }
+    };
+    if n == 1 {
+        return vec![(points[0][0], points[0][1], pressure_at(0))];
+    }
+
+    // 1. Streamline EMA + minimum-distance filter to eliminate raw pointer jitter
+    let alpha = 0.48_f64;
+    let mut filtered: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
+    let mut sx = points[0][0];
+    let mut sy = points[0][1];
+    let mut sp = pressure_at(0);
+    filtered.push((sx, sy, sp));
+
+    for i in 1..n {
+        let rx = points[i][0];
+        let ry = points[i][1];
+        let rp = pressure_at(i);
+        let is_last = i == n - 1;
+        if is_last {
+            sx = rx;
+            sy = ry;
+            sp = sp * 0.4 + rp * 0.6;
+        } else {
+            sx += (rx - sx) * alpha;
+            sy += (ry - sy) * alpha;
+            sp += (rp - sp) * 0.45;
+        }
+        let last = *filtered.last().unwrap();
+        let dist = (sx - last.0).hypot(sy - last.1);
+        if dist >= 1.1 || is_last {
+            if is_last && dist < 0.25 && filtered.len() > 1 {
+                if let Some(tail) = filtered.last_mut() {
+                    tail.0 = sx;
+                    tail.1 = sy;
+                }
+            } else {
+                filtered.push((sx, sy, sp));
+            }
+        }
+    }
+
+    if filtered.len() < 3 {
+        return filtered;
+    }
+
+    // 2. One Chaikin subdivision pass (preserving exact start/end points) for C1 smoothness
+    let mut smooth: Vec<(f64, f64, f64)> = Vec::with_capacity(filtered.len() * 2);
+    smooth.push(filtered[0]);
+    for win in filtered.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        smooth.push((
+            a.0 * 0.75 + b.0 * 0.25,
+            a.1 * 0.75 + b.1 * 0.25,
+            a.2 * 0.75 + b.2 * 0.25,
+        ));
+        smooth.push((
+            a.0 * 0.25 + b.0 * 0.75,
+            a.1 * 0.25 + b.1 * 0.75,
+            a.2 * 0.25 + b.2 * 0.75,
+        ));
+    }
+    smooth.push(*filtered.last().unwrap());
+    smooth
+}
+
+fn has_pressure_variation(pressures: &[f64]) -> bool {
+    if pressures.len() < 3 {
+        return false;
+    }
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    for &p in pressures {
+        if p > 0.01 {
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+        }
+    }
+    min_p.is_finite() && (max_p - min_p) > 0.04
+}
+
+fn build_pressure_ribbon(
+    el: &WhiteboardElement,
+    pts: &[(f64, f64, f64)],
+    base_w: f64,
+) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let n = pts.len();
+    let mut left_pts = Vec::with_capacity(n);
+    let mut right_pts = Vec::with_capacity(n);
+    let mut prev_nx = 0.0_f64;
+    let mut prev_ny = 1.0_f64;
+    let mut prev_r = base_w * 0.5;
+
+    for i in 0..n {
+        let px = el.x + pts[i].0;
+        let py = el.y + pts[i].1;
+        let i0 = i.saturating_sub(2);
+        let i1 = (i + 2).min(n - 1);
+        let tx = pts[i1].0 - pts[i0].0;
+        let ty = pts[i1].1 - pts[i0].1;
+        let len = tx.hypot(ty);
+        let (nx, ny) = if len > 1e-3 {
+            let cur_nx = -ty / len;
+            let cur_ny = tx / len;
+            // Prevent sudden normal flip
+            let (cur_nx, cur_ny) = if i > 0 && (cur_nx * prev_nx + cur_ny * prev_ny) < -0.5 {
+                (-cur_nx, -cur_ny)
+            } else {
+                (cur_nx, cur_ny)
+            };
+            prev_nx = cur_nx;
+            prev_ny = cur_ny;
+            (cur_nx, cur_ny)
+        } else {
+            (prev_nx, prev_ny)
+        };
+
+        let p = pts[i].2.clamp(0.12, 1.0);
+        let taper = if i == 0 || i == n - 1 {
+            0.5
+        } else if i == 1 || i == n - 2 {
+            0.8
+        } else {
+            1.0
+        };
+        let target_r = (base_w * (0.28 + p * 0.85) * taper).max(0.4);
+        let r = prev_r * 0.4 + target_r * 0.6;
+        prev_r = r;
+
+        left_pts.push((px + nx * r, py + ny * r));
+        right_pts.push((px - nx * r, py - ny * r));
+    }
+    (left_pts, right_pts)
+}
+
+/// Converts a Freehand element to a faithful SVG `<circle>` or `<path>` matching canvas rendering.
+pub fn freehand_to_svg_element(
+    el: &WhiteboardElement,
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    stroke: &str,
+    opacity: f64,
+    dash: &str,
+    rot: &str,
+) -> String {
+    let smooth = smooth_freehand_points(points, pressures);
+    let n = smooth.len();
+    if n == 0 {
+        return String::new();
+    }
+    let base_w = el.style.stroke_width.max(1.0);
+    if n == 1 {
+        let cx = el.x + smooth[0].0;
+        let cy = el.y + smooth[0].1;
+        let r = base_w * 0.52;
+        return format!(
+            "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n"
+        );
+    }
+
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
+        let mut d = format!("M{:.2} {:.2}", el.x + smooth[0].0, el.y + smooth[0].1);
+        for i in 1..n - 1 {
+            let cx_p = el.x + smooth[i].0;
+            let cy_p = el.y + smooth[i].1;
+            let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
+            let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
+            d.push_str(&format!(" Q{cx_p:.2} {cy_p:.2} {nx:.2} {ny:.2}"));
+        }
+        let last = smooth[n - 1];
+        d.push_str(&format!(" L{:.2} {:.2}", el.x + last.0, el.y + last.1));
+        return format!(
+            "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{base_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+        );
+    }
+
+    let (left_pts, right_pts) = build_pressure_ribbon(el, &smooth, base_w);
+    let mut d = format!("M{:.2} {:.2}", left_pts[0].0, left_pts[0].1);
+    for i in 1..left_pts.len() - 1 {
+        let mx = (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
+        let my = (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
+        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", left_pts[i].0, left_pts[i].1));
+    }
+    let l_last = left_pts[left_pts.len() - 1];
+    let end_p = (el.x + smooth[n - 1].0, el.y + smooth[n - 1].1);
+    let r_last = right_pts[right_pts.len() - 1];
+    d.push_str(&format!(
+        " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2}",
+        l_last.0, l_last.1, end_p.0, end_p.1, r_last.0, r_last.1
+    ));
+    for i in (1..right_pts.len() - 1).rev() {
+        let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
+        let my = (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
+        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", right_pts[i].0, right_pts[i].1));
+    }
+    let r_first = right_pts[0];
+    let start_p = (el.x + smooth[0].0, el.y + smooth[0].1);
+    d.push_str(&format!(
+        " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2} Z",
+        r_first.0, r_first.1, start_p.0, start_p.1, left_pts[0].0, left_pts[0].1
+    ));
+    format!("<path d=\"{d}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n")
 }
 
 fn draw_smooth_freehand(
@@ -1096,7 +1576,8 @@ fn draw_smooth_freehand(
     pressures: &[f64],
     stroke_color: &str,
 ) {
-    let n = points.len();
+    let smooth = smooth_freehand_points(points, pressures);
+    let n = smooth.len();
     if n == 0 {
         return;
     }
@@ -1104,9 +1585,9 @@ fn draw_smooth_freehand(
     if n == 1 {
         ctx.begin_path();
         let _ = ctx.arc(
-            el.x + points[0][0],
-            el.y + points[0][1],
-            base_w * 0.55,
+            el.x + smooth[0].0,
+            el.y + smooth[0].1,
+            base_w * 0.52,
             0.0,
             std::f64::consts::TAU,
         );
@@ -1115,70 +1596,25 @@ fn draw_smooth_freehand(
         return;
     }
 
-    // Use smooth quadratic curve stroke for dashed/dotted styles or 2-point strokes
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 {
+    // Silky-smooth quadratic Bezier centerline when pressure is uniform/disabled or dashed/dotted
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
         ctx.begin_path();
-        ctx.move_to(el.x + points[0][0], el.y + points[0][1]);
+        ctx.move_to(el.x + smooth[0].0, el.y + smooth[0].1);
         for i in 1..n - 1 {
-            let cx_p = el.x + points[i][0];
-            let cy_p = el.y + points[i][1];
-            let nx = el.x + (points[i][0] + points[i + 1][0]) * 0.5;
-            let ny = el.y + (points[i][1] + points[i + 1][1]) * 0.5;
+            let cx_p = el.x + smooth[i].0;
+            let cy_p = el.y + smooth[i].1;
+            let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
+            let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
             ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
         }
-        let last = points[n - 1];
-        ctx.line_to(el.x + last[0], el.y + last[1]);
+        let last = smooth[n - 1];
+        ctx.line_to(el.x + last.0, el.y + last.1);
         ctx.stroke();
         return;
     }
 
-    // Variable-width pressure/velocity ribbon outline (Excalidraw perfect-freehand style)
-    let mut left_pts: Vec<(f64, f64)> = Vec::with_capacity(n);
-    let mut right_pts: Vec<(f64, f64)> = Vec::with_capacity(n);
-    let mut prev_r = base_w * 0.5;
-
-    for i in 0..n {
-        let px = el.x + points[i][0];
-        let py = el.y + points[i][1];
-        let (tx, ty) = if i == 0 {
-            (points[1][0] - points[0][0], points[1][1] - points[0][1])
-        } else if i == n - 1 {
-            (
-                points[n - 1][0] - points[n - 2][0],
-                points[n - 1][1] - points[n - 2][1],
-            )
-        } else {
-            (
-                points[i + 1][0] - points[i - 1][0],
-                points[i + 1][1] - points[i - 1][1],
-            )
-        };
-        let len = tx.hypot(ty).max(1e-4);
-        let nx = -ty / len;
-        let ny = tx / len;
-
-        let raw_p = pressures.get(i).copied().unwrap_or(0.5);
-        let p = if raw_p > 0.01 {
-            raw_p.clamp(0.15, 1.0)
-        } else {
-            0.5
-        };
-        // Gentle start/end taper
-        let taper = if i == 0 || i == n - 1 {
-            0.55
-        } else if i == 1 || i == n - 2 {
-            0.82
-        } else {
-            1.0
-        };
-        let target_r = (base_w * (0.38 + p * 0.82) * taper).max(0.45);
-        let r = prev_r * 0.45 + target_r * 0.55;
-        prev_r = r;
-
-        left_pts.push((px + nx * r, py + ny * r));
-        right_pts.push((px - nx * r, py - ny * r));
-    }
-
+    // Variable-width pressure-sensitive ribbon outline (active when pen pressure varies)
+    let (left_pts, right_pts) = build_pressure_ribbon(el, &smooth, base_w);
     ctx.begin_path();
     ctx.move_to(left_pts[0].0, left_pts[0].1);
     for i in 1..left_pts.len() - 1 {
@@ -1189,8 +1625,7 @@ fn draw_smooth_freehand(
     let l_last = left_pts[left_pts.len() - 1];
     ctx.line_to(l_last.0, l_last.1);
 
-    // Rounded end cap
-    let end_p = (el.x + points[n - 1][0], el.y + points[n - 1][1]);
+    let end_p = (el.x + smooth[n - 1].0, el.y + smooth[n - 1].1);
     let r_last = right_pts[right_pts.len() - 1];
     ctx.quadratic_curve_to(end_p.0, end_p.1, r_last.0, r_last.1);
 
@@ -1201,7 +1636,7 @@ fn draw_smooth_freehand(
     }
     let r_first = right_pts[0];
     ctx.line_to(r_first.0, r_first.1);
-    let start_p = (el.x + points[0][0], el.y + points[0][1]);
+    let start_p = (el.x + smooth[0].0, el.y + smooth[0].1);
     ctx.quadratic_curve_to(start_p.0, start_p.1, left_pts[0].0, left_pts[0].1);
     ctx.close_path();
 
@@ -1394,6 +1829,39 @@ fn draw_selection_chrome(
     let is_single = selected.len() == 1;
     let single_angle = if is_single { selected[0].angle } else { 0.0 };
 
+    // Excalidraw-style straight 2-point Line/Arrow: NO bounding box, only endpoint + midpoint handles
+    if is_single && is_straight_two_point_linear(selected[0]) {
+        let el = selected[0];
+        if !el.locked {
+            ctx.save();
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+            for (handle, hx, hy) in linear_handle_positions(el) {
+                match handle {
+                    LinearHandle::Point(_) => {
+                        ctx.begin_path();
+                        let _ = ctx.arc(hx, hy, 5.2 * inv, 0.0, std::f64::consts::TAU);
+                        ctx.set_fill_style_str("#ffffff");
+                        ctx.set_stroke_style_str("#6366f1");
+                        ctx.set_line_width(1.6 * inv);
+                        ctx.fill();
+                        ctx.stroke();
+                    }
+                    LinearHandle::Midpoint => {
+                        ctx.begin_path();
+                        let _ = ctx.arc(hx, hy, 3.6 * inv, 0.0, std::f64::consts::TAU);
+                        ctx.set_fill_style_str("#a5b4fc");
+                        ctx.set_stroke_style_str("#6366f1");
+                        ctx.set_line_width(1.2 * inv);
+                        ctx.fill();
+                        ctx.stroke();
+                    }
+                }
+            }
+            ctx.restore();
+        }
+        return;
+    }
+
     // Per-element subtle selection outline when multiple elements are selected
     if !is_single {
         for el in &selected {
@@ -1478,5 +1946,29 @@ fn draw_selection_chrome(
     }
 
     ctx.restore();
+
+    // For bent/curved single Line or Arrow, also overlay circular endpoint & bend-point handles
+    if is_single
+        && !all_locked
+        && matches!(
+            selected[0].kind,
+            ElementKind::Arrow { .. } | ElementKind::Line { .. }
+        )
+    {
+        ctx.save();
+        set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+        for (handle, hx, hy) in linear_handle_positions(selected[0]) {
+            if let LinearHandle::Point(_) = handle {
+                ctx.begin_path();
+                let _ = ctx.arc(hx, hy, 5.0 * inv, 0.0, std::f64::consts::TAU);
+                ctx.set_fill_style_str("#ffffff");
+                ctx.set_stroke_style_str("#6366f1");
+                ctx.set_line_width(1.6 * inv);
+                ctx.fill();
+                ctx.stroke();
+            }
+        }
+        ctx.restore();
+    }
 }
 
