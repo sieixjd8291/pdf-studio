@@ -347,9 +347,6 @@ pub fn render_minimap(
     (min_x - ox / scale.max(1e-6), min_y - oy / scale.max(1e-6), scale)
 }
 
-    ctx.restore();
-}
-
 /// Renders all elements of a page tightly into a standalone export canvas (for PNG/PDF).
 pub fn render_page_for_export(
     canvas: &HtmlCanvasElement,
