@@ -583,20 +583,39 @@ fn default_schema_version() -> u32 {
 
 impl NotebookWorkspace {
     pub fn fresh(now: u64) -> Self {
-        let first = WhiteboardPage::new("page_1".to_string(), "Untitled Canvas".to_string(), now);
-        let mut workspace = Self {
+        Self {
             schema_version: WHITEBOARD_SCHEMA_VERSION,
             folders: Vec::new(),
             notebooks: Vec::new(),
-            active_page_id: Some(first.id.clone()),
-            pages: vec![first],
+            active_page_id: None,
+            pages: Vec::new(),
             view_mode: false,
             zen_mode: false,
             updated_at: now,
             extensions: BTreeMap::new(),
-        };
-        workspace.normalize_hierarchy(&HashMap::new());
-        workspace
+        }
+    }
+
+    /// Lazily materializes a Quick Draft page on first draw/edit/import when the workspace has no pages.
+    pub fn ensure_active_page_mut(&mut self, now: u64) -> &mut WhiteboardPage {
+        if self.pages.is_empty() {
+            let draft_num = self.pages.iter().filter(|p| p.is_draft).count() + 1;
+            let page = WhiteboardPage::new_draft(
+                format!("draft_{now}"),
+                format!("Draft {draft_num}"),
+                now,
+            );
+            self.active_page_id = Some(page.id.clone());
+            self.pages.push(page);
+            self.updated_at = now;
+        } else if self
+            .active_page_id
+            .as_deref()
+            .is_none_or(|id| !self.pages.iter().any(|p| p.id == id))
+        {
+            self.active_page_id = self.pages.first().map(|p| p.id.clone());
+        }
+        self.active_page_mut().expect("pages is non-empty")
     }
 
     pub fn normalize_hierarchy(&mut self, deleted: &HashMap<String, u64>) {
@@ -695,15 +714,6 @@ pub fn merge_notebooks(
                 pages.push(p);
             }
         }
-    }
-
-    if pages.is_empty() {
-        let now = local.updated_at.max(cloud.updated_at);
-        pages.push(WhiteboardPage::new(
-            "page_1".to_string(),
-            "Page 1".to_string(),
-            now,
-        ));
     }
 
     let active_page_id = local

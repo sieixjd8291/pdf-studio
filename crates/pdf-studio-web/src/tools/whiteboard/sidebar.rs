@@ -179,7 +179,7 @@ pub fn NotebookSidebar(
                     let num = nb.pages.iter().filter(|p| p.is_draft).count() + 1;
                     let mut page = WhiteboardPage::new(id.clone(), format!("Draft {num}"), ts);
                     page.is_draft = true;
-                    page.notebook_id = nb.notebooks.first().map(|b| b.id.clone());
+                    page.notebook_id = None;
                     nb.pages.push(page);
                     nb.active_page_id = Some(id);
                 }
@@ -254,7 +254,6 @@ pub fn NotebookSidebar(
                             }
                         }
                         Kind::Page => {
-                            if nb.pages.len() <= 1 { return; }
                             nb.pages.retain(|p| p.id != id);
                             if nb.active_page_id.as_ref() == Some(&id) {
                                 nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
@@ -499,10 +498,8 @@ pub fn NotebookSidebar(
                                                     }
                                                 })}
                                                 <button type="button" class="wb-tree-mini-btn" title="Rename" aria-label="Rename" on:click=rename><Icon kind=IconKind::Pencil size=11 /></button>
-                                                {(kind != Kind::Page || nb.pages.len() > 1).then(|| view! {
-                                                    <button type="button" class="wb-tree-mini-btn danger" title=delete_title aria-label=delete_title
-                                                        on:click=move |_| dispatch.run(Action::Delete(kind, id.clone()))><Icon kind=IconKind::Trash2 size=11 /></button>
-                                                })}
+                                                <button type="button" class="wb-tree-mini-btn danger" title=delete_title aria-label=delete_title
+                                                    on:click=move |_| dispatch.run(Action::Delete(kind, id.clone()))><Icon kind=IconKind::Trash2 size=11 /></button>
                                             </div>
                                         }.into_any()
                                     }}
