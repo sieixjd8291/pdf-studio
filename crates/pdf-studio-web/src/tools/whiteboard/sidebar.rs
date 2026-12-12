@@ -19,7 +19,28 @@ struct Row {
     count: usize,
 }
 
-fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
+fn visible_rows(nb: &NotebookWorkspace, query: &str, drafts_only: bool) -> Vec<Row> {
+    if drafts_only {
+        let mut drafts: Vec<_> = nb
+            .pages
+            .iter()
+            .filter(|p| p.is_draft)
+            .filter(|p| query.is_empty() || p.name.to_lowercase().contains(query))
+            .collect();
+        drafts.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.name.cmp(&b.name)));
+        return drafts
+            .into_iter()
+            .map(|p| Row {
+                kind: Kind::Page,
+                id: p.id.clone(),
+                name: p.name.clone(),
+                parent: p.notebook_id.clone(),
+                depth: 0,
+                collapsed: false,
+                count: p.elements.len(),
+            })
+            .collect();
+    }
     let mut rows = Vec::new();
     let mut folders: Vec<_> = nb.folders.iter().collect();
     folders.sort_by_key(|&f| (f.order, &f.name, &f.id));
@@ -32,7 +53,8 @@ fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
         let mut count = 0;
         for book in books {
             let matches_book = matches_folder || book.name.to_lowercase().contains(query);
-            let mut pages: Vec<_> = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&book.id))
+            let mut pages: Vec<_> = nb.pages.iter()
+                .filter(|p| !p.is_draft && p.notebook_id.as_ref() == Some(&book.id))
                 .filter(|p| matches_book || p.name.to_lowercase().contains(query)).collect();
             if !matches_book && pages.is_empty() { continue; }
             count += 1;
@@ -67,6 +89,7 @@ fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
 
 enum Action {
     Add(Kind, Option<String>),
+    AddDraft,
     Open(Kind, String),
     Rename(Kind, String, String),
     Move(Kind, String, String),
@@ -94,6 +117,7 @@ fn place_page(nb: &mut NotebookWorkspace, pid: String, target: String, ts: u64) 
     if let Some(p) = nb.pages.iter_mut().find(|p| p.id == pid) {
         p.folder_id = folder;
         p.notebook_id = Some(target);
+        p.is_draft = false;
         p.order = order;
         p.updated_at = ts;
     }
@@ -108,6 +132,7 @@ pub fn NotebookSidebar(
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
 ) -> impl IntoView {
     let search = RwSignal::new(String::new());
+    let show_drafts = RwSignal::new(false);
     let editing = RwSignal::new(None::<String>);
     let draft = RwSignal::new(String::new());
     let start_rename = move |id: String, name: String| {
@@ -146,6 +171,17 @@ pub fn NotebookSidebar(
                         nb.active_page_id = Some(id.clone());
                         place_page(nb, id, target, ts);
                     }
+                }
+                Action::AddDraft => {
+                    search.set(String::new());
+                    show_drafts.set(true);
+                    let id = next_uid("draft");
+                    let num = nb.pages.iter().filter(|p| p.is_draft).count() + 1;
+                    let mut page = WhiteboardPage::new(id.clone(), format!("Draft {num}"), ts);
+                    page.is_draft = true;
+                    page.notebook_id = nb.notebooks.first().map(|b| b.id.clone());
+                    nb.pages.push(page);
+                    nb.active_page_id = Some(id);
                 }
                 Action::Open(Kind::Page, id) => nb.active_page_id = Some(id),
                 Action::Open(Kind::Folder, id) => {
@@ -242,6 +278,8 @@ pub fn NotebookSidebar(
             <div class="wb-sidebar-head">
                 <div class="wb-sidebar-title"><Icon kind=IconKind::BookOpen size=15 /><span>"Notebooks"</span></div>
                 <div class="wb-sidebar-actions">
+                    <button type="button" class="wb-icon-btn" title="New quick draft" aria-label="New quick draft"
+                        on:click=move |_| dispatch.run(Action::AddDraft)><Icon kind=IconKind::StickyNote size=14 /></button>
                     <button type="button" class="wb-icon-btn" title="New notebook" aria-label="New notebook"
                         on:click=move |_| dispatch.run(Action::Add(Kind::Book, None))><Icon kind=IconKind::Plus size=14 /></button>
                     <button type="button" class="wb-icon-btn" title="New folder" aria-label="New folder"
@@ -250,6 +288,32 @@ pub fn NotebookSidebar(
                         on:click=move |_| sidebar_open.set(false)><Icon kind=IconKind::PanelLeft size=14 /></button>
                 </div>
             </div>
+            <div class="wb-sidebar-tabs" role="tablist" aria-label="Explorer view">
+                <button
+                    type="button"
+                    role="tab"
+                    class=move || if !show_drafts.get() { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
+                    aria-selected=move || (!show_drafts.get()).to_string()
+                    on:click=move |_| show_drafts.set(false)
+                >
+                    <Icon kind=IconKind::BookOpen size=12 />
+                    <span>"Notebooks"</span>
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    class=move || if show_drafts.get() { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
+                    aria-selected=move || show_drafts.get().to_string()
+                    on:click=move |_| show_drafts.set(true)
+                >
+                    <Icon kind=IconKind::StickyNote size=12 />
+                    <span>"Quick Drafts"</span>
+                    {move || {
+                        let count = notebook.with(|nb| nb.pages.iter().filter(|p| p.is_draft).count());
+                        (count > 0).then(|| view! { <span class="wb-tree-count">{count}</span> })
+                    }}
+                </button>
+            </div>
             <div class="wb-sidebar-search"><div class="wb-search-wrap">
                 <Icon kind=IconKind::Search size=13 />
                 <input type="search" placeholder="Search notebooks and pages" aria-label="Search folders, notebooks and pages"
@@ -257,8 +321,20 @@ pub fn NotebookSidebar(
             </div></div>
             <div class="wb-tree">
                 {move || notebook.with(|nb| {
-                    let rows = visible_rows(nb, &search.get().trim().to_lowercase());
+                    let drafts_mode = show_drafts.get();
+                    let rows = visible_rows(nb, &search.get().trim().to_lowercase(), drafts_mode);
                     if rows.is_empty() {
+                        if drafts_mode {
+                            return view! {
+                                <div class="wb-tree-empty">
+                                    <span>"No quick drafts yet."</span>
+                                    <button type="button" class="wb-draft-cta" on:click=move |_| dispatch.run(Action::AddDraft)>
+                                        <Icon kind=IconKind::Plus size=12 />
+                                        <span>"New Quick Draft"</span>
+                                    </button>
+                                </div>
+                            }.into_any();
+                        }
                         return view! { <div class="wb-tree-empty">"No matching items."</div> }.into_any();
                     }
                     rows.into_iter().map(|row| {

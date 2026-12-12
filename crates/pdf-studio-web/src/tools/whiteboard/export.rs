@@ -178,6 +178,23 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                     escape_xml(data_url)
                 ));
             }
+            ElementKind::Frame { label } => {
+                let lbl = if label.is_empty() { "Frame" } else { label.as_str() };
+                out.push_str(&format!(
+                    "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"6\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" opacity=\"{opacity:.2}\"{rot}/>\n<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{stroke}\" font-size=\"12\" font-family=\"Inter, system-ui, sans-serif\">{}</text>\n",
+                    x1 + 4.0,
+                    y1 - 6.0,
+                    escape_xml(lbl)
+                ));
+            }
+            ElementKind::FileCard { filename, .. } => {
+                out.push_str(&format!(
+                    "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"10\" fill=\"rgba(148,163,184,0.12)\" stroke=\"{stroke}\" stroke-width=\"1.5\" opacity=\"{opacity:.2}\"{rot}/>\n<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{stroke}\" font-size=\"13\" font-family=\"Inter, system-ui, sans-serif\">{}</text>\n",
+                    x1 + 14.0,
+                    y1 + 26.0,
+                    escape_xml(filename)
+                ));
+            }
             ElementKind::Custom(payload) => {
                 out.push_str(&format!(
                     "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"8\" fill=\"rgba(99,102,241,0.08)\" stroke=\"#6366f1\" stroke-dasharray=\"6 4\" opacity=\"{opacity:.2}\"{rot}/>\n<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{stroke}\" font-size=\"13\">[{}] {}</text>\n",

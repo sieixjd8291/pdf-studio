@@ -72,6 +72,14 @@ impl FontFamily {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EraserMode {
+    #[default]
+    Stroke,
+    Point,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum WhiteboardTool {
@@ -87,6 +95,10 @@ pub enum WhiteboardTool {
     Text,
     Image,
     Eraser,
+    Frame,
+    Laser,
+    BucketFill,
+    Lasso,
     /// Extension hook for future custom tools without altering core tool dispatch.
     Custom(String),
 }
@@ -203,6 +215,19 @@ pub enum ElementKind {
         natural_width: u32,
         natural_height: u32,
     },
+    Frame {
+        #[serde(default)]
+        label: String,
+    },
+    FileCard {
+        filename: String,
+        #[serde(default)]
+        mime: String,
+        #[serde(default)]
+        size_bytes: u64,
+        #[serde(default)]
+        preview_text: String,
+    },
     Custom(CustomElementPayload),
 }
 
@@ -311,6 +336,9 @@ pub struct WhiteboardPage {
     /// Folder placement for legacy pages without a notebook.
     #[serde(default)]
     pub folder_id: Option<String>,
+    /// Quick Draft scratchpad page (unorganized, bypasses manual Folder -> Notebook creation).
+    #[serde(default)]
+    pub is_draft: bool,
     #[serde(default)]
     pub order: i64,
     #[serde(default)]
@@ -346,6 +374,7 @@ impl WhiteboardPage {
             name,
             notebook_id: None,
             folder_id: None,
+            is_draft: false,
             order: 0,
             background_color: None,
             camera: CameraState::default(),
@@ -356,6 +385,12 @@ impl WhiteboardPage {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn new_draft(id: String, name: String, now: u64) -> Self {
+        let mut page = Self::new(id, name, now);
+        page.is_draft = true;
+        page
     }
 }
 
@@ -412,6 +447,10 @@ impl NotebookWorkspace {
             }
         }
         for page in &mut self.pages {
+            if page.is_draft && page.notebook_id.is_none() {
+                page.folder_id = None;
+                continue;
+            }
             if let Some(book) = self.notebooks.iter().find(|b| Some(&b.id) == page.notebook_id.as_ref()) {
                 page.folder_id.clone_from(&book.folder_id);
                 continue;
@@ -710,6 +749,29 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                             }),
                         );
                     }
+                    ElementKind::Frame { label } => {
+                        map.insert("type".into(), "frame".into());
+                        map.insert("name".into(), label.clone().into());
+                    }
+                    ElementKind::FileCard {
+                        filename,
+                        mime,
+                        size_bytes,
+                        preview_text,
+                    } => {
+                        map.insert("type".into(), "rectangle".into());
+                        map.insert(
+                            "customData".into(),
+                            serde_json::json!({
+                                "pdfStudioFileCard": {
+                                    "filename": filename,
+                                    "mime": mime,
+                                    "sizeBytes": size_bytes,
+                                    "previewText": preview_text
+                                }
+                            }),
+                        );
+                    }
                     ElementKind::Custom(payload) => {
                         map.insert("type".into(), "rectangle".into());
                         map.insert(
@@ -895,7 +957,29 @@ pub fn import_notebook_or_excalidraw_json(
                         .unwrap_or_else(|| vec![[0.0, 0.0], [width, height]])
                 };
 
-                let kind = if let Some(custom) = item
+                let kind = if let Some(fc) = item
+                    .get("customData")
+                    .and_then(|cd| cd.get("pdfStudioFileCard"))
+                {
+                    ElementKind::FileCard {
+                        filename: fc
+                            .get("filename")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("File")
+                            .to_string(),
+                        mime: fc
+                            .get("mime")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        size_bytes: fc.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        preview_text: fc
+                            .get("previewText")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    }
+                } else if let Some(custom) = item
                     .get("customData")
                     .and_then(|cd| cd.get("pdfStudioCustom"))
                     .and_then(|c| serde_json::from_value::<CustomElementPayload>(c.clone()).ok())
@@ -903,6 +987,13 @@ pub fn import_notebook_or_excalidraw_json(
                     ElementKind::Custom(custom)
                 } else {
                     match item.get("type").and_then(|v| v.as_str()).unwrap_or("rectangle") {
+                        "frame" => ElementKind::Frame {
+                            label: item
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Frame")
+                                .to_string(),
+                        },
                         "diamond" => ElementKind::Diamond,
                         "ellipse" => ElementKind::Ellipse,
                         "line" => ElementKind::Line {

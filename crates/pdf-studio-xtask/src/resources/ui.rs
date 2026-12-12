@@ -6308,6 +6308,172 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   box-shadow: var(--shadow-xs);
 }
 
+/* Sidebar Quick Drafts tabs & CTA */
+.wb-sidebar-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.wb-sidebar-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-sidebar-tab:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.wb-sidebar-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.wb-draft-cta {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-draft-cta:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* More tools dropdown wrapper */
+.wb-more-wrap {
+  position: relative;
+}
+.wb-more-menu {
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 210px;
+}
+
+/* Two-mode Eraser floating sub-bar */
+.wb-eraser-bar {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-sm);
+}
+.wb-eraser-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-eraser-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.wb-eraser-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.wb-eraser-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 6px;
+  border-left: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--secondary);
+}
+.wb-eraser-size input[type="range"] {
+  width: 72px;
+}
+
+/* Drag-and-drop overlay */
+.wb-drop-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 40;
+  border-radius: 14px;
+  border: 2px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface) 82%);
+  backdrop-filter: blur(4px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.wb-drop-overlay span {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--secondary);
+}
+
+/* Interactive Minimap */
+.wb-minimap-wrap {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.wb-minimap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+.wb-minimap-canvas {
+  display: block;
+  width: 176px;
+  height: 112px;
+  cursor: pointer;
+}
+
 @media (max-width: 768px) {
   .wb-sidebar {
     position: absolute;

@@ -157,9 +157,20 @@ pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> 
             let d = (lx - cx).abs() / (rx + pad) + (ly - cy).abs() / (ry + pad);
             d <= 1.05
         }
+        ElementKind::Frame { .. } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let in_label = lx >= x1 && lx <= (x1 + 140.0).min(x2) && ly >= y1 - 24.0 && ly <= y1 + pad;
+            let on_border = lx >= x1 - pad
+                && lx <= x2 + pad
+                && ly >= y1 - pad
+                && ly <= y2 + pad
+                && (lx <= x1 + pad || lx >= x2 - pad || ly <= y1 + pad || ly >= y2 - pad);
+            in_label || on_border
+        }
         ElementKind::Rectangle
         | ElementKind::Text { .. }
         | ElementKind::Image { .. }
+        | ElementKind::FileCard { .. }
         | ElementKind::Custom(_) => {
             let (x1, y1, x2, y2) = el.bounds();
             lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad
@@ -381,4 +392,277 @@ pub fn fit_camera_to_page(
         y: viewport_h * 0.5 - cy * zoom,
         zoom,
     }
+}
+
+#[allow(dead_code)]
+pub fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        let intersects = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
+#[allow(dead_code)]
+pub fn elements_in_lasso(page: &WhiteboardPage, poly: &[[f64; 2]]) -> HashSet<String> {
+    if poly.len() < 3 {
+        return HashSet::new();
+    }
+    let mut l_min_x = f64::INFINITY;
+    let mut l_min_y = f64::INFINITY;
+    let mut l_max_x = f64::NEG_INFINITY;
+    let mut l_max_y = f64::NEG_INFINITY;
+    for p in poly {
+        l_min_x = l_min_x.min(p[0]);
+        l_min_y = l_min_y.min(p[1]);
+        l_max_x = l_max_x.max(p[0]);
+        l_max_y = l_max_y.max(p[1]);
+    }
+
+    let mut out = HashSet::new();
+    for el in &page.elements {
+        let (x1, y1, x2, y2) = el.bounds();
+        if x2 < l_min_x || x1 > l_max_x || y2 < l_min_y || y1 > l_max_y {
+            continue;
+        }
+        let cx = (x1 + x2) * 0.5;
+        let cy = (y1 + y2) * 0.5;
+        let sample_pts = [[cx, cy], [x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+        if sample_pts
+            .iter()
+            .any(|p| point_in_polygon(p[0], p[1], poly))
+        {
+            out.insert(el.id.clone());
+            continue;
+        }
+        // Check if any lasso edge intersects any element bounding edge
+        let rect_edges = [
+            ([x1, y1], [x2, y1]),
+            ([x2, y1], [x2, y2]),
+            ([x2, y2], [x1, y2]),
+            ([x1, y2], [x1, y1]),
+        ];
+        let mut hit = false;
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            if rect_edges.iter().any(|&(c, d)| segments_intersect(a, b, c, d)) {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            out.insert(el.id.clone());
+        }
+    }
+    out
+}
+
+/// Attempts to recognize a rough freehand stroke as a clean Line, Ellipse, Diamond, or Rectangle.
+/// Returns `Some((ElementKind, x, y, width, height))` in world coordinates when matched.
+#[allow(dead_code)]
+pub fn try_recognize_drawn_shape(
+    origin_x: f64,
+    origin_y: f64,
+    points: &[[f64; 2]],
+) -> Option<(ElementKind, f64, f64, f64, f64)> {
+    if points.len() < 6 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut path_len = 0.0;
+    for (i, p) in points.iter().enumerate() {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+        if i > 0 {
+            let dx = p[0] - points[i - 1][0];
+            let dy = p[1] - points[i - 1][1];
+            path_len += (dx * dx + dy * dy).sqrt();
+        }
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    let diag = (w * w + h * h).sqrt();
+    if diag < 24.0 || path_len < 24.0 {
+        return None;
+    }
+
+    let start = points[0];
+    let end = points[points.len() - 1];
+    let end_dist = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+
+    // Nearly straight line
+    if end_dist > diag * 0.85 && path_len <= end_dist * 1.15 {
+        let mut max_dev = 0.0_f64;
+        for p in points {
+            max_dev = max_dev.max(dist_to_segment(
+                p[0], p[1], start[0], start[1], end[0], end[1],
+            ));
+        }
+        if max_dev <= (diag * 0.08).max(8.0) {
+            return Some((
+                ElementKind::Line {
+                    points: vec![[0.0, 0.0], [end[0] - start[0], end[1] - start[1]]],
+                },
+                origin_x + start[0],
+                origin_y + start[1],
+                end[0] - start[0],
+                end[1] - start[1],
+            ));
+        }
+    }
+
+    // Closed or nearly closed loop -> Ellipse, Diamond, or Rectangle
+    if w < 18.0 || h < 18.0 || end_dist > diag * 0.35 {
+        return None;
+    }
+
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let rx = (w * 0.5).max(1.0);
+    let ry = (h * 0.5).max(1.0);
+
+    let mut ellipse_err = 0.0;
+    let mut diamond_err = 0.0;
+    let mut rect_err = 0.0;
+    let n = points.len() as f64;
+    for p in points {
+        let nx = (p[0] - cx).abs() / rx;
+        let ny = (p[1] - cy).abs() / ry;
+        ellipse_err += ((nx * nx + ny * ny).sqrt() - 1.0).abs();
+        diamond_err += (nx + ny - 1.0).abs();
+        rect_err += (nx.max(ny) - 1.0).abs();
+    }
+    ellipse_err /= n;
+    diamond_err /= n;
+    rect_err /= n;
+
+    let wx = origin_x + min_x;
+    let wy = origin_y + min_y;
+    let best = ellipse_err.min(diamond_err).min(rect_err);
+    if best > 0.24 {
+        return None;
+    }
+    let kind = if ellipse_err <= diamond_err && ellipse_err <= rect_err {
+        ElementKind::Ellipse
+    } else if diamond_err < rect_err {
+        ElementKind::Diamond
+    } else {
+        ElementKind::Rectangle
+    };
+    Some((kind, wx, wy, w, h))
+}
+
+/// Precision point-eraser for `Freehand` strokes: removes points inside `(cx, cy, radius)`
+/// and splits remaining runs into clean `Freehand` elements without touching unaffected strokes.
+/// Returns `None` if this element was not affected.
+#[allow(dead_code)]
+pub fn erase_freehand_points(
+    el: &WhiteboardElement,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    next_id: &mut impl FnMut() -> String,
+) -> Option<Vec<WhiteboardElement>> {
+    let ElementKind::Freehand { points, pressures } = &el.kind else {
+        return None;
+    };
+    if points.is_empty() {
+        return None;
+    }
+
+    let (el_cx, el_cy) = el.center();
+    let (lcx, lcy) = unrotate_point(cx, cy, el_cx, el_cy, el.angle);
+    let r_sq = radius * radius;
+
+    let mut erased_any = false;
+    let mut runs: Vec<Vec<([f64; 2], f64)>> = Vec::new();
+    let mut current: Vec<([f64; 2], f64)> = Vec::new();
+
+    for (i, pt) in points.iter().enumerate() {
+        let wx = el.x + pt[0];
+        let wy = el.y + pt[1];
+        let d_sq = (wx - lcx).powi(2) + (wy - lcy).powi(2);
+        let seg_hit = if i > 0 {
+            let prev = points[i - 1];
+            dist_to_segment(lcx, lcy, el.x + prev[0], el.y + prev[1], wx, wy) <= radius
+        } else {
+            false
+        };
+        if d_sq <= r_sq || seg_hit {
+            erased_any = true;
+            if current.len() >= 2 {
+                runs.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        } else {
+            let p = pressures.get(i).copied().unwrap_or(0.5);
+            current.push(([wx, wy], p));
+        }
+    }
+    if current.len() >= 2 {
+        runs.push(current);
+    }
+
+    if !erased_any {
+        return None;
+    }
+
+    let mut pieces = Vec::with_capacity(runs.len());
+    for (idx, run) in runs.into_iter().enumerate() {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (pt, _) in &run {
+            min_x = min_x.min(pt[0]);
+            min_y = min_y.min(pt[1]);
+            max_x = max_x.max(pt[0]);
+            max_y = max_y.max(pt[1]);
+        }
+        let rel_pts: Vec<[f64; 2]> = run.iter().map(|(p, _)| [p[0] - min_x, p[1] - min_y]).collect();
+        let rel_press: Vec<f64> = run.iter().map(|(_, pr)| *pr).collect();
+        let mut piece = el.clone();
+        if idx > 0 {
+            piece.id = next_id();
+        }
+        piece.x = min_x;
+        piece.y = min_y;
+        piece.width = (max_x - min_x).max(2.0);
+        piece.height = (max_y - min_y).max(2.0);
+        piece.kind = ElementKind::Freehand {
+            points: rel_pts,
+            pressures: rel_press,
+        };
+        pieces.push(piece);
+    }
+    Some(pieces)
 }
