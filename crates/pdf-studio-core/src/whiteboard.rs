@@ -184,6 +184,27 @@ pub struct CustomElementPayload {
     pub data: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCrop {
+    /// Normalized source rect in `0.0..=1.0` of the image's natural dimensions.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Default for ImageCrop {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArrowBinding {
@@ -258,6 +279,8 @@ pub enum ElementKind {
         data_url: String,
         natural_width: u32,
         natural_height: u32,
+        #[serde(default)]
+        crop: Option<ImageCrop>,
     },
     PdfDocument {
         filename: String,
@@ -918,20 +941,14 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                             }),
                         );
                     }
+                    let crop = cd
+                        .and_then(|c| c.get("crop"))
+                        .and_then(|v| serde_json::from_value::<ImageCrop>(v.clone()).ok());
                     ElementKind::Image {
                         data_url,
-                        natural_width,
-                        natural_height,
-                    } => {
-                        map.insert("type".into(), "image".into());
-                        map.insert(
-                            "customData".into(),
-                            serde_json::json!({
-                                "dataUrl": data_url,
-                                "naturalWidth": natural_width,
-                                "naturalHeight": natural_height
-                            }),
-                        );
+                        natural_width: nw,
+                        natural_height: nh,
+                        crop,
                     }
                     ElementKind::PdfDocument {
                         filename,
@@ -1344,11 +1361,26 @@ pub fn import_notebook_or_excalidraw_json(
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(height.max(1.0) as u64)
                                     as u32;
-                                ElementKind::Image {
-                                    data_url,
-                                    natural_width: nw,
-                                    natural_height: nh,
-                                }
+            ElementKind::Image {
+                data_url,
+                natural_width,
+                natural_height,
+                crop,
+            } => {
+                map.insert("type".into(), "image".into());
+                map.insert(
+                    "customData".into(),
+                    serde_json::json!({
+                        "pdfStudio": {
+                            "kind": "image",
+                            "dataUrl": data_url,
+                            "naturalWidth": natural_width,
+                            "naturalHeight": natural_height,
+                            "crop": crop
+                        }
+                    }),
+                );
+            }
                             }
                         }
                         "frame" => ElementKind::Frame {

@@ -527,6 +527,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let props_panel_pinned = RwSignal::new(false);
     let drop_active = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
+    let cropping_image_id = RwSignal::new(Option::<String>::None);
     let pdf_extract_spec = RwSignal::new(String::new());
     let render_tick = RwSignal::new(0u64);
     fn parse_pdf_page_spec(spec: &str, total: usize) -> Vec<usize> {
@@ -874,8 +875,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 eraser_trail: &eraser_snap,
                                 brush_cursor: None,
                                 now_ms: now,
-                                editing_text_id: edit_id.as_deref(),
-                                binding_highlight_id: None,
+                editing_text_id: edit_id.as_deref(),
+                cropping_image_id: None,
+                binding_highlight_id: None,
                                 is_dark: dark,
                                 on_image_loaded: None,
                             };
@@ -891,19 +893,21 @@ pub fn WhiteboardView() -> impl IntoView {
                             );
                             return;
                         }
-                        let overlay = RenderOverlay {
-                            selected_ids: &sel,
-                            marquee,
-                            lasso_points: lasso_snap.as_deref(),
-                            lasso_candidates: lasso_cands.as_ref(),
-                            laser_trail: &laser_snap,
-                            laser_color: &cur_laser_color,
-                            laser_style: cur_laser_style,
-                            eraser_trail: &eraser_snap,
-                            brush_cursor,
-                            now_ms: now,
-                            editing_text_id: edit_id.as_deref(),
-                            binding_highlight_id: binding_hi.as_deref(),
+            let crop_id = cropping_image_id.try_get_untracked().flatten();
+            let overlay = RenderOverlay {
+                selected_ids: &sel,
+                marquee,
+                lasso_points: lasso_snap.as_deref(),
+                lasso_candidates: lasso_cands.as_ref(),
+                laser_trail: &laser_snap,
+                laser_color: &cur_laser_color,
+                laser_style: cur_laser_style,
+                eraser_trail: &eraser_snap,
+                brush_cursor,
+                now_ms: now,
+                editing_text_id: edit_id.as_deref(),
+                cropping_image_id: crop_id.as_deref(),
+                binding_highlight_id: binding_hi.as_deref(),
                             is_dark: dark,
                             on_image_loaded: None,
                         };
@@ -1030,6 +1034,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     data_url: data_url.clone(),
                                     natural_width: 320,
                                     natural_height: 220,
+                                    crop: None,
                                 },
                                 group_ids: Vec::new(),
                                 locked: false,
@@ -1597,8 +1602,18 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = space_down.try_set(true);
                         return;
                     }
-                    if key == "Escape" {
-                        let _ = selected_ids.try_set(HashSet::new());
+                if key == "Enter" && cropping_image_id.try_get_untracked().flatten().is_some() {
+                    let _ = cropping_image_id.try_set(None);
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    return;
+                }
+                if key == "Escape" {
+                    if cropping_image_id.try_get_untracked().flatten().is_some() {
+                        let _ = cropping_image_id.try_set(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        return;
+                    }
+                    let _ = selected_ids.try_set(HashSet::new());
                         let _ = active_tool.try_set(WhiteboardTool::Select);
                         let _ = show_menu.try_set(false);
                         let _ = show_more_tools.try_set(false);
@@ -2665,6 +2680,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     brush_cursor: None,
                     now_ms: ts as f64,
                     editing_text_id: None,
+                    cropping_image_id: None,
                     binding_highlight_id: None,
                     is_dark: is_dark.try_get_untracked().unwrap_or(false),
                     on_image_loaded: None,
@@ -3348,9 +3364,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
                             let mut moved_ids = HashSet::with_capacity(originals.len());
+                            let active_crop_id = cropping_image_id.try_get_untracked().flatten();
                             for orig in &originals {
                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == orig.id) {
-                                    *el = apply_resize_to_element(orig, handle, dx, dy, keep_aspect);
+                                    *el = if active_crop_id.as_deref() == Some(orig.id.as_str()) {
+                                        geometry::apply_crop_to_element(orig, handle, dx, dy)
+                                    } else {
+                                        apply_resize_to_element(orig, handle, dx, dy, keep_aspect)
+                                    };
                                     moved_ids.insert(orig.id.clone());
                                 }
                             }
@@ -3852,6 +3873,20 @@ pub fn WhiteboardView() -> impl IntoView {
         if let Some(hit) = hit_test_page(page, wx, wy) {
             if !hit.locked {
                 match &hit.kind {
+                    ElementKind::Image { .. } => {
+                        let cur_crop = cropping_image_id.try_get_untracked().flatten();
+                        let next_crop = if cur_crop.as_deref() == Some(hit.id.as_str()) {
+                            None
+                        } else {
+                            let mut sel = HashSet::new();
+                            sel.insert(hit.id.clone());
+                            let _ = selected_ids.try_set(sel);
+                            let _ = active_tool.try_set(WhiteboardTool::Select);
+                            Some(hit.id.clone())
+                        };
+                        let _ = cropping_image_id.try_set(next_crop);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    }
                     ElementKind::Text {
                         text,
                         font_size,
@@ -4039,6 +4074,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 data_url: data_url.clone(),
                                 natural_width: 320,
                                 natural_height: 220,
+                                crop: None,
                             },
                             group_ids: Vec::new(),
                             locked: false,
@@ -4484,7 +4520,95 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:wheel=on_wheel
                 />
 
-                // Excalidraw-style Right-Click Contextual Menu
+                // Floating Image Crop Bar (Excalidraw-style Crop / Done / Reset Crop)
+            {move || {
+                let sel = selected_ids.get();
+                if sel.len() != 1 {
+                    return None;
+                }
+                let nb = notebook.get();
+                if nb.view_mode {
+                    return None;
+                }
+                let page = nb.active_page()?;
+                let id = sel.iter().next()?.clone();
+                let el = page.elements.iter().find(|e| e.id == id)?;
+                let ElementKind::Image { crop, .. } = &el.kind else {
+                    return None;
+                };
+                let is_cropping = cropping_image_id.get().as_deref() == Some(id.as_str());
+                let has_crop = crop.is_some();
+                let (x1, y1, x2, _) = el.bounds();
+                let (sx, sy) = world_to_screen(&page.camera, (x1 + x2) * 0.5, y1);
+                let left = sx.max(80.0);
+                let top = (sy - 42.0).max(12.0);
+                let id_toggle = id.clone();
+                let id_reset = id.clone();
+                let push_reset = push_history.clone();
+                let persist_reset = persist.clone();
+                Some(view! {
+                    <div
+                        class="absolute z-20 -translate-x-1/2 flex items-center gap-1 rounded-lg border border-border bg-background/95 backdrop-blur px-1.5 py-1 shadow-md"
+                        style:left=format!("{left:.1}px")
+                        style:top=format!("{top:.1}px")
+                        on:pointerdown=move |ev| ev.stop_propagation()
+                    >
+                        <button
+                            type="button"
+                            class=move || {
+                                if is_cropping {
+                                    "px-2 py-1 rounded text-xs font-medium bg-sky-500 text-white hover:bg-sky-600 transition-colors"
+                                } else {
+                                    "px-2 py-1 rounded text-xs font-medium text-foreground hover:bg-muted transition-colors"
+                                }
+                            }
+                            title=if is_cropping { "Finish cropping (Enter / Esc)" } else { "Crop image (or double-click image)" }
+                            on:click=move |_| {
+                                let cur = cropping_image_id.try_get_untracked().flatten();
+                                if cur.as_deref() == Some(id_toggle.as_str()) {
+                                    let _ = cropping_image_id.try_set(None);
+                                } else {
+                                    let _ = cropping_image_id.try_set(Some(id_toggle.clone()));
+                                }
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            }
+                        >
+                            {if is_cropping { "Done" } else { "Crop" }}
+                        </button>
+                        {has_crop.then(|| view! {
+                            <button
+                                type="button"
+                                class="px-2 py-1 rounded text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                                title="Reset image crop"
+                                on:click=move |_| {
+                                    push_reset();
+                                    let ts = now_ms();
+                                    let mut updated_nb = None;
+                                    let _ = notebook.try_update(|nb_mut| {
+                                        if let Some(p) = nb_mut.active_page_mut() {
+                                            if let Some(target) = p.elements.iter_mut().find(|e| e.id == id_reset) {
+                                                geometry::reset_image_crop(target);
+                                                target.updated_at = ts;
+                                            }
+                                            p.updated_at = ts;
+                                            nb_mut.updated_at = ts;
+                                            updated_nb = Some(nb_mut.clone());
+                                        }
+                                    });
+                                    if let Some(nb_save) = updated_nb {
+                                        persist_reset(&nb_save);
+                                    }
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            >
+                                "Reset"
+                            </button>
+                        })}
+                    </div>
+                })
+            }}
+
+            // Excalidraw-style Right-Click Contextual Menu
                 {move || {
                     let cm = context_menu.get()?;
                     let sel = selected_ids.get();
@@ -5675,11 +5799,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     angle: 0.0,
                                                     seed: (ts as u32).max(1),
                                                     style: ElementStyle::default(),
-                                                    kind: ElementKind::Image {
-                                                        data_url: page_url.clone(),
-                                                        natural_width: nat_w,
-                                                        natural_height: nat_h,
-                                                    },
+                                                                            kind: ElementKind::Image {
+                                                                                data_url: page_url.clone(),
+                                                                                natural_width: nat_w,
+                                                                                natural_height: nat_h,
+                                                                                crop: None,
+                                                                            },
                                                     group_ids: Vec::new(),
                                                     locked: false,
                                                     z_index: max_z + 1,
@@ -5788,11 +5913,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     angle: 0.0,
                                                     seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                     style: ElementStyle::default(),
-                                                    kind: ElementKind::Image {
-                                                        data_url: u,
-                                                        natural_width: nat_w,
-                                                        natural_height: nat_h,
-                                                    },
+                                                                                    kind: ElementKind::Image {
+                                                                                        data_url: u,
+                                                                                        natural_width: nat_w,
+                                                                                        natural_height: nat_h,
+                                                                                        crop: None,
+                                                                                    },
                                                     group_ids: Vec::new(),
                                                     locked: false,
                                                     z_index: 0,
@@ -7525,11 +7651,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         angle: 0.0,
                                                                         seed: (ts as u32).max(1),
                                                                         style: ElementStyle::default(),
-                                                                        kind: ElementKind::Image {
-                                                                            data_url: page_url.clone(),
-                                                                            natural_width: nw,
-                                                                            natural_height: nh,
-                                                                        },
+                                                                                                            kind: ElementKind::Image {
+                                                                                                                data_url: page_url.clone(),
+                                                                                                                natural_width: nw,
+                                                                                                                natural_height: nh,
+                                                                                                                crop: None,
+                                                                                                            },
                                                                         group_ids: Vec::new(),
                                                                         locked: false,
                                                                         z_index: max_z + 1,
@@ -7635,11 +7762,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         angle: 0.0,
                                                                         seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                                         style: ElementStyle::default(),
-                                                                        kind: ElementKind::Image {
-                                                                            data_url: u,
-                                                                            natural_width: nw,
-                                                                            natural_height: nh,
-                                                                        },
+                                                                                                                    kind: ElementKind::Image {
+                                                                                                                        data_url: u,
+                                                                                                                        natural_width: nw,
+                                                                                                                        natural_height: nh,
+                                                                                                                        crop: None,
+                                                                                                                    },
                                                                         group_ids: Vec::new(),
                                                                         locked: false,
                                                                         z_index: 0,

@@ -164,6 +164,7 @@ pub struct RenderOverlay<'a> {
     pub brush_cursor: Option<BrushCursorOverlay<'a>>,
     pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
+    pub cropping_image_id: Option<&'a str>,
     pub binding_highlight_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
@@ -281,6 +282,86 @@ pub fn render_page_to_canvas(
                 .filter(|e| overlay.selected_ids.contains(&e.id))
                 .collect();
             draw_selection_chrome(&ctx, &selected_els, overlay.selected_ids, page.camera.zoom);
+        }
+    }
+
+    // Excalidraw-style Image Crop Mode overlay (ghosted full source frame + bold corner brackets)
+    if let Some(crop_id) = overlay.cropping_image_id.filter(|id| overlay.selected_ids.contains(*id)) {
+        if let Some(el) = page.elements.iter().find(|e| e.id == crop_id) {
+            if let ElementKind::Image { data_url, crop, .. } = &el.kind {
+                let (x1, y1, x2, y2) = el.bounds();
+                let w = (x2 - x1).max(1.0);
+                let h = (y2 - y1).max(1.0);
+                let c = crop.unwrap_or_default();
+                let full_w = w / c.width.clamp(0.01, 1.0);
+                let full_h = h / c.height.clamp(0.01, 1.0);
+                let full_x = x1 - c.x.clamp(0.0, 1.0) * full_w;
+                let full_y = y1 - c.y.clamp(0.0, 1.0) * full_h;
+                let inv = 1.0 / page.camera.zoom.max(0.2);
+
+                ctx.save();
+                if el.angle.abs() > 1e-4 {
+                    let cx = (x1 + x2) * 0.5;
+                    let cy = (y1 + y2) * 0.5;
+                    let _ = ctx.translate(cx, cy);
+                    let _ = ctx.rotate(el.angle);
+                    let _ = ctx.translate(-cx, -cy);
+                }
+                // Ghosted uncropped image preview outside the active crop rect
+                if let Some(img) = get_or_load_cached_image(data_url) {
+                    if img.complete() && img.natural_width() > 0 {
+                        ctx.save();
+                        ctx.set_global_alpha(0.28);
+                        let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
+                            &img, full_x, full_y, full_w, full_h,
+                        );
+                        ctx.restore();
+                        // Re-draw crisp cropped area on top of the ghosted full frame
+                        let nw = img.natural_width() as f64;
+                        let nh = img.natural_height() as f64;
+                        let sx = c.x.clamp(0.0, 1.0) * nw;
+                        let sy = c.y.clamp(0.0, 1.0) * nh;
+                        let sw = (c.width.clamp(0.01, 1.0) * nw).min(nw - sx).max(1.0);
+                        let sh = (c.height.clamp(0.01, 1.0) * nh).min(nh - sy).max(1.0);
+                        let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                            &img, sx, sy, sw, sh, x1, y1, w, h,
+                        );
+                    }
+                }
+                // Subtle full-image boundary dashed guide
+                ctx.set_stroke_style_str("rgba(148, 163, 184, 0.7)");
+                ctx.set_line_width(1.0 * inv);
+                set_stroke_dash(&ctx, StrokeStyle::Dashed, 1.0 * inv);
+                ctx.stroke_rect(full_x, full_y, full_w, full_h);
+
+                // Active crop frame + L-shaped corner brackets
+                set_stroke_dash(&ctx, StrokeStyle::Solid, 1.0);
+                ctx.set_stroke_style_str("#0ea5e9");
+                ctx.set_line_width(2.0 * inv);
+                ctx.stroke_rect(x1, y1, w, h);
+
+                let arm = (14.0 * inv).min(w * 0.3).min(h * 0.3);
+                ctx.set_line_width(3.5 * inv);
+                ctx.begin_path();
+                // NW
+                ctx.move_to(x1, y1 + arm);
+                ctx.line_to(x1, y1);
+                ctx.line_to(x1 + arm, y1);
+                // NE
+                ctx.move_to(x2 - arm, y1);
+                ctx.line_to(x2, y1);
+                ctx.line_to(x2, y1 + arm);
+                // SE
+                ctx.move_to(x2, y2 - arm);
+                ctx.line_to(x2, y2);
+                ctx.line_to(x2 - arm, y2);
+                // SW
+                ctx.move_to(x1 + arm, y2);
+                ctx.line_to(x1, y2);
+                ctx.line_to(x1, y2 - arm);
+                ctx.stroke();
+                ctx.restore();
+            }
         }
     }
 
@@ -1319,14 +1400,26 @@ fn draw_element(
                 ctx.restore();
             }
         }
-        ElementKind::Image { data_url, .. } => {
+        ElementKind::Image { data_url, crop, .. } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(1.0);
             let h = (y2 - y1).max(1.0);
             let _ = on_image_loaded;
             if let Some(img) = get_or_load_cached_image(data_url) {
                 if img.complete() && img.natural_width() > 0 {
-                    let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                    if let Some(c) = crop {
+                        let nw = img.natural_width() as f64;
+                        let nh = img.natural_height() as f64;
+                        let sx = c.x.clamp(0.0, 1.0) * nw;
+                        let sy = c.y.clamp(0.0, 1.0) * nh;
+                        let sw = (c.width.clamp(0.01, 1.0) * nw).min(nw - sx).max(1.0);
+                        let sh = (c.height.clamp(0.01, 1.0) * nh).min(nh - sy).max(1.0);
+                        let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                            &img, sx, sy, sw, sh, x1, y1, w, h,
+                        );
+                    } else {
+                        let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                    }
                 } else {
                     ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
                     ctx.fill_rect(x1, y1, w, h);
