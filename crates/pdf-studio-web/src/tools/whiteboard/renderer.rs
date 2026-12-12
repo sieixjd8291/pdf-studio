@@ -167,9 +167,6 @@ pub fn render_page_to_canvas(
     ctx.restore();
 }
 
-    ctx.restore();
-}
-
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct TrailPoint {
