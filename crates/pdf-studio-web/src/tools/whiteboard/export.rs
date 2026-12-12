@@ -39,7 +39,13 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
     };
     let w = (max_x - min_x).max(200.0);
     let h = (max_y - min_y).max(200.0);
-    let bg = if is_dark { "#121212" } else { "#ffffff" };
+    let bg = match (page.background_color.as_deref(), is_dark) {
+        (Some(c), false) if !c.is_empty() => c,
+        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+        (Some(c), true) if !c.is_empty() => c,
+        (_, true) => "#000000",
+        (_, false) => "#ffffff",
+    };
 
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{min_x:.1} {min_y:.1} {w:.1} {h:.1}\" width=\"{w:.0}\" height=\"{h:.0}\">\n<rect x=\"{min_x:.1}\" y=\"{min_y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"{bg}\"/>\n"
@@ -151,6 +157,7 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                 font_size,
                 font_family,
                 align,
+                wrap_width,
             } => {
                 let anchor = match align {
                     TextAlign::Left => "start",
@@ -163,10 +170,50 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                     TextAlign::Right => el.x + el.width,
                 };
                 let line_h = font_size * 1.32;
-                for (i, line) in text.split('\n').enumerate() {
+                let lines: Vec<String> = if let Some(w) = wrap_width {
+                    super::geometry::wrap_text_lines(text, w.max(el.width).max(40.0), *font_size)
+                } else {
+                    text.split('\n').map(|s| s.to_string()).collect()
+                };
+                for (i, line) in lines.iter().enumerate() {
                     let ty = el.y + font_size + (i as f64) * line_h;
                     out.push_str(&format!(
                         "<text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"{stroke}\" font-size=\"{font_size:.1}\" font-family=\"{}\" text-anchor=\"{anchor}\" opacity=\"{opacity:.2}\"{rot}>{}</text>\n",
+                        escape_xml(font_family.css_stack()),
+                        escape_xml(line)
+                    ));
+                }
+            }
+            ElementKind::StickyNote {
+                text,
+                font_size,
+                font_family,
+                align,
+            } => {
+                let sn_fill = if el.style.fill_color == "transparent" {
+                    "#fff3bf"
+                } else {
+                    el.style.fill_color.as_str()
+                };
+                out.push_str(&format!(
+                    "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"4\" fill=\"{sn_fill}\" stroke=\"rgba(15,23,42,0.16)\" stroke-width=\"1\" opacity=\"{opacity:.2}\"{rot}/>\n"
+                ));
+                let anchor = match align {
+                    TextAlign::Left => "start",
+                    TextAlign::Center => "middle",
+                    TextAlign::Right => "end",
+                };
+                let tx = match align {
+                    TextAlign::Left => x1 + 16.0,
+                    TextAlign::Center => x1 + ew * 0.5,
+                    TextAlign::Right => x2 - 16.0,
+                };
+                let lines = super::geometry::wrap_text_lines(text, (ew - 32.0).max(40.0), *font_size);
+                let line_h = font_size * 1.35;
+                for (i, line) in lines.iter().enumerate() {
+                    let ty = y1 + 16.0 + font_size + (i as f64) * line_h;
+                    out.push_str(&format!(
+                        "<text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"#1e1e1e\" font-size=\"{font_size:.1}\" font-family=\"{}\" text-anchor=\"{anchor}\" opacity=\"{opacity:.2}\"{rot}>{}</text>\n",
                         escape_xml(font_family.css_stack()),
                         escape_xml(line)
                     ));
@@ -178,7 +225,29 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                     escape_xml(data_url)
                 ));
             }
-            ElementKind::Frame { label } => {
+            ElementKind::PdfDocument {
+                filename,
+                pages,
+                current_page,
+                ..
+            } => {
+                let header_h = 30.0_f64.min(eh * 0.2);
+                out.push_str(&format!(
+                    "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"8\" fill=\"#ffffff\" stroke=\"#cbd5e1\" stroke-width=\"1.2\" opacity=\"{opacity:.2}\"{rot}/>\n<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#0f172a\" font-size=\"11\" font-family=\"Inter, system-ui, sans-serif\">{}</text>\n",
+                    x1 + 10.0,
+                    y1 + 18.0,
+                    escape_xml(filename)
+                ));
+                if let Some(url) = pages.get((*current_page).min(pages.len().saturating_sub(1))) {
+                    out.push_str(&format!(
+                        "<image x=\"{x1:.1}\" y=\"{:.1}\" width=\"{ew:.1}\" height=\"{:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
+                        y1 + header_h,
+                        (eh - header_h).max(1.0),
+                        escape_xml(url)
+                    ));
+                }
+            }
+            ElementKind::Frame { label, .. } => {
                 let lbl = if label.is_empty() { "Frame" } else { label.as_str() };
                 out.push_str(&format!(
                     "<rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" rx=\"6\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" opacity=\"{opacity:.2}\"{rot}/>\n<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{stroke}\" font-size=\"12\" font-family=\"Inter, system-ui, sans-serif\">{}</text>\n",

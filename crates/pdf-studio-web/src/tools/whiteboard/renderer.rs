@@ -3,7 +3,7 @@
 //! geometry, solid/hachure/cross-hatch fills, dashed/dotted strokes, straight/curved/elbow
 //! arrows with arrowheads, smooth freehand paths, text, cached images, and selection UI.
 
-use super::geometry::handle_positions;
+use super::geometry::{handle_positions, rotated_aabb};
 use pdf_studio_core::whiteboard::{
     ArrowRouting, Arrowhead, ElementKind, FillStyle, StrokeStyle, TextAlign, WhiteboardElement,
     WhiteboardPage,
@@ -56,6 +56,7 @@ pub struct RenderOverlay<'a> {
     pub selected_ids: &'a HashSet<String>,
     pub marquee: Option<(f64, f64, f64, f64)>,
     pub lasso_points: Option<&'a [[f64; 2]]>,
+    pub lasso_candidates: Option<&'a HashSet<String>>,
     pub laser_trail: &'a [TrailPoint],
     pub eraser_trail: &'a [TrailPoint],
     pub now_ms: f64,
@@ -89,16 +90,16 @@ pub fn render_page_to_canvas(
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
 
-    // Background fill synced with PDF Studio theme or per-canvas background override
+    // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
     let bg = match (page.background_color.as_deref(), overlay.is_dark) {
         (Some(c), false) if !c.is_empty() => c,
-        (Some("#ffffff" | "#f8f9fa"), true) => "#121212",
-        (Some("#f5faff"), true) => "#101720",
-        (Some("#fffce8"), true) => "#1c1a12",
-        (Some("#fdf8f6"), true) => "#1c1515",
+        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+        (Some("#f5faff"), true) => "#0a1018",
+        (Some("#fffce8"), true) => "#14120a",
+        (Some("#fdf8f6"), true) => "#140d0d",
         (Some(c), true) if !c.is_empty() => c,
-        (_, true) => "#121212",
-        (_, false) => "#fafaf9",
+        (_, true) => "#000000",
+        (_, false) => "#ffffff",
     };
     ctx.set_fill_style_str(bg);
     ctx.fill_rect(0.0, 0.0, css_w, css_h);
@@ -142,6 +143,37 @@ pub fn render_page_to_canvas(
         ctx.stroke_rect(rx, ry, rw, rh);
     ctx.restore();
 }
+
+    // Lasso live candidate preview highlights
+    if let Some(cands) = overlay.lasso_candidates {
+        if !cands.is_empty() {
+            let inv = 1.0 / page.camera.zoom.max(0.2);
+            let pad = 4.0 * inv;
+            ctx.save();
+            ctx.set_stroke_style_str("rgba(99, 102, 241, 0.85)");
+            ctx.set_fill_style_str("rgba(99, 102, 241, 0.12)");
+            ctx.set_line_width(1.6 * inv);
+            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.4 * inv);
+            for el in &ordered {
+                if !cands.contains(&el.id) {
+                    continue;
+                }
+                let (x1, y1, x2, y2) = el.bounds();
+                let cx = (x1 + x2) * 0.5;
+                let cy = (y1 + y2) * 0.5;
+                ctx.save();
+                if el.angle.abs() > 1e-4 {
+                    let _ = ctx.translate(cx, cy);
+                    let _ = ctx.rotate(el.angle);
+                    let _ = ctx.translate(-cx, -cy);
+                }
+                ctx.fill_rect(x1 - pad, y1 - pad, (x2 - x1) + pad * 2.0, (y2 - y1) + pad * 2.0);
+                ctx.stroke_rect(x1 - pad, y1 - pad, (x2 - x1) + pad * 2.0, (y2 - y1) + pad * 2.0);
+                ctx.restore();
+            }
+            ctx.restore();
+        }
+    }
 
     // Lasso polygon overlay
     if let Some(poly) = overlay.lasso_points {
@@ -380,7 +412,14 @@ pub fn render_page_for_export(
     if let Ok(Some(raw)) = canvas.get_context("2d") {
         if let Ok(ctx) = raw.dyn_into::<CanvasRenderingContext2d>() {
             let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-            ctx.set_fill_style_str(if is_dark { "#121212" } else { "#ffffff" });
+            let export_bg = match (page.background_color.as_deref(), is_dark) {
+                (Some(c), false) if !c.is_empty() => c,
+                (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+                (Some(c), true) if !c.is_empty() => c,
+                (_, true) => "#000000",
+                (_, false) => "#ffffff",
+            };
+            ctx.set_fill_style_str(export_bg);
             ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
 
             ctx.save();
@@ -668,6 +707,7 @@ fn draw_element(
             font_size,
             font_family,
             align,
+            wrap_width,
         } => {
             let fs = font_size.max(10.0);
             ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
@@ -685,9 +725,114 @@ fn draw_element(
                 TextAlign::Right => el.x + el.width,
             };
             let line_h = fs * 1.32;
-            for (idx, line) in text.split('\n').enumerate() {
+            let lines: Vec<String> = if let Some(w) = wrap_width {
+                super::geometry::wrap_text_lines(text, w.max(el.width).max(40.0), fs)
+            } else {
+                text.split('\n').map(|s| s.to_string()).collect()
+            };
+            for (idx, line) in lines.iter().enumerate() {
                 let _ = ctx.fill_text(line, tx, el.y + (idx as f64) * line_h);
             }
+        }
+        ElementKind::StickyNote {
+            text,
+            font_size,
+            font_family,
+            align,
+        } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(120.0);
+            let h = (y2 - y1).max(100.0);
+            let fold = 20.0_f64.min(w * 0.18).min(h * 0.18);
+            let fill = if el.style.fill_color == "transparent" {
+                "#fff3bf"
+            } else {
+                el.style.fill_color.as_str()
+            };
+
+            // Subtle Excalidraw-style drop shadow + dog-ear folded corner
+            ctx.save();
+            ctx.set_shadow_color(if is_dark {
+                "rgba(0, 0, 0, 0.45)"
+            } else {
+                "rgba(15, 23, 42, 0.16)"
+            });
+            ctx.set_shadow_blur(12.0);
+            ctx.set_shadow_offset_x(0.0);
+            ctx.set_shadow_offset_y(4.0);
+
+            ctx.begin_path();
+            ctx.move_to(x1, y1);
+            ctx.line_to(x2, y1);
+            ctx.line_to(x2, y2 - fold);
+            ctx.line_to(x2 - fold, y2);
+            ctx.line_to(x1, y2);
+            ctx.close_path();
+            ctx.set_fill_style_str(fill);
+            ctx.fill();
+            ctx.restore();
+
+            // Hairline border around sticky note
+            ctx.save();
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+            ctx.set_stroke_style_str("rgba(15, 23, 42, 0.14)");
+            ctx.set_line_width(1.0);
+            ctx.begin_path();
+            ctx.move_to(x1, y1);
+            ctx.line_to(x2, y1);
+            ctx.line_to(x2, y2 - fold);
+            ctx.line_to(x2 - fold, y2);
+            ctx.line_to(x1, y2);
+            ctx.close_path();
+            ctx.stroke();
+
+            // Folded corner flap
+            ctx.begin_path();
+            ctx.move_to(x2 - fold, y2);
+            ctx.line_to(x2 - fold, y2 - fold);
+            ctx.line_to(x2, y2 - fold);
+            ctx.close_path();
+            ctx.set_fill_style_str("rgba(15, 23, 42, 0.10)");
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+
+            // Wrapped note body text (always dark ink on pastel sticky note)
+            let pad = 16.0;
+            let fs = font_size.max(11.0);
+            let ink = if el.style.stroke_color == "#1e1e1e" {
+                "#1e1e1e"
+            } else {
+                stroke.as_str()
+            };
+            ctx.save();
+            ctx.begin_path();
+            ctx.rect(x1 + 4.0, y1 + 4.0, (w - 8.0).max(1.0), (h - 8.0).max(1.0));
+            ctx.clip();
+            ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
+            ctx.set_fill_style_str(ink);
+            ctx.set_text_baseline("top");
+            let align_str = match align {
+                TextAlign::Left => "left",
+                TextAlign::Center => "center",
+                TextAlign::Right => "right",
+            };
+            ctx.set_text_align(align_str);
+            let tx = match align {
+                TextAlign::Left => x1 + pad,
+                TextAlign::Center => x1 + w * 0.5,
+                TextAlign::Right => x2 - pad,
+            };
+            let display_text = if text.is_empty() { "Double-click to write..." } else { text.as_str() };
+            if text.is_empty() {
+                ctx.set_global_alpha(0.45);
+            }
+            let lines = super::geometry::wrap_text_lines(display_text, (w - pad * 2.0).max(40.0), fs);
+            let line_h = fs * 1.35;
+            for (idx, line) in lines.iter().enumerate() {
+                let _ = ctx.fill_text(line, tx, y1 + pad + (idx as f64) * line_h);
+            }
+            ctx.restore();
         }
         ElementKind::Image { data_url, .. } => {
             let (x1, y1, x2, y2) = el.bounds();
@@ -719,7 +864,97 @@ fn draw_element(
                 }
             }
         }
-        ElementKind::Frame { label } => {
+        ElementKind::PdfDocument {
+            filename,
+            pages,
+            current_page,
+            ..
+        } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let w = (x2 - x1).max(180.0);
+            let h = (y2 - y1).max(220.0);
+            let header_h = 30.0_f64.min(h * 0.2);
+
+            // Container card + shadow
+            ctx.save();
+            ctx.set_shadow_color(if is_dark {
+                "rgba(0,0,0,0.45)"
+            } else {
+                "rgba(15,23,42,0.14)"
+            });
+            ctx.set_shadow_blur(14.0);
+            ctx.set_shadow_offset_y(4.0);
+            trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
+            ctx.set_fill_style_str(if is_dark { "#18181b" } else { "#ffffff" });
+            ctx.fill();
+            ctx.restore();
+
+            // Header bar
+            ctx.save();
+            trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
+            ctx.clip();
+            ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#f1f5f9" });
+            ctx.fill_rect(x1, y1, w, header_h);
+
+            // Filename + page indicator + inline prev/next chevrons
+            let total = pages.len().max(1);
+            let cur = (*current_page).min(total.saturating_sub(1));
+            ctx.set_fill_style_str(if is_dark { "#f1f5f9" } else { "#0f172a" });
+            ctx.set_font("600 11px Inter, system-ui, sans-serif");
+            ctx.set_text_baseline("middle");
+            ctx.set_text_align("left");
+            let _ = ctx.fill_text_with_max_width(
+                filename,
+                x1 + 10.0,
+                y1 + header_h * 0.5,
+                (w - 118.0).max(40.0),
+            );
+
+            // Page nav pill on right of header: < 1/N >
+            let nav_text = format!("‹  {}/{total}  ›", cur + 1);
+            ctx.set_fill_style_str(if is_dark { "#cbd5e1" } else { "#334155" });
+            ctx.set_font("600 11px Inter, system-ui, sans-serif");
+            ctx.set_text_align("right");
+            let _ = ctx.fill_text(&nav_text, x2 - 10.0, y1 + header_h * 0.5);
+
+            // Rendered active PDF page body
+            let body_y = y1 + header_h;
+            let body_h = (h - header_h).max(1.0);
+            if let Some(url) = pages.get(cur) {
+                let cached = IMAGE_CACHE.with(|cache| {
+                    let mut map = cache.borrow_mut();
+                    if let Some(img) = map.get(url) {
+                        return Some(img.clone());
+                    }
+                    if let Ok(img) = HtmlImageElement::new() {
+                        img.set_src(url);
+                        map.insert(url.clone(), img.clone());
+                        Some(img)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(img) = cached {
+                    if img.complete() && img.natural_width() > 0 {
+                        let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
+                            &img, x1, body_y, w, body_h,
+                        );
+                    } else {
+                        ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#f8fafc" });
+                        ctx.fill_rect(x1, body_y, w, body_h);
+                    }
+                }
+            }
+            ctx.restore();
+
+            // Outer border
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.0);
+            ctx.set_stroke_style_str(if is_dark { "#3f3f46" } else { "#cbd5e1" });
+            ctx.set_line_width(1.25);
+            trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
+            ctx.stroke();
+        }
+        ElementKind::Frame { label, .. } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(20.0);
             let h = (y2 - y1).max(20.0);
@@ -734,7 +969,7 @@ fn draw_element(
                 "rgba(100, 116, 139, 0.55)"
             });
             ctx.set_line_width(1.5);
-            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.5);
+            set_stroke_dash(ctx, StrokeStyle::Solid, 1.5);
             trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
             ctx.stroke();
 
@@ -1156,18 +1391,39 @@ fn draw_selection_chrome(
 
     let inv = 1.0 / zoom.max(0.2);
     let pad = 6.0 * inv;
-    let single_angle = if selected.len() == 1 {
-        selected[0].angle
-    } else {
-        0.0
-    };
+    let is_single = selected.len() == 1;
+    let single_angle = if is_single { selected[0].angle } else { 0.0 };
+
+    // Per-element subtle selection outline when multiple elements are selected
+    if !is_single {
+        for el in &selected {
+            let (ex1, ey1, ex2, ey2) = el.bounds();
+            let ecx = (ex1 + ex2) * 0.5;
+            let ecy = (ey1 + ey2) * 0.5;
+            ctx.save();
+            if el.angle.abs() > 1e-5 {
+                let _ = ctx.translate(ecx, ecy);
+                let _ = ctx.rotate(el.angle);
+                let _ = ctx.translate(-ecx, -ecy);
+            }
+            ctx.set_stroke_style_str("rgba(99, 102, 241, 0.55)");
+            ctx.set_line_width(1.1 * inv);
+            set_stroke_dash(ctx, StrokeStyle::Dashed, 1.0 * inv);
+            ctx.stroke_rect(ex1 - 2.0 * inv, ey1 - 2.0 * inv, (ex2 - ex1) + 4.0 * inv, (ey2 - ey1) + 4.0 * inv);
+            ctx.restore();
+        }
+    }
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for el in &selected {
-        let (x1, y1, x2, y2) = el.bounds();
+        let (x1, y1, x2, y2) = if is_single {
+            el.bounds()
+        } else {
+            rotated_aabb(el)
+        };
         min_x = min_x.min(x1);
         min_y = min_y.min(y1);
         max_x = max_x.max(x2);

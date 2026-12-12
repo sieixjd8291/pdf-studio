@@ -314,11 +314,39 @@ pub fn NotebookSidebar(
                     }}
                 </button>
             </div>
-            <div class="wb-sidebar-search"><div class="wb-search-wrap">
-                <Icon kind=IconKind::Search size=13 />
-                <input type="search" placeholder="Search notebooks and pages" aria-label="Search folders, notebooks and pages"
-                    prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
-            </div></div>
+            <div
+                class="wb-sidebar-search"
+                style="padding: 8px 10px; border-bottom: 1px solid var(--border);"
+            >
+                <div
+                    class="wb-search-wrap"
+                    style="display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-subtle, var(--surface-alt, transparent));"
+                >
+                    <span style="display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--text-muted); pointer-events: none;">
+                        <Icon kind=IconKind::Search size=13 />
+                    </span>
+                    <input
+                        type="text"
+                        placeholder="Search notebooks & pages..."
+                        aria-label="Search folders, notebooks and pages"
+                        style="flex: 1 1 auto; min-width: 0; width: 100%; height: 100%; border: none; outline: none; box-shadow: none; background: transparent; padding: 0; margin: 0; font-size: 12.5px; color: var(--text);"
+                        prop:value=move || search.get()
+                        on:input=move |ev| search.set(event_target_value(&ev))
+                    />
+                    {move || (!search.get().is_empty()).then(|| view! {
+                        <button
+                            type="button"
+                            class="wb-tree-mini-btn"
+                            title="Clear search"
+                            aria-label="Clear search"
+                            style="display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 18px; height: 18px; padding: 0; border-radius: 4px;"
+                            on:click=move |_| search.set(String::new())
+                        >
+                            <Icon kind=IconKind::X size=12 />
+                        </button>
+                    })}
+                </div>
+            </div>
             <div class="wb-tree">
                 {move || notebook.with(|nb| {
                     let drafts_mode = show_drafts.get();

@@ -18,8 +18,9 @@ use export::{
 };
 use geometry::{
     apply_resize_to_element, elements_in_lasso, elements_in_marquee, erase_freehand_points,
-    fit_camera_to_page, hit_test_handle, hit_test_page, normalize_element_bounds, screen_to_world,
-    selection_bounds, snap_coord, try_recognize_drawn_shape, world_to_screen, ResizeHandle,
+    fit_camera_to_bounds, fit_camera_to_page, frame_contained_element_ids, hit_test_handle,
+    hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds, snap_coord,
+    try_recognize_drawn_shape, world_to_screen, wrap_text_lines, ResizeHandle,
 };
 use history::HistoryStack;
 use leptos::prelude::*;
@@ -88,6 +89,8 @@ enum DragAction {
     },
     Lasso {
         points: Vec<[f64; 2]>,
+        base_selection: HashSet<String>,
+        candidates: HashSet<String>,
     },
     Laser,
     Erase,
@@ -105,6 +108,7 @@ struct TextEditState {
     font_family: FontFamily,
     align: TextAlign,
     color: String,
+    wrap_width: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -130,9 +134,10 @@ const FILL_SWATCHES: [&str; 7] = [
     "#e9ecef",
 ];
 
-const CANVAS_BG_SWATCHES: [(&str, Option<&str>); 6] = [
+const CANVAS_BG_SWATCHES: [(&str, Option<&str>); 7] = [
     ("Theme default", None),
     ("Pure white", Some("#ffffff")),
+    ("Pure black", Some("#000000")),
     ("Cool gray", Some("#f8f9fa")),
     ("Soft blue", Some("#f5faff")),
     ("Warm paper", Some("#fffce8")),
@@ -240,7 +245,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let space_down = RwSignal::new(false);
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
+    let show_zoom_menu = RwSignal::new(false);
     let draw_to_shape = RwSignal::new(true);
+    let pen_mode = RwSignal::new(false);
     let eraser_mode = RwSignal::new(EraserMode::Stroke);
     let eraser_radius = RwSignal::new(14.0f64);
     let minimap_open = RwSignal::new(true);
@@ -381,15 +388,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
                     let laser_snap = laser_inner.borrow().clone();
                     let eraser_snap = eraser_inner.borrow().clone();
-                    let (marquee, lasso_snap) = match &*drag_inner.borrow() {
+                    let (marquee, lasso_snap, lasso_cands) = match &*drag_inner.borrow() {
                         DragAction::Marquee {
                             start_wx,
                             start_wy,
                             curr_wx,
                             curr_wy,
-                        } => (Some((*start_wx, *start_wy, *curr_wx, *curr_wy)), None),
-                        DragAction::Lasso { points } => (None, Some(points.clone())),
-                        _ => (None, None),
+                        } => (Some((*start_wx, *start_wy, *curr_wx, *curr_wy)), None, None),
+                        DragAction::Lasso {
+                            points, candidates, ..
+                        } => (None, Some(points.clone()), Some(candidates.clone())),
+                        _ => (None, None, None),
                     };
 
                     let canvas_el: &HtmlCanvasElement = &canvas;
@@ -397,6 +406,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         selected_ids: &sel,
                         marquee,
                         lasso_points: lasso_snap.as_deref(),
+                        lasso_candidates: lasso_cands.as_ref(),
                         laser_trail: &laser_snap,
                         eraser_trail: &eraser_snap,
                         now_ms: now,
@@ -550,7 +560,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
 
-                // 3. PDF documents: render up to first 6 pages as canvas images
+                // 3. PDF documents: import as an interactive multi-page PdfDocument container
                 if mime == "application/pdf" || lower.ends_with(".pdf") {
                     let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
                         return;
@@ -558,15 +568,15 @@ pub fn WhiteboardView() -> impl IntoView {
                     let bytes = js_sys::Uint8Array::new(&ab).to_vec();
                     match crate::pdf_interop::open_pdf_document(&bytes).await {
                         Ok(info) => {
-                            let count = info.num_pages.min(6);
+                            let count = info.num_pages.min(24);
                             let mut rendered_urls: Vec<String> = Vec::new();
                             for page_num in 1..=count {
                                 if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
                                     info.handle,
                                     page_num,
-                                    1.35,
-                                    1400,
-                                    0.85,
+                                    1.25,
+                                    1200,
+                                    0.82,
                                 )
                                 .await
                                 {
@@ -584,56 +594,55 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             push_history();
                             let ts = now_ms();
-                            let mut new_sel = HashSet::new();
+                            let eid = next_uid("pdfdoc");
+                            let page_count = rendered_urls.len();
+                            let first_url = rendered_urls[0].clone();
                             let mut updated_nb = None;
                             let _ = notebook.try_update(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
                                     let (base_wx, base_wy) = drop_world
                                         .unwrap_or_else(|| screen_to_world(&p.camera, 240.0, 120.0));
-                                    let mut max_z =
+                                    let max_z =
                                         p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                                    for (idx, url) in rendered_urls.iter().enumerate() {
-                                        max_z += 1;
-                                        let eid = next_uid("pdfpg");
-                                        new_sel.insert(eid.clone());
-                                        p.elements.push(WhiteboardElement {
-                                            id: eid,
-                                            x: base_wx,
-                                            y: base_wy + (idx as f64) * 450.0,
-                                            width: 320.0,
-                                            height: 420.0,
-                                            angle: 0.0,
-                                            seed: (ts as u32).wrapping_add(idx as u32).max(1),
-                                            style: ElementStyle::default(),
-                                            kind: ElementKind::Image {
-                                                data_url: url.clone(),
-                                                natural_width: 320,
-                                                natural_height: 420,
-                                            },
-                                            group_ids: Vec::new(),
-                                            locked: false,
-                                            z_index: max_z,
-                                            updated_at: ts,
-                                        });
-                                    }
+                                    p.elements.push(WhiteboardElement {
+                                        id: eid.clone(),
+                                        x: base_wx,
+                                        y: base_wy,
+                                        width: 340.0,
+                                        height: 468.0,
+                                        angle: 0.0,
+                                        seed: (ts as u32).max(1),
+                                        style: ElementStyle::default(),
+                                        kind: ElementKind::PdfDocument {
+                                            filename: name.clone(),
+                                            pages: rendered_urls.clone(),
+                                            current_page: 0,
+                                            natural_width: 612,
+                                            natural_height: 792,
+                                        },
+                                        group_ids: Vec::new(),
+                                        locked: false,
+                                        z_index: max_z + 1,
+                                        updated_at: ts,
+                                    });
                                     p.updated_at = ts;
                                     nb.updated_at = ts;
                                     updated_nb = Some(nb.clone());
                                 }
                             });
-                            for url in &rendered_urls {
-                                preload_whiteboard_image(url, move || {
-                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                });
-                            }
+                            preload_whiteboard_image(&first_url, move || {
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            });
+                            let mut new_sel = HashSet::new();
+                            new_sel.insert(eid);
                             let _ = selected_ids.try_set(new_sel);
                             let _ = active_tool.try_set(WhiteboardTool::Select);
                             if let Some(nb) = updated_nb {
                                 persist_inner(&nb);
                             }
                             toast.success(format!(
-                                "Imported {} PDF page(s) onto canvas.",
-                                rendered_urls.len()
+                                "Imported PDF container ({page_count} page{}).",
+                                if page_count == 1 { "" } else { "s" }
                             ));
                         }
                         Err(e) => toast.error(format!("PDF import failed: {e}")),
@@ -968,19 +977,52 @@ pub fn WhiteboardView() -> impl IntoView {
             let mut updated_nb = None;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
-                    if trimmed.is_empty() {
-                        page.elements.retain(|e| e.id != ed.element_id);
-                    } else if let Some(el) =
+                    if let Some(el) =
                         page.elements.iter_mut().find(|e| e.id == ed.element_id)
                     {
-                        let lines: Vec<&str> = trimmed.split('\n').collect();
-                        let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-                        el.width = ((max_chars as f64) * ed.font_size * 0.62).max(60.0);
-                        el.height = ((lines.len() as f64) * ed.font_size * 1.35).max(28.0);
-                        if let ElementKind::Text { text, .. } = &mut el.kind {
-                            *text = trimmed;
+                        match &mut el.kind {
+                            ElementKind::Text {
+                                text,
+                                font_size,
+                                wrap_width,
+                                ..
+                            } => {
+                                if trimmed.is_empty() {
+                                    page.elements.retain(|e| e.id != ed.element_id);
+                                } else {
+                                    let fs = *font_size;
+                                    if let Some(w) = *wrap_width {
+                                        let lines = wrap_text_lines(&trimmed, w.max(60.0), fs);
+                                        el.width = w.max(60.0);
+                                        el.height = ((lines.len().max(1) as f64) * fs * 1.32).max(28.0);
+                                    } else {
+                                        let lines: Vec<&str> = trimmed.split('\n').collect();
+                                        let max_chars = lines
+                                            .iter()
+                                            .map(|l| l.chars().count())
+                                            .max()
+                                            .unwrap_or(1);
+                                        el.width = ((max_chars as f64) * fs * 0.62).max(60.0);
+                                        el.height = ((lines.len() as f64) * fs * 1.35).max(28.0);
+                                    }
+                                    *text = trimmed;
+                                    el.updated_at = now_ms();
+                                }
+                            }
+                            ElementKind::StickyNote { text, .. } => {
+                                *text = trimmed;
+                                el.updated_at = now_ms();
+                            }
+                            ElementKind::Frame { label, .. } => {
+                                *label = if trimmed.is_empty() {
+                                    "Frame".to_string()
+                                } else {
+                                    trimmed
+                                };
+                                el.updated_at = now_ms();
+                            }
+                            _ => {}
                         }
-                        el.updated_at = now_ms();
                     }
                     page.updated_at = now_ms();
                     nb.updated_at = page.updated_at;
@@ -1045,6 +1087,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = active_tool.try_set(WhiteboardTool::Select);
                         let _ = show_menu.try_set(false);
                         let _ = show_more_tools.try_set(false);
+                        let _ = show_zoom_menu.try_set(false);
                         return;
                     }
 
@@ -1244,6 +1287,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         "f" => {
                             let _ = active_tool.try_set(WhiteboardTool::Frame);
                         }
+                        "n" => {
+                            let _ = active_tool.try_set(WhiteboardTool::StickyNote);
+                        }
                         "k" => {
                             let _ = active_tool.try_set(WhiteboardTool::Laser);
                         }
@@ -1414,6 +1460,7 @@ pub fn WhiteboardView() -> impl IntoView {
         move |ev: web_sys::PointerEvent| {
             let _ = show_menu.try_set(false);
             let _ = show_more_tools.try_set(false);
+            let _ = show_zoom_menu.try_set(false);
             if editing_text.try_get_untracked().flatten().is_some() {
                 commit_txt();
             }
@@ -1431,6 +1478,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 let mut tr = tracker_rc.borrow_mut();
                 if ptype == "pen" {
                     tr.last_pen_ms = ts;
+                    if !pen_mode.try_get_untracked().unwrap_or(false) {
+                        let _ = pen_mode.try_set(true);
+                    }
                 }
                 if ptype == "touch" && tr.pointers.is_empty() {
                     tr.touch_start_ms = ts;
@@ -1500,8 +1550,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
 
             let tool = active_tool.try_get_untracked().unwrap_or_default();
+            let pen_active = pen_mode.try_get_untracked().unwrap_or(false);
             let is_pan = nb.view_mode
                 || tool == WhiteboardTool::Hand
+                || (pen_active && ptype == "touch")
                 || ev.button() == 1
                 || ev.button() == 2
                 || space_down.try_get_untracked().unwrap_or(false);
@@ -1528,11 +1580,16 @@ pub fn WhiteboardView() -> impl IntoView {
             }
 
             if tool == WhiteboardTool::Lasso {
-                if !ev.shift_key() {
+                let base_selection = if ev.shift_key() {
+                    selected_ids.try_get_untracked().unwrap_or_default()
+                } else {
                     let _ = selected_ids.try_set(HashSet::new());
-                }
+                    HashSet::new()
+                };
                 *drag_rc.borrow_mut() = DragAction::Lasso {
                     points: vec![[raw_wx, raw_wy]],
+                    base_selection,
+                    candidates: HashSet::new(),
                 };
                 redraw();
                 return;
@@ -1635,16 +1692,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     id: id.clone(),
                     x: wx,
                     y: wy,
-                    width: 180.0,
+                    width: 1.0,
                     height: fs * 1.4,
                     angle: 0.0,
                     seed: (ts as u32) ^ 0x5A17,
-                    style: style.clone(),
+                    style,
                     kind: ElementKind::Text {
                         text: String::new(),
                         font_size: fs,
                         font_family: ff,
                         align,
+                        wrap_width: None,
                     },
                     group_ids: Vec::new(),
                     locked: false,
@@ -1656,25 +1714,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         p.elements.push(el);
                     }
                 });
-                let (esx, esy) = world_to_screen(&page.camera, wx, wy);
-                let _ = editing_text.try_set(Some(TextEditState {
+                let _ = selected_ids.try_set(HashSet::new());
+                *drag_rc.borrow_mut() = DragAction::Create {
                     element_id: id,
-                    text: String::new(),
-                    screen_x: esx,
-                    screen_y: esy,
-                    width: 220.0,
-                    height: fs * 1.8 * page.camera.zoom,
-                    font_size: fs * page.camera.zoom,
-                    font_family: ff,
-                    align,
-                    color: renderer::resolve_theme_stroke(
-                        &style.stroke_color,
-                        is_dark.try_get_untracked().unwrap_or(false),
-                    ),
-                }));
-                if !tool_locked.try_get_untracked().unwrap_or(false) {
-                    let _ = active_tool.try_set(WhiteboardTool::Select);
-                }
+                    start_wx: wx,
+                    start_wy: wy,
+                    started_at: ts,
+                };
                 return;
             }
 
@@ -1733,6 +1779,54 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
 
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
+                    // Direct canvas header click for interactive PdfDocument prev/next page navigation
+                    if let ElementKind::PdfDocument { pages, current_page, .. } = &hit.kind {
+                        let (x1, y1, x2, y2) = hit.bounds();
+                        let header_h = 30.0_f64.min((y2 - y1) * 0.2);
+                        if !pages.is_empty()
+                            && raw_wy >= y1
+                            && raw_wy <= y1 + header_h
+                            && raw_wx >= x2 - 96.0
+                        {
+                            let total = pages.len();
+                            let delta: isize = if raw_wx < x2 - 48.0 { -1 } else { 1 };
+                            let next_pg = ((*current_page as isize + delta)
+                                .clamp(0, total.saturating_sub(1) as isize))
+                                as usize;
+                            if next_pg != *current_page {
+                                let target_id = hit.id.clone();
+                                let preload_url = pages.get(next_pg).cloned();
+                                let mut updated_nb = None;
+                                let _ = notebook.try_update(|nb_mut| {
+                                    if let Some(p) = nb_mut.active_page_mut() {
+                                        if let Some(el) = p.elements.iter_mut().find(|e| e.id == target_id) {
+                                            if let ElementKind::PdfDocument { current_page: ref mut cp, .. } = el.kind {
+                                                *cp = next_pg;
+                                                el.updated_at = ts;
+                                            }
+                                        }
+                                        p.updated_at = ts;
+                                        nb_mut.updated_at = ts;
+                                        updated_nb = Some(nb_mut.clone());
+                                    }
+                                });
+                                if let Some(u) = preload_url {
+                                    preload_whiteboard_image(&u, move || {
+                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                    });
+                                }
+                                let mut sel_only = HashSet::new();
+                                sel_only.insert(hit.id.clone());
+                                let _ = selected_ids.try_set(sel_only);
+                                if let Some(nb_u) = updated_nb {
+                                    persist(&nb_u);
+                                }
+                                redraw();
+                                return;
+                            }
+                        }
+                    }
+
                     let mut next_sel = if ev.shift_key() {
                         sel
                     } else if sel.contains(&hit.id) {
@@ -1748,10 +1842,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let _ = selected_ids.try_set(next_sel.clone());
 
+                    let mut move_ids = next_sel.clone();
+                    for el in &page.elements {
+                        if next_sel.contains(&el.id) && matches!(el.kind, ElementKind::Frame { .. }) {
+                            for child_id in frame_contained_element_ids(page, el) {
+                                move_ids.insert(child_id);
+                            }
+                        }
+                    }
+
                     let originals: Vec<(String, f64, f64)> = page
                         .elements
                         .iter()
-                        .filter(|e| next_sel.contains(&e.id) && !e.locked)
+                        .filter(|e| move_ids.contains(&e.id) && !e.locked)
                         .map(|e| (e.id.clone(), e.x, e.y))
                         .collect();
                     if !originals.is_empty() {
@@ -1780,7 +1883,8 @@ pub fn WhiteboardView() -> impl IntoView {
             push();
             let id = next_uid("el");
             let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-            let style = default_style.try_get_untracked().unwrap_or_default();
+            let min_z = page.elements.iter().map(|e| e.z_index).min().unwrap_or(0);
+            let mut style = default_style.try_get_untracked().unwrap_or_default();
             let is_pen = ptype == "pen";
             let init_p = resolve_brush_pressure(ev.pressure() as f64, 0.0, is_pen);
             let kind = match tool {
@@ -1800,6 +1904,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     points: vec![[0.0, 0.0]],
                     pressures: vec![init_p],
                 },
+                WhiteboardTool::StickyNote => {
+                    if style.fill_color == "transparent" {
+                        style.fill_color = "#fff3bf".to_string();
+                    }
+                    ElementKind::StickyNote {
+                        text: String::new(),
+                        font_size: 16.0,
+                        font_family: default_font_family.try_get_untracked().unwrap_or_default(),
+                        align: default_text_align.try_get_untracked().unwrap_or_default(),
+                    }
+                }
                 WhiteboardTool::Frame => {
                     let count = page
                         .elements
@@ -1809,6 +1924,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         + 1;
                     ElementKind::Frame {
                         label: format!("Frame {count}"),
+                        clip_content: true,
                     }
                 }
                 _ => return,
@@ -1824,6 +1940,11 @@ pub fn WhiteboardView() -> impl IntoView {
             } else {
                 wy
             };
+            let target_z = if tool == WhiteboardTool::Frame {
+                min_z - 1
+            } else {
+                max_z + 1
+            };
 
             let el = WhiteboardElement {
                 id: id.clone(),
@@ -1837,7 +1958,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 kind,
                 group_ids: Vec::new(),
                 locked: false,
-                z_index: max_z + 1,
+                z_index: target_z,
                 updated_at: ts,
             };
 
@@ -2140,7 +2261,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
                 }
-                DragAction::Lasso { mut points } => {
+                DragAction::Lasso {
+                    mut points,
+                    base_selection,
+                    ..
+                } => {
                     if let Some(nb) = notebook.try_get_untracked() {
                         if let Some(p) = nb.active_page() {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
@@ -2152,9 +2277,13 @@ pub fn WhiteboardView() -> impl IntoView {
                             {
                                 points.push([raw_wx, raw_wy]);
                             }
-                            let ids = elements_in_lasso(p, &points);
-                            let _ = selected_ids.try_set(ids);
-                            *drag_rc.borrow_mut() = DragAction::Lasso { points };
+                            let mut cands = elements_in_lasso(p, &points);
+                            expand_group_selection(p, &mut cands);
+                            *drag_rc.borrow_mut() = DragAction::Lasso {
+                                points,
+                                base_selection,
+                                candidates: cands,
+                            };
                             redraw();
                         }
                     }
@@ -2251,8 +2380,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     let convert_shape = curr_tool == WhiteboardTool::Pencil
                         && draw_to_shape.try_get_untracked().unwrap_or(true);
                     let mut updated_nb = None;
+                    let mut open_editor: Option<TextEditState> = None;
+                    let dark_now = is_dark.try_get_untracked().unwrap_or(false);
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
+                            let cam = p.camera.clone();
                             if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
                                 if convert_shape {
                                     if let ElementKind::Freehand { ref points, .. } = el.kind {
@@ -2268,10 +2400,84 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }
                                 normalize_element_bounds(el);
-                                if el.width.abs() < 4.0 && el.height.abs() < 4.0 {
-                                    if !matches!(el.kind, ElementKind::Freehand { .. }) {
-                                        el.width = 120.0;
-                                        el.height = 80.0;
+                                match &mut el.kind {
+                                    ElementKind::Text {
+                                        font_size,
+                                        font_family,
+                                        align,
+                                        wrap_width,
+                                        ..
+                                    } => {
+                                        if el.width >= 36.0 {
+                                            let w = el.width.max(80.0);
+                                            *wrap_width = Some(w);
+                                            el.width = w;
+                                            el.height = el.height.max(*font_size * 1.5);
+                                        } else {
+                                            *wrap_width = None;
+                                            el.width = 180.0;
+                                            el.height = *font_size * 1.4;
+                                        }
+                                        let (esx, esy) = world_to_screen(&cam, el.x, el.y);
+                                        open_editor = Some(TextEditState {
+                                            element_id: el.id.clone(),
+                                            text: String::new(),
+                                            screen_x: esx,
+                                            screen_y: esy,
+                                            width: (el.width * cam.zoom).max(160.0),
+                                            height: (el.height * cam.zoom).max(*font_size * 1.8 * cam.zoom),
+                                            font_size: *font_size * cam.zoom,
+                                            font_family: *font_family,
+                                            align: *align,
+                                            color: renderer::resolve_theme_stroke(
+                                                &el.style.stroke_color,
+                                                dark_now,
+                                            ),
+                                            wrap_width: wrap_width.map(|w| w * cam.zoom),
+                                        });
+                                    }
+                                    ElementKind::StickyNote {
+                                        font_size,
+                                        font_family,
+                                        align,
+                                        ..
+                                    } => {
+                                        if el.width < 80.0 && el.height < 80.0 {
+                                            el.width = 220.0;
+                                            el.height = 220.0;
+                                        } else {
+                                            el.width = el.width.max(140.0);
+                                            el.height = el.height.max(120.0);
+                                        }
+                                        let (esx, esy) =
+                                            world_to_screen(&cam, el.x + 16.0, el.y + 16.0);
+                                        open_editor = Some(TextEditState {
+                                            element_id: el.id.clone(),
+                                            text: String::new(),
+                                            screen_x: esx,
+                                            screen_y: esy,
+                                            width: ((el.width - 32.0) * cam.zoom).max(100.0),
+                                            height: ((el.height - 32.0) * cam.zoom).max(80.0),
+                                            font_size: *font_size * cam.zoom,
+                                            font_family: *font_family,
+                                            align: *align,
+                                            color: "#1e1e1e".to_string(),
+                                            wrap_width: Some(((el.width - 32.0) * cam.zoom).max(100.0)),
+                                        });
+                                    }
+                                    ElementKind::Frame { .. } => {
+                                        if el.width < 24.0 && el.height < 24.0 {
+                                            el.width = 320.0;
+                                            el.height = 240.0;
+                                        }
+                                    }
+                                    _ => {
+                                        if el.width.abs() < 4.0 && el.height.abs() < 4.0 {
+                                            if !matches!(el.kind, ElementKind::Freehand { .. }) {
+                                                el.width = 120.0;
+                                                el.height = 80.0;
+                                            }
+                                        }
                                     }
                                 }
                                 el.updated_at = now_ms();
@@ -2283,6 +2489,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                     if let Some(nb) = updated_nb {
                         persist(&nb);
+                    }
+                    if let Some(ed) = open_editor {
+                        let _ = editing_text.try_set(Some(ed));
                     }
                     let locked = tool_locked.try_get_untracked().unwrap_or(false);
                     if curr_tool == WhiteboardTool::Pencil {
@@ -2312,7 +2521,20 @@ pub fn WhiteboardView() -> impl IntoView {
                         persist(&nb);
                     }
                 }
-                DragAction::Marquee { .. } | DragAction::Lasso { .. } | DragAction::Laser => {
+                DragAction::Lasso {
+                    mut base_selection,
+                    candidates,
+                    ..
+                } => {
+                    base_selection.extend(candidates);
+                    let has_sel = !base_selection.is_empty();
+                    let _ = selected_ids.try_set(base_selection);
+                    if has_sel && !tool_locked.try_get_untracked().unwrap_or(false) {
+                        let _ = active_tool.try_set(WhiteboardTool::Select);
+                    }
+                    redraw();
+                }
+                DragAction::Marquee { .. } | DragAction::Laser => {
                     redraw();
                 }
                 _ => {}
@@ -2342,29 +2564,76 @@ pub fn WhiteboardView() -> impl IntoView {
         let (wx, wy) = screen_to_world(&page.camera, sx, sy);
         if let Some(hit) = hit_test_page(page, wx, wy) {
             if !hit.locked {
-                if let ElementKind::Text {
-                    text,
-                    font_size,
-                    font_family,
-                    align,
-                } = &hit.kind
-                {
-                    let (esx, esy) = world_to_screen(&page.camera, hit.x, hit.y);
-                    let _ = editing_text.try_set(Some(TextEditState {
-                        element_id: hit.id.clone(),
-                        text: text.clone(),
-                        screen_x: esx,
-                        screen_y: esy,
-                        width: (hit.width * page.camera.zoom).max(200.0),
-                        height: (hit.height * page.camera.zoom).max(40.0),
-                        font_size: font_size * page.camera.zoom,
-                        font_family: *font_family,
-                        align: *align,
-                        color: renderer::resolve_theme_stroke(
-                            &hit.style.stroke_color,
-                            is_dark.try_get_untracked().unwrap_or(false),
-                        ),
-                    }));
+                match &hit.kind {
+                    ElementKind::Text {
+                        text,
+                        font_size,
+                        font_family,
+                        align,
+                        wrap_width,
+                    } => {
+                        let (esx, esy) = world_to_screen(&page.camera, hit.x, hit.y);
+                        let _ = editing_text.try_set(Some(TextEditState {
+                            element_id: hit.id.clone(),
+                            text: text.clone(),
+                            screen_x: esx,
+                            screen_y: esy,
+                            width: (hit.width * page.camera.zoom).max(200.0),
+                            height: (hit.height * page.camera.zoom).max(40.0),
+                            font_size: font_size * page.camera.zoom,
+                            font_family: *font_family,
+                            align: *align,
+                            color: renderer::resolve_theme_stroke(
+                                &hit.style.stroke_color,
+                                is_dark.try_get_untracked().unwrap_or(false),
+                            ),
+                            wrap_width: wrap_width.map(|w| w * page.camera.zoom),
+                        }));
+                    }
+                    ElementKind::StickyNote {
+                        text,
+                        font_size,
+                        font_family,
+                        align,
+                    } => {
+                        let (esx, esy) =
+                            world_to_screen(&page.camera, hit.x + 16.0, hit.y + 16.0);
+                        let w_px = ((hit.width - 32.0) * page.camera.zoom).max(100.0);
+                        let _ = editing_text.try_set(Some(TextEditState {
+                            element_id: hit.id.clone(),
+                            text: text.clone(),
+                            screen_x: esx,
+                            screen_y: esy,
+                            width: w_px,
+                            height: ((hit.height - 32.0) * page.camera.zoom).max(80.0),
+                            font_size: font_size * page.camera.zoom,
+                            font_family: *font_family,
+                            align: *align,
+                            color: "#1e1e1e".to_string(),
+                            wrap_width: Some(w_px),
+                        }));
+                    }
+                    ElementKind::Frame { label, .. } => {
+                        let (esx, esy) = world_to_screen(&page.camera, hit.x + 4.0, hit.y - 24.0);
+                        let _ = editing_text.try_set(Some(TextEditState {
+                            element_id: hit.id.clone(),
+                            text: label.clone(),
+                            screen_x: esx,
+                            screen_y: esy,
+                            width: 180.0,
+                            height: 24.0,
+                            font_size: 13.0,
+                            font_family: FontFamily::Sans,
+                            align: TextAlign::Left,
+                            color: if is_dark.try_get_untracked().unwrap_or(false) {
+                                "#e2e8f0".to_string()
+                            } else {
+                                "#0f172a".to_string()
+                            },
+                            wrap_width: None,
+                        }));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2813,8 +3082,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             class="wb-text-editor"
                             style:left=format!("{}px", ed.screen_x)
                             style:top=format!("{}px", ed.screen_y)
+                            style:width=ed.wrap_width.map(|w| format!("{w}px")).unwrap_or_default()
                             style:min-width=format!("{}px", ed.width)
                             style:min-height=format!("{}px", ed.height)
+                            style:white-space=if ed.wrap_width.is_some() { "pre-wrap" } else { "pre" }
                             style:font-size=format!("{}px", ed.font_size)
                             style:font-family=ed.font_family.css_stack()
                             style:color=ed.color
@@ -2925,6 +3196,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let more_active = matches!(
                                                 active_tool.get(),
                                                 WhiteboardTool::Frame
+                                                    | WhiteboardTool::StickyNote
                                                     | WhiteboardTool::Laser
                                                     | WhiteboardTool::Lasso
                                                     | WhiteboardTool::BucketFill
@@ -2935,10 +3207,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 "wb-dock-btn"
                                             }
                                         }
-                                        title="More tools (Frame, Laser, Lasso, Fill)"
+                                        title="More tools (Frame, Sticky note, Laser, Lasso, Fill)"
                                         aria-label="More tools"
                                         on:click=move |_| {
                                             let _ = show_menu.try_set(false);
+                                            let _ = show_zoom_menu.try_set(false);
                                             let _ = show_more_tools.try_update(|v| *v = !*v);
                                         }
                                     >
@@ -2959,6 +3232,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 <Icon kind=IconKind::Frame size=14 />
                                                 <span>"Frame tool"</span>
                                                 <span class="wb-menu-kbd">"F"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::StickyNote { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = active_tool.try_set(WhiteboardTool::StickyNote);
+                                                    let _ = show_more_tools.try_set(false);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::FileText size=14 />
+                                                <span>"Sticky note"</span>
+                                                <span class="wb-menu-kbd">"N"</span>
                                             </button>
                                             <button
                                                 type="button"
@@ -3041,6 +3326,18 @@ pub fn WhiteboardView() -> impl IntoView {
 
                     (!nb.zen_mode).then(|| view! {
                         <div class="wb-top-right">
+                            <button
+                                type="button"
+                                class=move || if pen_mode.get() { "wb-pill-btn active" } else { "wb-pill-btn" }
+                                title="Pen Mode: stylus draws while finger touch pans"
+                                aria-label="Toggle Pen Mode"
+                                on:click=move |_| {
+                                    let _ = pen_mode.try_update(|v| *v = !*v);
+                                }
+                            >
+                                <Icon kind=IconKind::Pencil size=13 />
+                                <span class="wb-pill-label">"Pen"</span>
+                            </button>
                             <div class="wb-menu-wrap">
                                 <button
                                     type="button"
@@ -3048,6 +3345,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     title="Canvas settings, Grid, & Export"
                                     on:click=move |_| {
                                         let _ = show_more_tools.try_set(false);
+                                        let _ = show_zoom_menu.try_set(false);
                                         let _ = show_menu.try_update(|v| *v = !*v);
                                     }
                                 >
@@ -3374,6 +3672,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     let upd_fs = update_selected_elements.clone();
                     let upd_ff = update_selected_elements.clone();
                     let upd_align = update_selected_elements.clone();
+                    let upd_wrap = update_selected_elements.clone();
+                    let p_pdf_nav = persist_notebook.clone();
+                    let p_pdf_ext = persist_notebook.clone();
+                    let p_pdf_ext_all = persist_notebook.clone();
+                    let push_pdf = push_history;
                     let z_ord = adjust_z_order.clone();
                     let al_sel = align_selected.clone();
                     let grp = toggle_group.clone();
@@ -3633,8 +3936,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 on:click=move |_| {
                                                     let _ = default_font_size.try_set(fs);
                                                     u(Rc::new(move |el| {
-                                                        if let ElementKind::Text { font_size, .. } = &mut el.kind {
-                                                            *font_size = fs;
+                                                        match &mut el.kind {
+                                                            ElementKind::Text { font_size, .. }
+                                                            | ElementKind::StickyNote { font_size, .. } => {
+                                                                *font_size = fs;
+                                                            }
+                                                            _ => {}
                                                         }
                                                     }));
                                                 }
@@ -3652,8 +3959,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 on:click=move |_| {
                                                     let _ = default_font_family.try_set(ff);
                                                     u(Rc::new(move |el| {
-                                                        if let ElementKind::Text { font_family, .. } = &mut el.kind {
-                                                            *font_family = ff;
+                                                        match &mut el.kind {
+                                                            ElementKind::Text { font_family, .. }
+                                                            | ElementKind::StickyNote { font_family, .. } => {
+                                                                *font_family = ff;
+                                                            }
+                                                            _ => {}
                                                         }
                                                     }));
                                                 }
@@ -3671,8 +3982,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 on:click=move |_| {
                                                     let _ = default_text_align.try_set(al);
                                                     u(Rc::new(move |el| {
-                                                        if let ElementKind::Text { align, .. } = &mut el.kind {
-                                                            *align = al;
+                                                        match &mut el.kind {
+                                                            ElementKind::Text { align, .. }
+                                                            | ElementKind::StickyNote { align, .. } => {
+                                                                *align = al;
+                                                            }
+                                                            _ => {}
                                                         }
                                                     }));
                                                 }
@@ -3680,7 +3995,287 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }).collect_view()}
                                 </div>
+                                {move || {
+                                    let sel = selected_ids.get();
+                                    let nb_now = notebook.get();
+                                    let text_wrap_state = nb_now.active_page().and_then(|p| {
+                                        p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
+                                            if let ElementKind::Text { wrap_width, .. } = &e.kind {
+                                                Some(wrap_width.is_some())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    });
+                                    let u_wrap = upd_wrap.clone();
+                                    text_wrap_state.map(|is_wrapped| {
+                                        let u1 = u_wrap.clone();
+                                        let u2 = u_wrap;
+                                        view! {
+                                            <div class="wb-seg wb-seg-2" style="margin-top: 6px;">
+                                                <button
+                                                    type="button"
+                                                    class=if is_wrapped { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                    title="Wrap text to box width"
+                                                    on:click=move |_| {
+                                                        u1(Rc::new(|el| {
+                                                            let cur_w = el.width.max(180.0);
+                                                            if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
+                                                                *wrap_width = Some(cur_w);
+                                                                let lines = wrap_text_lines(text, cur_w, *font_size);
+                                                                el.width = cur_w;
+                                                                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.32).max(28.0);
+                                                            }
+                                                        }));
+                                                    }
+                                                >"Wrap"</button>
+                                                <button
+                                                    type="button"
+                                                    class=if !is_wrapped { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                    title="Single-line / auto-width text"
+                                                    on:click=move |_| {
+                                                        u2(Rc::new(|el| {
+                                                            if let ElementKind::Text { text, font_size, wrap_width, .. } = &mut el.kind {
+                                                                *wrap_width = None;
+                                                                let lines: Vec<&str> = text.split('\n').collect();
+                                                                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
+                                                                el.width = ((max_chars as f64) * (*font_size) * 0.62).max(60.0);
+                                                                el.height = ((lines.len().max(1) as f64) * (*font_size) * 1.35).max(28.0);
+                                                            }
+                                                        }));
+                                                    }
+                                                >"Single-line"</button>
+                                            </div>
+                                        }
+                                    })
+                                }}
                             </div>
+
+                            // Interactive Multi-Page PDF Container Controls
+                            {move || {
+                                let sel = selected_ids.get();
+                                let nb_now = notebook.get();
+                                let pdf_info = nb_now.active_page().and_then(|p| {
+                                    p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
+                                        if let ElementKind::PdfDocument { pages, current_page, .. } = &e.kind {
+                                            Some((e.id.clone(), *current_page, pages.len()))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                                let p_nav = p_pdf_nav.clone();
+                                let p_ext = p_pdf_ext.clone();
+                                let p_ext_all = p_pdf_ext_all.clone();
+                                pdf_info.map(|(pdf_id, cur_pg, total_pgs)| {
+                                    let id_prev = pdf_id.clone();
+                                    let id_next = pdf_id.clone();
+                                    let id_ext = pdf_id.clone();
+                                    let id_all = pdf_id;
+                                    let p_nav1 = p_nav.clone();
+                                    let p_nav2 = p_nav;
+                                    view! {
+                                        <div class="wb-prop-divider" />
+                                        <div class="wb-prop-group">
+                                            <span class="wb-prop-label">{format!("PDF Page {} / {}", cur_pg + 1, total_pgs.max(1))}</span>
+                                            <div class="wb-seg wb-seg-2">
+                                                <button
+                                                    type="button"
+                                                    class="wb-seg-btn"
+                                                    disabled=move || cur_pg == 0
+                                                    on:click=move |_| {
+                                                        let mut out = None;
+                                                        let mut preload_url = None;
+                                                        let _ = notebook.try_update(|nb_m| {
+                                                            if let Some(p) = nb_m.active_page_mut() {
+                                                                if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_prev) {
+                                                                    if let ElementKind::PdfDocument { pages, current_page, .. } = &mut el.kind {
+                                                                        if *current_page > 0 {
+                                                                            *current_page -= 1;
+                                                                            preload_url = pages.get(*current_page).cloned();
+                                                                            el.updated_at = now_ms();
+                                                                        }
+                                                                    }
+                                                                }
+                                                                out = Some(nb_m.clone());
+                                                            }
+                                                        });
+                                                        if let Some(u) = preload_url {
+                                                            preload_whiteboard_image(&u, move || {
+                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        }
+                                                        if let Some(saved) = out {
+                                                            p_nav1(&saved);
+                                                        }
+                                                    }
+                                                >"Prev"</button>
+                                                <button
+                                                    type="button"
+                                                    class="wb-seg-btn"
+                                                    disabled=move || cur_pg + 1 >= total_pgs
+                                                    on:click=move |_| {
+                                                        let mut out = None;
+                                                        let mut preload_url = None;
+                                                        let _ = notebook.try_update(|nb_m| {
+                                                            if let Some(p) = nb_m.active_page_mut() {
+                                                                if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_next) {
+                                                                    if let ElementKind::PdfDocument { pages, current_page, .. } = &mut el.kind {
+                                                                        if *current_page + 1 < pages.len() {
+                                                                            *current_page += 1;
+                                                                            preload_url = pages.get(*current_page).cloned();
+                                                                            el.updated_at = now_ms();
+                                                                        }
+                                                                    }
+                                                                }
+                                                                out = Some(nb_m.clone());
+                                                            }
+                                                        });
+                                                        if let Some(u) = preload_url {
+                                                            preload_whiteboard_image(&u, move || {
+                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        }
+                                                        if let Some(saved) = out {
+                                                            p_nav2(&saved);
+                                                        }
+                                                    }
+                                                >"Next"</button>
+                                            </div>
+                                            <div class="wb-seg wb-seg-2" style="margin-top: 6px;">
+                                                <button
+                                                    type="button"
+                                                    class="wb-seg-btn"
+                                                    title="Extract current page as standalone image"
+                                                    on:click=move |_| {
+                                                        push_pdf();
+                                                        let mut out = None;
+                                                        let mut new_id = None;
+                                                        let _ = notebook.try_update(|nb_m| {
+                                                            if let Some(p) = nb_m.active_page_mut() {
+                                                                let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                                let extracted = p.elements.iter().find(|e| e.id == id_ext).and_then(|src| {
+                                                                    if let ElementKind::PdfDocument { pages, current_page, natural_width, natural_height, .. } = &src.kind {
+                                                                        pages.get(*current_page).map(|url| {
+                                                                            let ts = now_ms();
+                                                                            let eid = next_uid("pdfpg");
+                                                                            WhiteboardElement {
+                                                                                id: eid,
+                                                                                x: src.x + src.width + 28.0,
+                                                                                y: src.y,
+                                                                                width: src.width,
+                                                                                height: (src.height - 30.0).max(160.0),
+                                                                                angle: 0.0,
+                                                                                seed: (ts as u32).max(1),
+                                                                                style: ElementStyle::default(),
+                                                                                kind: ElementKind::Image {
+                                                                                    data_url: url.clone(),
+                                                                                    natural_width: *natural_width,
+                                                                                    natural_height: *natural_height,
+                                                                                },
+                                                                                group_ids: Vec::new(),
+                                                                                locked: false,
+                                                                                z_index: max_z + 1,
+                                                                                updated_at: ts,
+                                                                            }
+                                                                        })
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                });
+                                                                if let Some(img_el) = extracted {
+                                                                    new_id = Some(img_el.id.clone());
+                                                                    p.elements.push(img_el);
+                                                                    p.updated_at = now_ms();
+                                                                    nb_m.updated_at = p.updated_at;
+                                                                    out = Some(nb_m.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                        if let Some(nid) = new_id {
+                                                            let mut s = HashSet::new();
+                                                            s.insert(nid);
+                                                            let _ = selected_ids.try_set(s);
+                                                            toast.success("Extracted current PDF page.");
+                                                        }
+                                                        if let Some(saved) = out {
+                                                            p_ext(&saved);
+                                                        }
+                                                    }
+                                                >"Extract page"</button>
+                                                <button
+                                                    type="button"
+                                                    class="wb-seg-btn"
+                                                    title="Extract all pages onto canvas in a grid"
+                                                    on:click=move |_| {
+                                                        push_pdf();
+                                                        let mut out = None;
+                                                        let mut extracted_count = 0usize;
+                                                        let mut urls_to_preload = Vec::new();
+                                                        let _ = notebook.try_update(|nb_m| {
+                                                            if let Some(p) = nb_m.active_page_mut() {
+                                                                let mut max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                                                let clones: Vec<WhiteboardElement> = p.elements.iter().find(|e| e.id == id_all).map(|src| {
+                                                                    if let ElementKind::PdfDocument { pages, natural_width, natural_height, .. } = &src.kind {
+                                                                        let ts = now_ms();
+                                                                        let pw = src.width.min(300.0);
+                                                                        let ph = (src.height - 30.0).clamp(160.0, 390.0);
+                                                                        pages.iter().enumerate().map(|(i, url)| {
+                                                                            max_z += 1;
+                                                                            urls_to_preload.push(url.clone());
+                                                                            let col = (i % 3) as f64;
+                                                                            let row = (i / 3) as f64;
+                                                                            WhiteboardElement {
+                                                                                id: next_uid("pdfpg"),
+                                                                                x: src.x + src.width + 32.0 + col * (pw + 24.0),
+                                                                                y: src.y + row * (ph + 24.0),
+                                                                                width: pw,
+                                                                                height: ph,
+                                                                                angle: 0.0,
+                                                                                seed: (ts as u32).wrapping_add(i as u32).max(1),
+                                                                                style: ElementStyle::default(),
+                                                                                kind: ElementKind::Image {
+                                                                                    data_url: url.clone(),
+                                                                                    natural_width: *natural_width,
+                                                                                    natural_height: *natural_height,
+                                                                                },
+                                                                                group_ids: Vec::new(),
+                                                                                locked: false,
+                                                                                z_index: max_z,
+                                                                                updated_at: ts,
+                                                                            }
+                                                                        }).collect()
+                                                                    } else {
+                                                                        Vec::new()
+                                                                    }
+                                                                }).unwrap_or_default();
+                                                                extracted_count = clones.len();
+                                                                if !clones.is_empty() {
+                                                                    p.elements.extend(clones);
+                                                                    p.updated_at = now_ms();
+                                                                    nb_m.updated_at = p.updated_at;
+                                                                    out = Some(nb_m.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                        for u in &urls_to_preload {
+                                                            preload_whiteboard_image(u, move || {
+                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            });
+                                                        }
+                                                        if extracted_count > 0 {
+                                                            toast.success(format!("Extracted {extracted_count} PDF pages."));
+                                                        }
+                                                        if let Some(saved) = out {
+                                                            p_ext_all(&saved);
+                                                        }
+                                                    }
+                                                >"Extract all"</button>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }}
 
                             // Opacity
                             <div class="wb-prop-group">
@@ -3762,13 +4357,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 })}
 
-                // Bottom-Left Zoom & Undo/Redo Controls
+                // Bottom-Left Compact Zoom Bar (with Zoom Menu) & Undo/Redo Controls
                 <div class="wb-bottom-left">
-                    <div class="wb-pill-group">
+                    <div class="wb-pill-group" style="position: relative;">
                         <button
                             type="button"
                             class="wb-ctrl-btn"
                             title="Zoom out"
+                            aria-label="Zoom out"
                             on:click=move |_| {
                                 let _ = notebook.try_update(|nb| {
                                     if let Some(p) = nb.active_page_mut() {
@@ -3776,25 +4372,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 });
                             }
-                        ><Icon kind=IconKind::ZoomOut size=14 /></button>
+                        ><Icon kind=IconKind::Minus size=14 /></button>
                         <button
                             type="button"
                             class="wb-ctrl-btn wb-zoom-val"
-                            title="Reset zoom (Ctrl+0)"
+                            title="Zoom options"
+                            aria-label="Zoom options"
                             on:click=move |_| {
-                                let _ = notebook.try_update(|nb| {
-                                    if let Some(p) = nb.active_page_mut() {
-                                        p.camera.zoom = 1.0;
-                                        p.camera.x = 0.0;
-                                        p.camera.y = 0.0;
-                                    }
-                                });
+                                let _ = show_menu.try_set(false);
+                                let _ = show_more_tools.try_set(false);
+                                let _ = show_zoom_menu.try_update(|v| *v = !*v);
                             }
                         >{move || format!("{}%", zoom_pct.get())}</button>
                         <button
                             type="button"
                             class="wb-ctrl-btn"
                             title="Zoom in"
+                            aria-label="Zoom in"
                             on:click=move |_| {
                                 let _ = notebook.try_update(|nb| {
                                     if let Some(p) = nb.active_page_mut() {
@@ -3802,23 +4396,109 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 });
                             }
-                        ><Icon kind=IconKind::ZoomIn size=14 /></button>
-                        <button
-                            type="button"
-                            class="wb-ctrl-btn"
-                            title="Fit to content"
-                            on:click=move |_| {
-                                let Some(stage) = stage_ref.get_untracked() else {
-                                    return;
-                                };
-                                let r = stage.get_bounding_client_rect();
-                                let _ = notebook.try_update(|nb| {
-                                    if let Some(p) = nb.active_page_mut() {
-                                        p.camera = fit_camera_to_page(p, r.width(), r.height());
+                        ><Icon kind=IconKind::Plus size=14 /></button>
+
+                        {move || show_zoom_menu.get().then(|| view! {
+                            <div
+                                class="wb-menu"
+                                style="bottom: calc(100% + 8px); top: auto; left: 0; right: auto; min-width: 185px;"
+                                role="menu"
+                                aria-label="Zoom actions"
+                            >
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        let _ = show_zoom_menu.try_set(false);
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                p.camera.zoom = (p.camera.zoom * 1.2).clamp(0.1, 6.0);
+                                            }
+                                        });
                                     }
-                                });
-                            }
-                        ><Icon kind=IconKind::Maximize2 size=14 /></button>
+                                >
+                                    <Icon kind=IconKind::ZoomIn size=14 />
+                                    <span>"Zoom in"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        let _ = show_zoom_menu.try_set(false);
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                p.camera.zoom = (p.camera.zoom / 1.2).clamp(0.1, 6.0);
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon kind=IconKind::ZoomOut size=14 />
+                                    <span>"Zoom out"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        let _ = show_zoom_menu.try_set(false);
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                p.camera.zoom = 1.0;
+                                                p.camera.x = 0.0;
+                                                p.camera.y = 0.0;
+                                            }
+                                        });
+                                    }
+                                >
+                                    <span>"Reset to 100%"</span>
+                                    <span class="wb-menu-kbd">"Ctrl+0"</span>
+                                </button>
+                                <div class="wb-menu-sep" />
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        let _ = show_zoom_menu.try_set(false);
+                                        let Some(stage) = stage_ref.get_untracked() else {
+                                            return;
+                                        };
+                                        let r = stage.get_bounding_client_rect();
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                p.camera = fit_camera_to_page(p, r.width(), r.height());
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon kind=IconKind::Maximize2 size=14 />
+                                    <span>"Zoom to fit"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    disabled=move || selected_ids.get().is_empty()
+                                    on:click=move |_| {
+                                        let _ = show_zoom_menu.try_set(false);
+                                        let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                        if sel.is_empty() {
+                                            return;
+                                        }
+                                        let Some(stage) = stage_ref.get_untracked() else {
+                                            return;
+                                        };
+                                        let r = stage.get_bounding_client_rect();
+                                        let _ = notebook.try_update(|nb| {
+                                            if let Some(p) = nb.active_page_mut() {
+                                                if let Some(b) = selection_bounds(&p.elements, &sel) {
+                                                    p.camera = fit_camera_to_bounds(b, r.width(), r.height());
+                                                }
+                                            }
+                                        });
+                                    }
+                                >
+                                    <span>"Zoom to selection"</span>
+                                </button>
+                            </div>
+                        })}
                     </div>
 
                     <div class="wb-pill-group">
@@ -3882,17 +4562,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }.into_any()
                                     } else {
                                         view! {
-                                            <button
-                                                type="button"
-                                                class="wb-pill-btn"
-                                                title="Show canvas minimap"
-                                                on:click=move |_| {
-                                                    let _ = minimap_open.try_set(true);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Maximize2 size=13 />
-                                                <span>"Minimap"</span>
-                                            </button>
+                                            <div class="wb-pill-group">
+                                                <button
+                                                    type="button"
+                                                    class="wb-ctrl-btn"
+                                                    title="Show canvas minimap"
+                                                    aria-label="Show canvas minimap"
+                                                    on:click=move |_| {
+                                                        let _ = minimap_open.try_set(true);
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::Maximize2 size=14 />
+                                                </button>
+                                            </div>
                                         }.into_any()
                                     }}
                                 }
