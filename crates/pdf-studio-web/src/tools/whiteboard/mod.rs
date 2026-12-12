@@ -719,9 +719,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         .unwrap_or(1.0);
 
                     let _ = notebook.try_with_untracked(|nb| {
-                        let Some(page) = nb.active_page() else {
-                            return;
-                        };
+                        let blank_page = WhiteboardPage::new_draft(
+                            "__blank__".to_string(),
+                            String::new(),
+                            0,
+                        );
+                        let page = nb.active_page().unwrap_or(&blank_page);
                         let sel = selected_ids.try_get_untracked().unwrap_or_default();
                         let dark = is_dark.try_get_untracked().unwrap_or(false);
                         let edit_id = editing_text
@@ -2196,24 +2199,49 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             }
 
-            let Some(nb) = notebook.try_get_untracked() else {
-                return;
-            };
-            let Some(page) = nb.active_page() else {
-                return;
-            };
-            let (raw_wx, raw_wy) = screen_to_world(&page.camera, sx, sy);
-            let wx = snap_coord(raw_wx, page.snap_to_grid, page.grid_size);
-            let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
-
             let tool = active_tool.try_get_untracked().unwrap_or_default();
             let pen_active = pen_mode.try_get_untracked().unwrap_or(false);
+            let Some(mut nb) = notebook.try_get_untracked() else {
+                return;
+            };
             let is_pan = nb.view_mode
                 || tool == WhiteboardTool::Hand
                 || (pen_active && ptype == "touch")
                 || ev.button() == 1
                 || ev.button() == 2
                 || space_down.try_get_untracked().unwrap_or(false);
+            if nb.active_page().is_none() {
+                let creates_content = !is_pan
+                    && matches!(
+                        tool,
+                        WhiteboardTool::Rectangle
+                            | WhiteboardTool::Diamond
+                            | WhiteboardTool::Ellipse
+                            | WhiteboardTool::Arrow
+                            | WhiteboardTool::Line
+                            | WhiteboardTool::Pencil
+                            | WhiteboardTool::Text
+                            | WhiteboardTool::Image
+                            | WhiteboardTool::Frame
+                            | WhiteboardTool::StickyNote
+                    );
+                if !creates_content {
+                    return;
+                }
+                let _ = notebook.try_update(|nb_mut| {
+                    nb_mut.ensure_active_page_mut(ts);
+                });
+                let Some(fresh_nb) = notebook.try_get_untracked() else {
+                    return;
+                };
+                nb = fresh_nb;
+            }
+            let Some(page) = nb.active_page() else {
+                return;
+            };
+            let (raw_wx, raw_wy) = screen_to_world(&page.camera, sx, sy);
+            let wx = snap_coord(raw_wx, page.snap_to_grid, page.grid_size);
+            let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
 
             if is_pan {
                 *drag_rc.borrow_mut() = DragAction::Pan {
