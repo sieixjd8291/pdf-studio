@@ -3860,7 +3860,8 @@ pub fn WhiteboardView() -> impl IntoView {
             match action {
                 DragAction::Freehand { .. } => {
                     is_drawing_freehand.set_value(false);
-                    if let Some(active) = active_fh_rc.borrow_mut().take() {
+                    let taken_active = active_fh_rc.borrow_mut().take();
+                    if let Some(active) = taken_active {
                         push();
                         let convert_shape = draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
