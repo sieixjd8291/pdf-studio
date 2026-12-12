@@ -14,7 +14,46 @@ use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
 thread_local! {
-    static IMAGE_CACHE: RefCell<HashMap<String, HtmlImageElement>> = RefCell::new(HashMap::new());
+    static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
+}
+
+/// Fast O(1) cache key for large data URLs (avoids hashing megabytes of base64 every frame).
+fn image_cache_key(data_url: &str) -> (u64, usize) {
+    let bytes = data_url.as_bytes();
+    let len = bytes.len();
+    let mut h: u64 = 0xcbf29ce484222325 ^ (len as u64);
+    let sample = |h: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    if len <= 192 {
+        sample(&mut h, bytes);
+    } else {
+        sample(&mut h, &bytes[..64]);
+        let mid = len / 2;
+        sample(&mut h, &bytes[mid.saturating_sub(32)..(mid + 32).min(len)]);
+        sample(&mut h, &bytes[len - 64..]);
+    }
+    (h, len)
+}
+
+fn get_or_load_cached_image(data_url: &str) -> Option<HtmlImageElement> {
+    let key = image_cache_key(data_url);
+    IMAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(img) = map.get(&key) {
+            return Some(img.clone());
+        }
+        if let Ok(img) = HtmlImageElement::new() {
+            img.set_src(data_url);
+            map.insert(key, img.clone());
+            Some(img)
+        } else {
+            None
+        }
+    })
 }
 
 struct Rng(u32);
@@ -117,11 +156,30 @@ pub fn render_page_to_canvas(
     let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
     ordered.sort_by_key(|e| e.z_index);
 
+    // Viewport culling in world coordinates so thousands of PDFs/elements stay 60fps
+    let z = page.camera.zoom.max(0.05);
+    let margin = 120.0 / z;
+    let vis_x1 = -page.camera.x / z - margin;
+    let vis_y1 = -page.camera.y / z - margin;
+    let vis_x2 = (css_w - page.camera.x) / z + margin;
+    let vis_y2 = (css_h - page.camera.y) / z + margin;
+
     for el in &ordered {
-        if overlay.editing_text_id == Some(el.id.as_str()) {
+        let is_editing = overlay.editing_text_id == Some(el.id.as_str());
+        if is_editing && matches!(el.kind, ElementKind::Text { .. }) {
             continue;
         }
-        draw_element(&ctx, el, overlay.is_dark, overlay.on_image_loaded.as_deref());
+        let (ex1, ey1, ex2, ey2) = rotated_aabb(el);
+        if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
+            continue;
+        }
+        draw_element(
+            &ctx,
+            el,
+            overlay.is_dark,
+            overlay.on_image_loaded.as_deref(),
+            is_editing,
+        );
     }
 
     // Selection chrome
@@ -404,8 +462,15 @@ pub fn render_page_for_export(
         (x1 - padding, y1 - padding, x2 + padding, y2 + padding)
     };
 
-    let w = ((max_x - min_x).max(200.0) * scale).round().min(4096.0) as u32;
-    let h = ((max_y - min_y).max(200.0) * scale).round().min(4096.0) as u32;
+    let content_w = (max_x - min_x).max(200.0);
+    let content_h = (max_y - min_y).max(200.0);
+    let max_dim = 6144.0_f64;
+    let eff_scale = scale
+        .min(max_dim / content_w)
+        .min(max_dim / content_h)
+        .max(0.25);
+    let w = (content_w * eff_scale).round().clamp(1.0, max_dim) as u32;
+    let h = (content_h * eff_scale).round().clamp(1.0, max_dim) as u32;
     canvas.set_width(w);
     canvas.set_height(h);
 
@@ -423,13 +488,13 @@ pub fn render_page_for_export(
             ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
 
             ctx.save();
-            let _ = ctx.scale(scale, scale);
+            let _ = ctx.scale(eff_scale, eff_scale);
             let _ = ctx.translate(-min_x, -min_y);
 
             let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
             ordered.sort_by_key(|e| e.z_index);
             for el in ordered {
-                draw_element(&ctx, el, is_dark, None);
+                draw_element(&ctx, el, is_dark, None, false);
             }
             ctx.restore();
         }
@@ -491,6 +556,7 @@ fn draw_element(
     el: &WhiteboardElement,
     is_dark: bool,
     on_image_loaded: Option<&(dyn Fn() + 'static)>,
+    hide_text: bool,
 ) {
     ctx.save();
     ctx.set_global_alpha(el.style.opacity.clamp(0.05, 1.0));
@@ -797,64 +863,51 @@ fn draw_element(
             ctx.stroke();
             ctx.restore();
 
-            // Wrapped note body text (always dark ink on pastel sticky note)
-            let pad = 16.0;
-            let fs = font_size.max(11.0);
-            let ink = if el.style.stroke_color == "#1e1e1e" {
-                "#1e1e1e"
-            } else {
-                stroke.as_str()
-            };
-            ctx.save();
-            ctx.begin_path();
-            ctx.rect(x1 + 4.0, y1 + 4.0, (w - 8.0).max(1.0), (h - 8.0).max(1.0));
-            ctx.clip();
-            ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
-            ctx.set_fill_style_str(ink);
-            ctx.set_text_baseline("top");
-            let align_str = match align {
-                TextAlign::Left => "left",
-                TextAlign::Center => "center",
-                TextAlign::Right => "right",
-            };
-            ctx.set_text_align(align_str);
-            let tx = match align {
-                TextAlign::Left => x1 + pad,
-                TextAlign::Center => x1 + w * 0.5,
-                TextAlign::Right => x2 - pad,
-            };
-            let display_text = if text.is_empty() { "Double-click to write..." } else { text.as_str() };
-            if text.is_empty() {
-                ctx.set_global_alpha(0.45);
+            // Wrapped note body text (always dark ink on pastel sticky note; hidden only while inline textarea is open)
+            if !hide_text {
+                let pad = 16.0;
+                let fs = font_size.max(11.0);
+                let ink = if el.style.stroke_color == "#1e1e1e" {
+                    "#1e1e1e"
+                } else {
+                    stroke.as_str()
+                };
+                ctx.save();
+                ctx.begin_path();
+                ctx.rect(x1 + 4.0, y1 + 4.0, (w - 8.0).max(1.0), (h - 8.0).max(1.0));
+                ctx.clip();
+                ctx.set_font(&format!("{fs}px {}", font_family.css_stack()));
+                ctx.set_fill_style_str(ink);
+                ctx.set_text_baseline("top");
+                let align_str = match align {
+                    TextAlign::Left => "left",
+                    TextAlign::Center => "center",
+                    TextAlign::Right => "right",
+                };
+                ctx.set_text_align(align_str);
+                let tx = match align {
+                    TextAlign::Left => x1 + pad,
+                    TextAlign::Center => x1 + w * 0.5,
+                    TextAlign::Right => x2 - pad,
+                };
+                let display_text = if text.is_empty() { "Double-click to write..." } else { text.as_str() };
+                if text.is_empty() {
+                    ctx.set_global_alpha(0.45);
+                }
+                let lines = super::geometry::wrap_text_lines(display_text, (w - pad * 2.0).max(40.0), fs);
+                let line_h = fs * 1.35;
+                for (idx, line) in lines.iter().enumerate() {
+                    let _ = ctx.fill_text(line, tx, y1 + pad + (idx as f64) * line_h);
+                }
+                ctx.restore();
             }
-            let lines = super::geometry::wrap_text_lines(display_text, (w - pad * 2.0).max(40.0), fs);
-            let line_h = fs * 1.35;
-            for (idx, line) in lines.iter().enumerate() {
-                let _ = ctx.fill_text(line, tx, y1 + pad + (idx as f64) * line_h);
-            }
-            ctx.restore();
         }
         ElementKind::Image { data_url, .. } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(1.0);
             let h = (y2 - y1).max(1.0);
-            let cached = IMAGE_CACHE.with(|cache| {
-                let mut map = cache.borrow_mut();
-                if let Some(img) = map.get(data_url) {
-                    return Some(img.clone());
-                }
-                if let Ok(img) = HtmlImageElement::new() {
-                    if let Some(cb_ref) = on_image_loaded {
-                        let _ = cb_ref;
-                    }
-                    img.set_src(data_url);
-                    map.insert(data_url.clone(), img.clone());
-                    Some(img)
-                } else {
-                    None
-                }
-            });
-            if let Some(img) = cached {
+            let _ = on_image_loaded;
+            if let Some(img) = get_or_load_cached_image(data_url) {
                 if img.complete() && img.natural_width() > 0 {
                     let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
                 } else {
@@ -875,15 +928,15 @@ fn draw_element(
             let h = (y2 - y1).max(220.0);
             let header_h = 30.0_f64.min(h * 0.2);
 
-            // Container card + shadow
+            // Fast offset card shadow (avoids expensive Canvas2D shadowBlur on large PDFs)
             ctx.save();
-            ctx.set_shadow_color(if is_dark {
-                "rgba(0,0,0,0.45)"
+            trace_rounded_rect(ctx, x1 + 2.0, y1 + 4.0, w, h, 8.0);
+            ctx.set_fill_style_str(if is_dark {
+                "rgba(0,0,0,0.38)"
             } else {
-                "rgba(15,23,42,0.14)"
+                "rgba(15,23,42,0.10)"
             });
-            ctx.set_shadow_blur(14.0);
-            ctx.set_shadow_offset_y(4.0);
+            ctx.fill();
             trace_rounded_rect(ctx, x1, y1, w, h, 8.0);
             ctx.set_fill_style_str(if is_dark { "#18181b" } else { "#ffffff" });
             ctx.fill();
@@ -921,20 +974,7 @@ fn draw_element(
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
             if let Some(url) = pages.get(cur) {
-                let cached = IMAGE_CACHE.with(|cache| {
-                    let mut map = cache.borrow_mut();
-                    if let Some(img) = map.get(url) {
-                        return Some(img.clone());
-                    }
-                    if let Ok(img) = HtmlImageElement::new() {
-                        img.set_src(url);
-                        map.insert(url.clone(), img.clone());
-                        Some(img)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(img) = cached {
+                if let Some(img) = get_or_load_cached_image(url) {
                     if img.complete() && img.natural_width() > 0 {
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, x1, body_y, w, body_h,
@@ -1065,10 +1105,11 @@ fn draw_element(
 
 /// Preloads a data URL image into the thread-local cache and invokes `on_ready` when decoded.
 pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
+    let key = image_cache_key(data_url);
     let already_ready = IMAGE_CACHE.with(|cache| {
         cache
             .borrow()
-            .get(data_url)
+            .get(&key)
             .map(|img| img.complete() && img.natural_width() > 0)
             .unwrap_or(false)
     });
@@ -1084,9 +1125,226 @@ pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
         cb.forget();
         img.set_src(data_url);
         IMAGE_CACHE.with(|cache| {
-            cache.borrow_mut().insert(data_url.to_string(), img);
+            cache.borrow_mut().insert(key, img);
         });
     }
+}
+
+/// Streamline EMA + distance filter + Chaikin corner-cutting for silky-smooth, jitter-free strokes.
+pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f64, f64, f64)> {
+    let n = points.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let pressure_at = |i: usize| -> f64 {
+        let raw = pressures.get(i).copied().unwrap_or(0.5);
+        if raw > 0.01 {
+            raw.clamp(0.1, 1.0)
+        } else {
+            0.5
+        }
+    };
+    if n == 1 {
+        return vec![(points[0][0], points[0][1], pressure_at(0))];
+    }
+
+    // 1. Streamline EMA + minimum-distance filter to eliminate raw pointer jitter
+    let alpha = 0.48_f64;
+    let mut filtered: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
+    let mut sx = points[0][0];
+    let mut sy = points[0][1];
+    let mut sp = pressure_at(0);
+    filtered.push((sx, sy, sp));
+
+    for i in 1..n {
+        let rx = points[i][0];
+        let ry = points[i][1];
+        let rp = pressure_at(i);
+        let is_last = i == n - 1;
+        if is_last {
+            sx = rx;
+            sy = ry;
+            sp = sp * 0.4 + rp * 0.6;
+        } else {
+            sx += (rx - sx) * alpha;
+            sy += (ry - sy) * alpha;
+            sp += (rp - sp) * 0.45;
+        }
+        let last = *filtered.last().unwrap();
+        let dist = (sx - last.0).hypot(sy - last.1);
+        if dist >= 1.1 || is_last {
+            if is_last && dist < 0.25 && filtered.len() > 1 {
+                if let Some(tail) = filtered.last_mut() {
+                    tail.0 = sx;
+                    tail.1 = sy;
+                }
+            } else {
+                filtered.push((sx, sy, sp));
+            }
+        }
+    }
+
+    if filtered.len() < 3 {
+        return filtered;
+    }
+
+    // 2. One Chaikin subdivision pass (preserving exact start/end points) for C1 smoothness
+    let mut smooth: Vec<(f64, f64, f64)> = Vec::with_capacity(filtered.len() * 2);
+    smooth.push(filtered[0]);
+    for win in filtered.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        smooth.push((
+            a.0 * 0.75 + b.0 * 0.25,
+            a.1 * 0.75 + b.1 * 0.25,
+            a.2 * 0.75 + b.2 * 0.25,
+        ));
+        smooth.push((
+            a.0 * 0.25 + b.0 * 0.75,
+            a.1 * 0.25 + b.1 * 0.75,
+            a.2 * 0.25 + b.2 * 0.75,
+        ));
+    }
+    smooth.push(*filtered.last().unwrap());
+    smooth
+}
+
+fn has_pressure_variation(pressures: &[f64]) -> bool {
+    if pressures.len() < 3 {
+        return false;
+    }
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    for &p in pressures {
+        if p > 0.01 {
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+        }
+    }
+    min_p.is_finite() && (max_p - min_p) > 0.04
+}
+
+fn build_pressure_ribbon(
+    el: &WhiteboardElement,
+    pts: &[(f64, f64, f64)],
+    base_w: f64,
+) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let n = pts.len();
+    let mut left_pts = Vec::with_capacity(n);
+    let mut right_pts = Vec::with_capacity(n);
+    let mut prev_nx = 0.0_f64;
+    let mut prev_ny = 1.0_f64;
+    let mut prev_r = base_w * 0.5;
+
+    for i in 0..n {
+        let px = el.x + pts[i].0;
+        let py = el.y + pts[i].1;
+        let i0 = i.saturating_sub(2);
+        let i1 = (i + 2).min(n - 1);
+        let tx = pts[i1].0 - pts[i0].0;
+        let ty = pts[i1].1 - pts[i0].1;
+        let len = tx.hypot(ty);
+        let (nx, ny) = if len > 1e-3 {
+            let cur_nx = -ty / len;
+            let cur_ny = tx / len;
+            // Prevent sudden normal flip
+            let (cur_nx, cur_ny) = if i > 0 && (cur_nx * prev_nx + cur_ny * prev_ny) < -0.5 {
+                (-cur_nx, -cur_ny)
+            } else {
+                (cur_nx, cur_ny)
+            };
+            prev_nx = cur_nx;
+            prev_ny = cur_ny;
+            (cur_nx, cur_ny)
+        } else {
+            (prev_nx, prev_ny)
+        };
+
+        let p = pts[i].2.clamp(0.12, 1.0);
+        let taper = if i == 0 || i == n - 1 {
+            0.5
+        } else if i == 1 || i == n - 2 {
+            0.8
+        } else {
+            1.0
+        };
+        let target_r = (base_w * (0.28 + p * 0.85) * taper).max(0.4);
+        let r = prev_r * 0.4 + target_r * 0.6;
+        prev_r = r;
+
+        left_pts.push((px + nx * r, py + ny * r));
+        right_pts.push((px - nx * r, py - ny * r));
+    }
+    (left_pts, right_pts)
+}
+
+/// Converts a Freehand element to a faithful SVG `<circle>` or `<path>` matching canvas rendering.
+pub fn freehand_to_svg_element(
+    el: &WhiteboardElement,
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    stroke: &str,
+    opacity: f64,
+    dash: &str,
+    rot: &str,
+) -> String {
+    let smooth = smooth_freehand_points(points, pressures);
+    let n = smooth.len();
+    if n == 0 {
+        return String::new();
+    }
+    let base_w = el.style.stroke_width.max(1.0);
+    if n == 1 {
+        let cx = el.x + smooth[0].0;
+        let cy = el.y + smooth[0].1;
+        let r = base_w * 0.52;
+        return format!(
+            "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n"
+        );
+    }
+
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
+        let mut d = format!("M{:.2} {:.2}", el.x + smooth[0].0, el.y + smooth[0].1);
+        for i in 1..n - 1 {
+            let cx_p = el.x + smooth[i].0;
+            let cy_p = el.y + smooth[i].1;
+            let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
+            let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
+            d.push_str(&format!(" Q{cx_p:.2} {cy_p:.2} {nx:.2} {ny:.2}"));
+        }
+        let last = smooth[n - 1];
+        d.push_str(&format!(" L{:.2} {:.2}", el.x + last.0, el.y + last.1));
+        return format!(
+            "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{base_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+        );
+    }
+
+    let (left_pts, right_pts) = build_pressure_ribbon(el, &smooth, base_w);
+    let mut d = format!("M{:.2} {:.2}", left_pts[0].0, left_pts[0].1);
+    for i in 1..left_pts.len() - 1 {
+        let mx = (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
+        let my = (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
+        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", left_pts[i].0, left_pts[i].1));
+    }
+    let l_last = left_pts[left_pts.len() - 1];
+    let end_p = (el.x + smooth[n - 1].0, el.y + smooth[n - 1].1);
+    let r_last = right_pts[right_pts.len() - 1];
+    d.push_str(&format!(
+        " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2}",
+        l_last.0, l_last.1, end_p.0, end_p.1, r_last.0, r_last.1
+    ));
+    for i in (1..right_pts.len() - 1).rev() {
+        let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
+        let my = (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
+        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", right_pts[i].0, right_pts[i].1));
+    }
+    let r_first = right_pts[0];
+    let start_p = (el.x + smooth[0].0, el.y + smooth[0].1);
+    d.push_str(&format!(
+        " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2} Z",
+        r_first.0, r_first.1, start_p.0, start_p.1, left_pts[0].0, left_pts[0].1
+    ));
+    format!("<path d=\"{d}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n")
 }
 
 fn draw_smooth_freehand(
@@ -1096,7 +1354,8 @@ fn draw_smooth_freehand(
     pressures: &[f64],
     stroke_color: &str,
 ) {
-    let n = points.len();
+    let smooth = smooth_freehand_points(points, pressures);
+    let n = smooth.len();
     if n == 0 {
         return;
     }
@@ -1104,9 +1363,9 @@ fn draw_smooth_freehand(
     if n == 1 {
         ctx.begin_path();
         let _ = ctx.arc(
-            el.x + points[0][0],
-            el.y + points[0][1],
-            base_w * 0.55,
+            el.x + smooth[0].0,
+            el.y + smooth[0].1,
+            base_w * 0.52,
             0.0,
             std::f64::consts::TAU,
         );
@@ -1115,70 +1374,25 @@ fn draw_smooth_freehand(
         return;
     }
 
-    // Use smooth quadratic curve stroke for dashed/dotted styles or 2-point strokes
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 {
+    // Silky-smooth quadratic Bezier centerline when pressure is uniform/disabled or dashed/dotted
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) || n < 3 || !has_pressure_variation(pressures) {
         ctx.begin_path();
-        ctx.move_to(el.x + points[0][0], el.y + points[0][1]);
+        ctx.move_to(el.x + smooth[0].0, el.y + smooth[0].1);
         for i in 1..n - 1 {
-            let cx_p = el.x + points[i][0];
-            let cy_p = el.y + points[i][1];
-            let nx = el.x + (points[i][0] + points[i + 1][0]) * 0.5;
-            let ny = el.y + (points[i][1] + points[i + 1][1]) * 0.5;
+            let cx_p = el.x + smooth[i].0;
+            let cy_p = el.y + smooth[i].1;
+            let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
+            let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
             ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
         }
-        let last = points[n - 1];
-        ctx.line_to(el.x + last[0], el.y + last[1]);
+        let last = smooth[n - 1];
+        ctx.line_to(el.x + last.0, el.y + last.1);
         ctx.stroke();
         return;
     }
 
-    // Variable-width pressure/velocity ribbon outline (Excalidraw perfect-freehand style)
-    let mut left_pts: Vec<(f64, f64)> = Vec::with_capacity(n);
-    let mut right_pts: Vec<(f64, f64)> = Vec::with_capacity(n);
-    let mut prev_r = base_w * 0.5;
-
-    for i in 0..n {
-        let px = el.x + points[i][0];
-        let py = el.y + points[i][1];
-        let (tx, ty) = if i == 0 {
-            (points[1][0] - points[0][0], points[1][1] - points[0][1])
-        } else if i == n - 1 {
-            (
-                points[n - 1][0] - points[n - 2][0],
-                points[n - 1][1] - points[n - 2][1],
-            )
-        } else {
-            (
-                points[i + 1][0] - points[i - 1][0],
-                points[i + 1][1] - points[i - 1][1],
-            )
-        };
-        let len = tx.hypot(ty).max(1e-4);
-        let nx = -ty / len;
-        let ny = tx / len;
-
-        let raw_p = pressures.get(i).copied().unwrap_or(0.5);
-        let p = if raw_p > 0.01 {
-            raw_p.clamp(0.15, 1.0)
-        } else {
-            0.5
-        };
-        // Gentle start/end taper
-        let taper = if i == 0 || i == n - 1 {
-            0.55
-        } else if i == 1 || i == n - 2 {
-            0.82
-        } else {
-            1.0
-        };
-        let target_r = (base_w * (0.38 + p * 0.82) * taper).max(0.45);
-        let r = prev_r * 0.45 + target_r * 0.55;
-        prev_r = r;
-
-        left_pts.push((px + nx * r, py + ny * r));
-        right_pts.push((px - nx * r, py - ny * r));
-    }
-
+    // Variable-width pressure-sensitive ribbon outline (active when pen pressure varies)
+    let (left_pts, right_pts) = build_pressure_ribbon(el, &smooth, base_w);
     ctx.begin_path();
     ctx.move_to(left_pts[0].0, left_pts[0].1);
     for i in 1..left_pts.len() - 1 {
@@ -1189,8 +1403,7 @@ fn draw_smooth_freehand(
     let l_last = left_pts[left_pts.len() - 1];
     ctx.line_to(l_last.0, l_last.1);
 
-    // Rounded end cap
-    let end_p = (el.x + points[n - 1][0], el.y + points[n - 1][1]);
+    let end_p = (el.x + smooth[n - 1].0, el.y + smooth[n - 1].1);
     let r_last = right_pts[right_pts.len() - 1];
     ctx.quadratic_curve_to(end_p.0, end_p.1, r_last.0, r_last.1);
 
@@ -1201,7 +1414,7 @@ fn draw_smooth_freehand(
     }
     let r_first = right_pts[0];
     ctx.line_to(r_first.0, r_first.1);
-    let start_p = (el.x + points[0][0], el.y + points[0][1]);
+    let start_p = (el.x + smooth[0].0, el.y + smooth[0].1);
     ctx.quadratic_curve_to(start_p.0, start_p.1, left_pts[0].0, left_pts[0].1);
     ctx.close_path();
 

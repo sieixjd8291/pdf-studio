@@ -464,7 +464,7 @@ pub struct WhiteboardPage {
 }
 
 fn default_grid_enabled() -> bool {
-    true
+    false
 }
 
 fn default_grid_size() -> f64 {
@@ -482,7 +482,7 @@ impl WhiteboardPage {
             order: 0,
             background_color: None,
             camera: CameraState::default(),
-            grid_enabled: true,
+            grid_enabled: false,
             snap_to_grid: false,
             grid_size: 20.0,
             elements: Vec::new(),

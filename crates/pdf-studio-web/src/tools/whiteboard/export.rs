@@ -1,9 +1,9 @@
 //! Pure-Rust SVG, PNG, PDF, and JSON export/download helpers for the Whiteboard.
 
-use super::renderer::{render_page_for_export, resolve_theme_stroke};
+use super::renderer::{freehand_to_svg_element, render_page_for_export, resolve_theme_stroke};
 use pdf_studio_core::whiteboard::{
-    ArrowRouting, ElementKind, NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement,
-    WhiteboardPage,
+    ArrowRouting, Arrowhead, ElementKind, NotebookWorkspace, StrokeStyle, TextAlign,
+    WhiteboardElement, WhiteboardPage,
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
 use wasm_bindgen::JsCast;
@@ -102,18 +102,26 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                     "<ellipse cx=\"{cx:.1}\" cy=\"{cy:.1}\" rx=\"{rx:.1}\" ry=\"{ry:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
                 ));
             }
-            ElementKind::Line { points } | ElementKind::Freehand { points, .. } => {
+            ElementKind::Line { points } => {
                 let pts: String = points
                     .iter()
-                    .map(|p| format!("{:.1},{:.1}", el.x + p[0], el.y + p[1]))
+                    .map(|p| format!("{:.2},{:.2}", el.x + p[0], el.y + p[1]))
                     .collect::<Vec<_>>()
                     .join(" ");
                 out.push_str(&format!(
-                    "<polyline points=\"{pts}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                    "<polyline points=\"{pts}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                ));
+            }
+            ElementKind::Freehand { points, pressures } => {
+                out.push_str(&freehand_to_svg_element(
+                    el, points, pressures, &stroke, opacity, dash, &rot,
                 ));
             }
             ElementKind::Arrow {
-                points, routing, ..
+                points,
+                routing,
+                start_head,
+                end_head,
             } => {
                 if points.len() >= 2 {
                     let p0 = (el.x + points[0][0], el.y + points[0][1]);
@@ -121,35 +129,101 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
                         el.x + points[points.len() - 1][0],
                         el.y + points[points.len() - 1][1],
                     );
-                    let d = match routing {
-                        ArrowRouting::Straight => points
-                            .iter()
-                            .enumerate()
-                            .map(|(i, p)| {
-                                format!(
-                                    "{}{:.1} {:.1}",
-                                    if i == 0 { "M" } else { " L" },
-                                    el.x + p[0],
-                                    el.y + p[1]
-                                )
-                            })
-                            .collect::<String>(),
+                    let (d, start_angle, end_angle) = match routing {
+                        ArrowRouting::Straight => {
+                            let d = points
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    format!(
+                                        "{}{:.2} {:.2}",
+                                        if i == 0 { "M" } else { " L" },
+                                        el.x + p[0],
+                                        el.y + p[1]
+                                    )
+                                })
+                                .collect::<String>();
+                            let p1 = (el.x + points[1][0], el.y + points[1][1]);
+                            let prev = (
+                                el.x + points[points.len() - 2][0],
+                                el.y + points[points.len() - 2][1],
+                            );
+                            (
+                                d,
+                                (p1.1 - p0.1).atan2(p1.0 - p0.0),
+                                (pl.1 - prev.1).atan2(pl.0 - prev.0),
+                            )
+                        }
                         ArrowRouting::Curved => {
                             let mx = (p0.0 + pl.0) * 0.5 - (pl.1 - p0.1) * 0.22;
                             let my = (p0.1 + pl.1) * 0.5 + (pl.0 - p0.0) * 0.22;
-                            format!("M{:.1} {:.1} Q{:.1} {:.1} {:.1} {:.1}", p0.0, p0.1, mx, my, pl.0, pl.1)
+                            (
+                                format!("M{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2}", p0.0, p0.1, mx, my, pl.0, pl.1),
+                                (my - p0.1).atan2(mx - p0.0),
+                                (pl.1 - my).atan2(pl.0 - mx),
+                            )
                         }
                         ArrowRouting::Elbow => {
                             let mid_x = (p0.0 + pl.0) * 0.5;
-                            format!(
-                                "M{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1}",
-                                p0.0, p0.1, mid_x, p0.1, mid_x, pl.1, pl.0, pl.1
+                            (
+                                format!(
+                                    "M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}",
+                                    p0.0, p0.1, mid_x, p0.1, mid_x, pl.1, pl.0, pl.1
+                                ),
+                                (0.0_f64).atan2(mid_x - p0.0),
+                                (0.0_f64).atan2(pl.0 - mid_x),
                             )
                         }
                     };
                     out.push_str(&format!(
-                        "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
+                        "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
                     ));
+                    let head_size = (12.0 + sw * 2.0).max(12.0);
+                    for (head, hx, hy, ang) in [
+                        (*start_head, p0.0, p0.1, start_angle + std::f64::consts::PI),
+                        (*end_head, pl.0, pl.1, end_angle),
+                    ] {
+                        match head {
+                            Arrowhead::None => {}
+                            Arrowhead::Arrow => {
+                                let sp = 0.48;
+                                let ax = hx - head_size * (ang - sp).cos();
+                                let ay = hy - head_size * (ang - sp).sin();
+                                let bx = hx - head_size * (ang + sp).cos();
+                                let by = hy - head_size * (ang + sp).sin();
+                                out.push_str(&format!(
+                                    "<path d=\"M{ax:.2} {ay:.2} L{hx:.2} {hy:.2} L{bx:.2} {by:.2}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{rot}/>\n"
+                                ));
+                            }
+                            Arrowhead::Triangle => {
+                                let sp = 0.44;
+                                let ax = hx - head_size * (ang - sp).cos();
+                                let ay = hy - head_size * (ang - sp).sin();
+                                let bx = hx - head_size * (ang + sp).cos();
+                                let by = hy - head_size * (ang + sp).sin();
+                                out.push_str(&format!(
+                                    "<polygon points=\"{hx:.2},{hy:.2} {ax:.2},{ay:.2} {bx:.2},{by:.2}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n"
+                                ));
+                            }
+                            Arrowhead::Dot => {
+                                let r = (sw * 1.8).max(4.0);
+                                out.push_str(&format!(
+                                    "<circle cx=\"{hx:.2}\" cy=\"{hy:.2}\" r=\"{r:.2}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n"
+                                ));
+                            }
+                            Arrowhead::Bar => {
+                                let perp = ang + std::f64::consts::FRAC_PI_2;
+                                let half = head_size * 0.55;
+                                let ax = hx - half * perp.cos();
+                                let ay = hy - half * perp.sin();
+                                let bx = hx + half * perp.cos();
+                                let by = hy + half * perp.sin();
+                                out.push_str(&format!(
+                                    "<line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{bx:.2}\" y2=\"{by:.2}\" stroke=\"{stroke}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" opacity=\"{opacity:.2}\"{rot}/>\n"
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             ElementKind::Text {
@@ -321,7 +395,8 @@ pub fn export_notebook_to_pdf_bytes(
         book.map(|b| (b.order, &b.name, &b.id)), page.order, &page.name,
     ));
     for (idx, (folder, book, page)) in pages.into_iter().enumerate() {
-        let (w, h) = render_page_for_export(&canvas, page, is_dark, 1.5, 48.0);
+        let export_scale = 3.0_f64;
+        let (w, h) = render_page_for_export(&canvas, page, is_dark, export_scale, 48.0);
         let ctx: CanvasRenderingContext2d = canvas
             .get_context("2d")
             .ok()
@@ -332,9 +407,9 @@ pub fn export_notebook_to_pdf_bytes(
             .get_image_data(0.0, 0.0, w as f64, h as f64)
             .map_err(|_| "Failed to read canvas pixels".to_string())?;
         let rgba = img_data.data().0;
-        let pt_w = (w as f32) * 0.5;
-        let pt_h = (h as f32) * 0.5;
-        let pdf_page = PdfImagePage::from_rgba(&rgba, w, h, pt_w, pt_h, 90)
+        let pt_w = (w as f32) * (0.75 / export_scale as f32);
+        let pt_h = (h as f32) * (0.75 / export_scale as f32);
+        let pdf_page = PdfImagePage::from_rgba(&rgba, w, h, pt_w, pt_h, 98)
             .map_err(|e| format!("PDF page encode failed: {e}"))?;
         pdf_pages.push(pdf_page);
         bookmarks.push(PdfBookmark {
