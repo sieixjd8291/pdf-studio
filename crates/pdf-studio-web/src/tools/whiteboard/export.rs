@@ -1,11 +1,16 @@
 //! Pure-Rust SVG, PNG, PDF, and JSON export/download helpers for the Whiteboard.
 
-use super::renderer::{freehand_to_svg_element, render_page_for_export, resolve_theme_stroke};
+use super::geometry::rotated_aabb;
+use super::renderer::{
+    freehand_to_svg_element, render_elements_for_export, render_page_for_export,
+    resolve_theme_stroke,
+};
 use pdf_studio_core::whiteboard::{
     ArrowRouting, Arrowhead, ElementKind, NotebookWorkspace, StrokeStyle, TextAlign,
     WhiteboardElement, WhiteboardPage,
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
+use std::collections::HashSet;
 use wasm_bindgen::JsCast;
 use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, HtmlAnchorElement, HtmlCanvasElement, Url,
@@ -20,25 +25,60 @@ fn escape_xml(s: &str) -> String {
 }
 
 pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
-    let pad = 40.0;
-    let (min_x, min_y, max_x, max_y) = if page.elements.is_empty() {
+    export_elements_to_svg(page, None, is_dark)
+}
+
+pub fn export_selection_to_svg(
+    page: &WhiteboardPage,
+    selected_ids: &HashSet<String>,
+    is_dark: bool,
+) -> String {
+    if selected_ids.is_empty() {
+        export_elements_to_svg(page, None, is_dark)
+    } else {
+        export_elements_to_svg(page, Some(selected_ids), is_dark)
+    }
+}
+
+fn export_elements_to_svg(
+    page: &WhiteboardPage,
+    selected_ids: Option<&HashSet<String>>,
+    is_dark: bool,
+) -> String {
+    let subset: Vec<&WhiteboardElement> = match selected_ids {
+        Some(sel) if !sel.is_empty() => page
+            .elements
+            .iter()
+            .filter(|el| sel.contains(&el.id))
+            .collect(),
+        _ => page.elements.iter().collect(),
+    };
+    let is_selection = selected_ids.is_some_and(|s| !s.is_empty()) && !subset.is_empty();
+    let pad = if is_selection { 24.0 } else { 40.0 };
+    let (min_x, min_y, max_x, max_y) = if subset.is_empty() {
         (0.0, 0.0, 800.0, 600.0)
     } else {
         let mut x1 = f64::INFINITY;
         let mut y1 = f64::INFINITY;
         let mut x2 = f64::NEG_INFINITY;
         let mut y2 = f64::NEG_INFINITY;
-        for el in &page.elements {
-            let (a, b, c, d) = el.bounds();
-            x1 = x1.min(a);
-            y1 = y1.min(b);
-            x2 = x2.max(c);
-            y2 = y2.max(d);
+        for el in &subset {
+            let (a, b, c, d) = if el.angle.abs() <= 1e-4 {
+                el.bounds()
+            } else {
+                rotated_aabb(el)
+            };
+            let sw_pad = (el.style.stroke_width * 0.5).max(2.0);
+            x1 = x1.min(a - sw_pad);
+            y1 = y1.min(b - sw_pad);
+            x2 = x2.max(c + sw_pad);
+            y2 = y2.max(d + sw_pad);
         }
         (x1 - pad, y1 - pad, x2 + pad, y2 + pad)
     };
-    let w = (max_x - min_x).max(200.0);
-    let h = (max_y - min_y).max(200.0);
+    let min_dim = if is_selection { 16.0 } else { 200.0 };
+    let w = (max_x - min_x).max(min_dim);
+    let h = (max_y - min_y).max(min_dim);
     let bg = match (page.background_color.as_deref(), is_dark) {
         (Some(c), false) if !c.is_empty() => c,
         (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
@@ -51,7 +91,7 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{min_x:.1} {min_y:.1} {w:.1} {h:.1}\" width=\"{w:.0}\" height=\"{h:.0}\">\n<rect x=\"{min_x:.1}\" y=\"{min_y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"{bg}\"/>\n"
     );
 
-    let mut ordered: Vec<&WhiteboardElement> = page.elements.iter().collect();
+    let mut ordered = subset;
     ordered.sort_by_key(|e| e.z_index);
 
     for el in ordered {
@@ -380,6 +420,14 @@ pub fn export_page_to_svg(page: &WhiteboardPage, is_dark: bool) -> String {
 }
 
 pub fn export_page_png_data_url(page: &WhiteboardPage, is_dark: bool) -> Result<String, String> {
+    export_selection_png_data_url(page, None, is_dark)
+}
+
+pub fn export_selection_png_data_url(
+    page: &WhiteboardPage,
+    selected_ids: Option<&HashSet<String>>,
+    is_dark: bool,
+) -> Result<String, String> {
     let doc = web_sys::window()
         .and_then(|w| w.document())
         .ok_or_else(|| "No document available".to_string())?;
@@ -388,7 +436,12 @@ pub fn export_page_png_data_url(page: &WhiteboardPage, is_dark: bool) -> Result<
         .map_err(|_| "Failed to create export canvas".to_string())?
         .dyn_into()
         .map_err(|_| "Invalid canvas element".to_string())?;
-    render_page_for_export(&canvas, page, is_dark, 2.0, 48.0);
+    let pad = if selected_ids.is_some_and(|s| !s.is_empty()) {
+        24.0
+    } else {
+        48.0
+    };
+    render_elements_for_export(&canvas, page, selected_ids, is_dark, 2.0, pad);
     canvas
         .to_data_url_with_type("image/png")
         .map_err(|_| "Failed to encode PNG".to_string())

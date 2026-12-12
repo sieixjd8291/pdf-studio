@@ -124,6 +124,9 @@ pub enum IconKind {
     RoughCartoon,
     EdgeSharp,
     EdgeRound,
+    FillHachure,
+    FillCrossHatch,
+    FillSolid,
     MoreVertical,
     Frame,
     Lasso,
@@ -453,6 +456,15 @@ pub fn Icon(
         }
         IconKind::EdgeSharp => r#"<path d="M5 19V7h12"/>"#,
         IconKind::EdgeRound => r#"<path d="M5 19v-7a5 5 0 0 1 5-5h7"/>"#,
+        IconKind::FillHachure => {
+            r#"<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M5 10l5-5"/><path d="M5 16L16 5"/><path d="M9 19l10-10"/><path d="M15 19l4-4"/>"#
+        }
+        IconKind::FillCrossHatch => {
+            r#"<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M5 12l7-7"/><path d="M6 19L19 6"/><path d="M12 19l7-7"/><path d="M12 5l7 7"/><path d="M5 6l13 13"/><path d="M5 12l7 7"/>"#
+        }
+        IconKind::FillSolid => {
+            r#"<rect x="4" y="4" width="16" height="16" rx="2" fill="currentColor"/>"#
+        }
         IconKind::MoreVertical => {
             r#"<circle cx="12" cy="5" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/>"#
         }

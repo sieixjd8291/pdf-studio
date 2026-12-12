@@ -7,6 +7,7 @@ pub mod history;
 pub mod renderer;
 pub mod sidebar;
 
+use base64::Engine as _;
 use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::toast::use_toast;
 use crate::components::user_profile::UserProfile;
@@ -16,7 +17,8 @@ use crate::supabase::{enqueue_cloud_notebook_save, load_cloud_notebook, use_auth
 use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
 use export::{
     export_notebook_to_pdf_bytes, export_page_png_data_url, export_page_to_svg,
-    trigger_download_bytes, trigger_download_data_url,
+    export_selection_png_data_url, export_selection_to_svg, trigger_download_bytes,
+    trigger_download_data_url,
 };
 use geometry::{
     apply_resize_to_element, elements_in_lasso, elements_in_marquee, erase_freehand_along_sweep,
@@ -29,7 +31,6 @@ use geometry::{
 };
 use history::HistoryStack;
 use leptos::prelude::*;
-use pdf_studio_core::email_validation::validate_official_email;
 use pdf_studio_core::whiteboard::{
     export_page_to_excalidraw_json, import_notebook_or_excalidraw_json, merge_notebooks,
     ArrowBinding, ArrowRouting, Arrowhead, ElementKind, ElementStyle, EraserMode, FillStyle,
@@ -37,9 +38,9 @@ use pdf_studio_core::whiteboard::{
     WhiteboardTool,
 };
 use renderer::{
-    preload_whiteboard_image, render_active_stroke_over_cache, render_minimap,
-    render_page_to_canvas, render_single_element_overlay, snapshot_canvas_to_cache,
-    BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
+    clear_overlay_canvas, preload_whiteboard_image, render_active_stroke_to_overlay,
+    render_minimap, render_page_to_canvas, render_single_element_overlay, BrushCursorOverlay,
+    LaserStyle, RenderOverlay, TrailPoint,
 };
 use sidebar::NotebookSidebar;
 use std::cell::RefCell;
@@ -443,29 +444,37 @@ fn copy_text_to_clipboard(text: &str) {
     }
 }
 
-fn copy_png_data_url_to_clipboard(data_url: &str) {
+fn copy_png_data_url_to_clipboard(
+    data_url: &str,
+    ctx_toast: RwSignal<Option<String>>,
+    success_msg: &'static str,
+) {
     let Some(win) = web_sys::window() else {
         return;
     };
     let Some(b64) = data_url.split(',').nth(1) else {
+        let _ = ctx_toast.try_set(Some("Failed to encode PNG image".to_string()));
         return;
     };
-    let Ok(binary) = win.atob(b64) else {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        let _ = ctx_toast.try_set(Some("Failed to decode PNG bytes".to_string()));
         return;
     };
-    let bytes: Vec<u8> = binary.bytes().collect();
     let arr = js_sys::Uint8Array::from(bytes.as_slice());
     let parts = js_sys::Array::new();
-    parts.push(&arr.buffer());
+    parts.push(&arr);
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type("image/png");
     let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
+        let _ = ctx_toast.try_set(Some("Failed to create PNG blob".to_string()));
         return;
     };
     let Ok(nav) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("navigator")) else {
+        let _ = ctx_toast.try_set(Some("Clipboard API unavailable".to_string()));
         return;
     };
     let Ok(clip) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) else {
+        let _ = ctx_toast.try_set(Some("Clipboard API unavailable".to_string()));
         return;
     };
     let item_ctor = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("ClipboardItem"))
@@ -482,11 +491,29 @@ fn copy_png_data_url_to_clipboard(data_url: &str) {
         if let Ok(item) = js_sys::Reflect::construct(&ctor, &args) {
             let items = js_sys::Array::new();
             items.push(&item);
-            let _ = write_fn.call1(&clip, &items);
-            return;
+            if let Ok(res) = write_fn.call1(&clip, &items) {
+                if let Ok(promise) = res.dyn_into::<js_sys::Promise>() {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        match JsFuture::from(promise).await {
+                            Ok(_) => {
+                                let _ = ctx_toast.try_set(Some(success_msg.to_string()));
+                            }
+                            Err(_) => {
+                                let _ = ctx_toast.try_set(Some(
+                                    "Clipboard write blocked by browser permissions".to_string(),
+                                ));
+                            }
+                        }
+                    });
+                    return;
+                }
+                let _ = ctx_toast.try_set(Some(success_msg.to_string()));
+                return;
+            }
         }
     }
     copy_text_to_clipboard(data_url);
+    let _ = ctx_toast.try_set(Some(success_msg.to_string()));
 }
 
 #[component]
@@ -595,7 +622,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let clipboard = RwSignal::new(Vec::<WhiteboardElement>::new());
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
     let active_freehand: Rc<RefCell<Option<ActiveFreehandStroke>>> = Rc::new(RefCell::new(None));
-    let scene_cache: Rc<RefCell<Option<HtmlCanvasElement>>> = Rc::new(RefCell::new(None));
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let laser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
@@ -610,6 +636,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let overlay_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let minimap_ref = NodeRef::<leptos::html::Canvas>::new();
     let stage_ref = NodeRef::<leptos::html::Div>::new();
     let image_input_ref = NodeRef::<leptos::html::Input>::new();
@@ -621,13 +648,13 @@ pub fn WhiteboardView() -> impl IntoView {
     } else {
         "local"
     });
-    let account_menu_open = RwSignal::new(false);
     let auth_modal_open = RwSignal::new(false);
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
     let profile_open = RwSignal::new(false);
 
     // Debounced local + cloud persistence so rapid pen strokes and erases never
-    // block the pointerup frame with synchronous JSON serialization / localStorage writes.
+    // block pointerup or mid-stroke frames with synchronous JSON serialization.
+    let active_fh_for_persist = active_freehand.clone();
     let schedule_persist = move || {
         if auth.user.try_get_untracked().flatten().is_some() {
             let _ = cloud_status.try_set("syncing");
@@ -638,8 +665,35 @@ pub fn WhiteboardView() -> impl IntoView {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
             }
+            let fh_check = active_fh_for_persist.clone();
             let cb = Closure::once(move || {
                 persist_timer.set_value(None);
+                // If the user started another stroke, defer persistence until idle.
+                if fh_check.borrow().is_some() {
+                    if let Some(w) = web_sys::window() {
+                        let retry_cb = Closure::once(move || {
+                            persist_timer.set_value(None);
+                            let _ = notebook.try_with_untracked(|latest| {
+                                save_local_notebook(latest);
+                                if let Some(u) = auth.user.try_get_untracked().flatten() {
+                                    let tombs = page_tombstones.get_value();
+                                    enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
+                                    let _ = cloud_status.try_set("synced");
+                                } else {
+                                    let _ = cloud_status.try_set("local");
+                                }
+                            });
+                        });
+                        if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            retry_cb.as_ref().unchecked_ref(),
+                            500,
+                        ) {
+                            persist_timer.set_value(Some(h));
+                        }
+                        retry_cb.forget();
+                    }
+                    return;
+                }
                 let _ = notebook.try_with_untracked(|latest| {
                     save_local_notebook(latest);
                     if let Some(u) = auth.user.try_get_untracked().flatten() {
@@ -653,7 +707,7 @@ pub fn WhiteboardView() -> impl IntoView {
             });
             if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
-                320,
+                650,
             ) {
                 persist_timer.set_value(Some(handle));
             }
@@ -688,7 +742,6 @@ pub fn WhiteboardView() -> impl IntoView {
     // Cloud notebook load when authenticated
     {
         Effect::new(move |_| {
-            let _ = account_menu_open.try_set(false);
             let Some(u) = auth.user.get() else {
                 let _ = cloud_status.try_set("local");
                 return;
@@ -727,11 +780,60 @@ pub fn WhiteboardView() -> impl IntoView {
     }
 
     // Schedule dirty-redraw on requestAnimationFrame
+    // Direct synchronous active-stroke renderer onto the dedicated transparent overlay
+    // canvas for near-zero input-to-pixel latency on mouse, touch, and stylus.
+    let draw_active_stroke_now = {
+        let active_fh_rc = active_freehand.clone();
+        let hover_rc = hover_cursor.clone();
+        move || {
+            let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
+                return;
+            };
+            let Some(main_canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = main_canvas.get_bounding_client_rect();
+            let css_w = rect.width().max(1.0);
+            let css_h = rect.height().max(1.0);
+            let dpr = web_sys::window()
+                .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                .unwrap_or(1.0);
+            let dark = is_dark.try_get_untracked().unwrap_or(false);
+            let def_style = default_style.try_get_untracked().unwrap_or_default();
+            let hover_pt = *hover_rc.borrow();
+            let _ = notebook.try_with_untracked(|nb| {
+                let Some(page) = nb.active_page() else {
+                    return;
+                };
+                if let Some(active_stroke) = active_fh_rc.borrow().as_ref() {
+                    let brush_cursor = hover_pt.map(|(hx, hy, is_sty)| BrushCursorOverlay {
+                        screen_x: hx,
+                        screen_y: hy,
+                        radius_px: (def_style.stroke_width * 0.5 * page.camera.zoom).max(2.0),
+                        color: &def_style.stroke_color,
+                        is_eraser: false,
+                        is_laser: false,
+                        is_stylus: is_sty,
+                    });
+                    render_active_stroke_to_overlay(
+                        &overlay_canvas,
+                        page,
+                        &active_stroke.element,
+                        css_w,
+                        css_h,
+                        dpr,
+                        brush_cursor,
+                        dark,
+                    );
+                }
+            });
+        }
+    };
+
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
         let drag_rc = drag_state.clone();
         let active_fh_rc = active_freehand.clone();
-        let scene_cache_rc = scene_cache.clone();
         let laser_rc = laser_trail.clone();
         let eraser_rc = eraser_trail.clone();
         let hover_rc = hover_cursor.clone();
@@ -744,7 +846,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let flag_inner = raf_flag.clone();
             let drag_inner = drag_rc.clone();
             let active_fh_inner = active_fh_rc.clone();
-            let scene_cache_inner = scene_cache_rc.clone();
             let laser_inner = laser_rc.clone();
             let eraser_inner = eraser_rc.clone();
             let hover_inner = hover_rc.clone();
@@ -896,12 +997,11 @@ pub fn WhiteboardView() -> impl IntoView {
 
                         let canvas_el: &HtmlCanvasElement = &canvas;
                         // Zero-lag O(1) fast path while drawing a freehand stroke:
-                        // blit cached scene bitmap and render ONLY the active stroke + cursor.
+                        // render ONLY onto the dedicated transparent overlay canvas.
                         if let Some(active_stroke) = active_fh_inner.borrow().as_ref() {
-                            let blitted = scene_cache_inner.borrow().as_ref().is_some_and(|cache| {
-                                render_active_stroke_over_cache(
-                                    canvas_el,
-                                    cache,
+                            if let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() {
+                                render_active_stroke_to_overlay(
+                                    &overlay_canvas,
                                     page,
                                     &active_stroke.element,
                                     css_w,
@@ -909,30 +1009,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     dpr,
                                     brush_cursor,
                                     dark,
-                                )
-                            });
-                            if blitted {
+                                );
                                 return;
                             }
-                            let overlay = RenderOverlay {
-                                selected_ids: &sel,
-                                marquee: None,
-                                lasso_points: None,
-                                lasso_candidates: None,
-                                laser_trail: &laser_snap,
-                                laser_color: &cur_laser_color,
-                                laser_style: cur_laser_style,
-                                eraser_trail: &eraser_snap,
-                                brush_cursor: None,
-                                now_ms: now,
-                editing_text_id: edit_id.as_deref(),
-                cropping_image_id: None,
-                binding_highlight_id: None,
-                                is_dark: dark,
-                                on_image_loaded: None,
-                            };
-                            render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                            snapshot_canvas_to_cache(canvas_el, &mut scene_cache_inner.borrow_mut());
                             render_single_element_overlay(
                                 canvas_el,
                                 page,
@@ -1723,19 +1802,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let sel = selected_ids.try_get_untracked().unwrap_or_default();
                                 if let Some(nb) = notebook.try_get_untracked() {
                                     if let Some(page) = nb.active_page() {
-                                        let mut temp = page.clone();
-                                        let msg = if !sel.is_empty() {
-                                            temp.elements.retain(|e| sel.contains(&e.id));
+                                        let has_sel = !sel.is_empty();
+                                        let msg = if has_sel {
                                             "Copied selection as PNG"
                                         } else {
                                             "Copied canvas as PNG"
                                         };
-                                        if let Ok(url) = export_page_png_data_url(
-                                            &temp,
+                                        match export_selection_png_data_url(
+                                            page,
+                                            has_sel.then_some(&sel),
                                             is_dark.try_get_untracked().unwrap_or(false),
                                         ) {
-                                            copy_png_data_url_to_clipboard(&url);
-                                            let _ = ctx_toast.try_set(Some(msg.to_string()));
+                                            Ok(url) => copy_png_data_url_to_clipboard(&url, ctx_toast, msg),
+                                            Err(e) => {
+                                                let _ = ctx_toast.try_set(Some(e));
+                                            }
                                         }
                                     }
                                 }
@@ -2142,7 +2223,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let on_pointer_down = {
         let drag_rc = drag_state.clone();
         let active_fh_rc = active_freehand.clone();
-        let scene_cache_rc = scene_cache.clone();
         let tracker_rc = touch_tracker.clone();
         let laser_rc = laser_trail.clone();
         let laser_sid_rc = laser_stroke_id.clone();
@@ -2150,6 +2230,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let last_erase_rc = last_erase_world.clone();
         let suppress_ctx_rc = suppress_next_context_menu.clone();
         let redraw = schedule_redraw.clone();
+        let draw_active_now = draw_active_stroke_now.clone();
         let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
@@ -2738,37 +2819,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
                     let _ = selected_ids.try_set(HashSet::new());
                 }
-                // Always render clean scene without selection chrome or brush cursor into cache once
-                let dpr = web_sys::window()
-                    .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                    .unwrap_or(1.0);
-                let empty_sel = HashSet::new();
-                let clean_overlay = RenderOverlay {
-                    selected_ids: &empty_sel,
-                    marquee: None,
-                    lasso_points: None,
-                    lasso_candidates: None,
-                    laser_trail: &[],
-                    laser_color: "#ef4444",
-                    laser_style: LaserStyle::Beam,
-                    eraser_trail: &[],
-                    brush_cursor: None,
-                    now_ms: ts as f64,
-                    editing_text_id: None,
-                    cropping_image_id: None,
-                    binding_highlight_id: None,
-                    is_dark: is_dark.try_get_untracked().unwrap_or(false),
-                    on_image_loaded: None,
-                };
-                render_page_to_canvas(
-                    &canvas,
-                    page,
-                    rect.width().max(1.0),
-                    rect.height().max(1.0),
-                    dpr,
-                    &clean_overlay,
-                );
-                snapshot_canvas_to_cache(&canvas, &mut scene_cache_rc.borrow_mut());
                 let el = WhiteboardElement {
                     id,
                     x: raw_wx,
@@ -2795,7 +2845,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     stream_y: raw_wy,
                 });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
-                redraw();
+                // Immediate synchronous dot render onto the transparent overlay canvas
+                // for near-zero pen-down latency (zero full-scene re-render or cache copy).
+                draw_active_now();
                 return;
             }
 
@@ -2932,6 +2984,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let last_erase_rc = last_erase_world.clone();
         let hover_rc = hover_cursor.clone();
         let redraw = schedule_redraw.clone();
+        let draw_active_now = draw_active_stroke_now.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
@@ -2989,6 +3042,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 let prev = drag_rc.borrow().clone();
                 if matches!(prev, DragAction::Freehand { .. }) {
                     *active_fh_rc.borrow_mut() = None;
+                    if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                        clear_overlay_canvas(&ov);
+                    }
                 } else if let DragAction::Create { element_id, .. } = prev {
                     let _ = notebook.try_update(|nb_m| {
                         if let Some(p) = nb_m.active_page_mut() {
@@ -3123,7 +3179,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         if changed || ptype != "touch" {
-                            redraw();
+                            // Synchronous direct draw onto the transparent overlay canvas
+                            // eliminates 1-frame rAF latency across mouse, touch, and stylus.
+                            draw_active_now();
                         }
                     }
                 }
@@ -3647,37 +3705,78 @@ pub fn WhiteboardView() -> impl IntoView {
                         push();
                         let convert_shape = draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
-                        let mut did_update = false;
-                        let _ = notebook.try_update(|nb| {
-                            if let Some(p) = nb.active_page_mut() {
-                                if convert_shape {
-                                    if let ElementKind::Freehand { ref points, .. } = el.kind {
-                                        if let Some((new_kind, nx, ny, nw, nh)) =
-                                            try_recognize_drawn_shape(el.x, el.y, points)
-                                        {
-                                            el.kind = new_kind;
-                                            el.x = nx;
-                                            el.y = ny;
-                                            el.width = nw;
-                                            el.height = nh;
-                                        }
-                                    }
+                        let mut was_converted = false;
+                        if convert_shape {
+                            if let ElementKind::Freehand { ref points, .. } = el.kind {
+                                if let Some((new_kind, nx, ny, nw, nh)) =
+                                    try_recognize_drawn_shape(el.x, el.y, points)
+                                {
+                                    el.kind = new_kind;
+                                    el.x = nx;
+                                    el.y = ny;
+                                    el.width = nw;
+                                    el.height = nh;
+                                    was_converted = true;
                                 }
-                                normalize_element_bounds(&mut el);
-                                let ts = now_ms();
-                                el.updated_at = ts;
-                                p.elements.push(el);
-                                p.updated_at = ts;
-                                nb.updated_at = ts;
-                                did_update = true;
                             }
-                        });
-                        if did_update {
-                            let _ = notebook.try_with_untracked(|nb| persist(nb));
                         }
-                        let _ = selected_ids.try_set(HashSet::new());
+                        normalize_element_bounds(&mut el);
+                        let ts = now_ms();
+                        el.updated_at = ts;
+
+                        if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                            clear_overlay_canvas(&ov);
+                        }
+
+                        if !was_converted {
+                            // Zero-lag O(1) commit: stamp the finalized stroke directly onto the
+                            // main canvas (pixel-identical) and update notebook untracked so
+                            // pointerup never triggers a blocking full-scene re-render.
+                            let dpr = web_sys::window()
+                                .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
+                                .unwrap_or(1.0);
+                            let dark = is_dark.try_get_untracked().unwrap_or(false);
+                            let mut did_update = false;
+                            notebook.update_untracked(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    if let Some(main_canvas) = canvas_ref.get_untracked() {
+                                        render_single_element_overlay(
+                                            &main_canvas,
+                                            p,
+                                            &el,
+                                            dpr,
+                                            None,
+                                            dark,
+                                        );
+                                    }
+                                    p.elements.push(el);
+                                    p.updated_at = ts;
+                                    nb.updated_at = ts;
+                                    did_update = true;
+                                }
+                            });
+                            if did_update {
+                                let _ = notebook.try_with_untracked(|nb| persist(nb));
+                            }
+                        } else {
+                            let mut did_update = false;
+                            let _ = notebook.try_update(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    p.elements.push(el);
+                                    p.updated_at = ts;
+                                    nb.updated_at = ts;
+                                    did_update = true;
+                                }
+                            });
+                            if did_update {
+                                let _ = notebook.try_with_untracked(|nb| persist(nb));
+                            }
+                            redraw();
+                        }
+                        if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                            let _ = selected_ids.try_set(HashSet::new());
+                        }
                     }
-                    redraw();
                 }
                 DragAction::Pan {
                     is_right_button,
@@ -4397,7 +4496,6 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let persist_for_sidebar = persist_notebook.clone();
     let sync_for_sidebar = Arc::clone(&sync_cloud_now);
-    let sync_for_account = Arc::clone(&sync_cloud_now);
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
@@ -4505,6 +4603,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 <canvas
                     node_ref=canvas_ref
                     class="wb-canvas"
+                    style:touch-action="none"
                     style:cursor=move || cursor_style.get()
                     on:pointerdown=on_pointer_down
                     on:pointermove=on_pointer_move
@@ -4603,94 +4702,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:dblclick=on_dblclick
                     on:wheel=on_wheel
                 />
-
-                // Floating Image Crop Bar (Excalidraw-style Crop / Done / Reset Crop)
-            {move || {
-                let sel = selected_ids.get();
-                if sel.len() != 1 {
-                    return None;
-                }
-                let nb = notebook.get();
-                if nb.view_mode {
-                    return None;
-                }
-                let page = nb.active_page()?;
-                let id = sel.iter().next()?.clone();
-                let el = page.elements.iter().find(|e| e.id == id)?;
-                let ElementKind::Image { crop, .. } = &el.kind else {
-                    return None;
-                };
-                let is_cropping = cropping_image_id.get().as_deref() == Some(id.as_str());
-                let has_crop = crop.is_some();
-                let (x1, y1, x2, _) = el.bounds();
-                let (sx, sy) = world_to_screen(&page.camera, (x1 + x2) * 0.5, y1);
-                let left = sx.max(80.0);
-                let top = (sy - 42.0).max(12.0);
-                let id_toggle = id.clone();
-                let id_reset = id.clone();
-                let push_reset = push_history.clone();
-                let persist_reset = persist_for_crop.clone();
-                Some(view! {
-                    <div
-                        class="absolute z-20 -translate-x-1/2 flex items-center gap-1 rounded-lg border border-border bg-background/95 backdrop-blur px-1.5 py-1 shadow-md"
-                        style:left=format!("{left:.1}px")
-                        style:top=format!("{top:.1}px")
-                        on:pointerdown=move |ev| ev.stop_propagation()
-                    >
-                        <button
-                            type="button"
-                            class=move || {
-                                if is_cropping {
-                                    "px-2 py-1 rounded text-xs font-medium bg-sky-500 text-white hover:bg-sky-600 transition-colors"
-                                } else {
-                                    "px-2 py-1 rounded text-xs font-medium text-foreground hover:bg-muted transition-colors"
-                                }
-                            }
-                            title=if is_cropping { "Finish cropping (Enter / Esc)" } else { "Crop image (or double-click image)" }
-                            on:click=move |_| {
-                                let cur = cropping_image_id.try_get_untracked().flatten();
-                                if cur.as_deref() == Some(id_toggle.as_str()) {
-                                    let _ = cropping_image_id.try_set(None);
-                                } else {
-                                    let _ = cropping_image_id.try_set(Some(id_toggle.clone()));
-                                }
-                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                            }
-                        >
-                            {if is_cropping { "Done" } else { "Crop" }}
-                        </button>
-                        {has_crop.then(|| view! {
-                            <button
-                                type="button"
-                                class="px-2 py-1 rounded text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                                title="Reset image crop"
-                                on:click=move |_| {
-                                    push_reset();
-                                    let ts = now_ms();
-                                    let mut updated_nb = None;
-                                    let _ = notebook.try_update(|nb_mut| {
-                                        if let Some(p) = nb_mut.active_page_mut() {
-                                            if let Some(target) = p.elements.iter_mut().find(|e| e.id == id_reset) {
-                                                geometry::reset_image_crop(target);
-                                                target.updated_at = ts;
-                                            }
-                                            p.updated_at = ts;
-                                            nb_mut.updated_at = ts;
-                                            updated_nb = Some(nb_mut.clone());
-                                        }
-                                    });
-                                    if let Some(nb_save) = updated_nb {
-                                        persist_reset(&nb_save);
-                                    }
-                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                }
-                            >
-                                "Reset"
-                            </button>
-                        })}
-                    </div>
-                })
-            }}
+                <canvas
+                    node_ref=overlay_canvas_ref
+                    class="wb-canvas wb-overlay-canvas"
+                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
+                />
 
             // Excalidraw-style Right-Click Contextual Menu
                 {move || {
@@ -4827,16 +4843,24 @@ pub fn WhiteboardView() -> impl IntoView {
                                         type="button"
                                         class="wb-menu-item"
                                         on:click=move |_| {
+                                            let s = selected_ids.try_get_untracked().unwrap_or_default();
                                             if let Some(nb) = notebook.try_get_untracked() {
                                                 if let Some(p) = nb.active_page() {
-                                                    if let Ok(url) = export_page_png_data_url(
+                                                    let has_sel_now = !s.is_empty();
+                                                    let msg = if has_sel_now {
+                                                        "Copied selection as PNG"
+                                                    } else {
+                                                        "Copied canvas as PNG"
+                                                    };
+                                                    match export_selection_png_data_url(
                                                         p,
+                                                        has_sel_now.then_some(&s),
                                                         is_dark.try_get_untracked().unwrap_or(false),
                                                     ) {
-                                                        copy_png_data_url_to_clipboard(&url);
-                                                        let _ = ctx_toast.try_set(Some(
-                                                            "Copied canvas as PNG".to_string(),
-                                                        ));
+                                                        Ok(url) => copy_png_data_url_to_clipboard(&url, ctx_toast, msg),
+                                                        Err(e) => {
+                                                            let _ = ctx_toast.try_set(Some(e));
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4851,15 +4875,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                         type="button"
                                         class="wb-menu-item"
                                         on:click=move |_| {
+                                            let s = selected_ids.try_get_untracked().unwrap_or_default();
                                             if let Some(nb) = notebook.try_get_untracked() {
                                                 if let Some(p) = nb.active_page() {
-                                                    let svg = export_page_to_svg(
+                                                    let has_sel_now = !s.is_empty();
+                                                    let svg = export_selection_to_svg(
                                                         p,
+                                                        &s,
                                                         is_dark.try_get_untracked().unwrap_or(false),
                                                     );
                                                     copy_text_to_clipboard(&svg);
                                                     let _ = ctx_toast.try_set(Some(
-                                                        "Copied canvas as SVG".to_string(),
+                                                        if has_sel_now {
+                                                            "Copied selection as SVG"
+                                                        } else {
+                                                            "Copied canvas as SVG"
+                                                        }
+                                                        .to_string(),
                                                     ));
                                                 }
                                             }
@@ -5223,16 +5255,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let s = selected_ids.try_get_untracked().unwrap_or_default();
                                     if let Some(nb) = notebook.try_get_untracked() {
                                         if let Some(p) = nb.active_page() {
-                                            let mut temp = p.clone();
-                                            temp.elements.retain(|e| s.contains(&e.id));
-                                            if let Ok(url) = export_page_png_data_url(
-                                                &temp,
+                                            match export_selection_png_data_url(
+                                                p,
+                                                (!s.is_empty()).then_some(&s),
                                                 is_dark.try_get_untracked().unwrap_or(false),
                                             ) {
-                                                copy_png_data_url_to_clipboard(&url);
-                                                let _ = ctx_toast.try_set(Some(
-                                                    "Copied selection as PNG".to_string(),
-                                                ));
+                                                Ok(url) => copy_png_data_url_to_clipboard(
+                                                    &url,
+                                                    ctx_toast,
+                                                    "Copied selection as PNG",
+                                                ),
+                                                Err(e) => {
+                                                    let _ = ctx_toast.try_set(Some(e));
+                                                }
                                             }
                                         }
                                     }
@@ -5251,10 +5286,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let s = selected_ids.try_get_untracked().unwrap_or_default();
                                     if let Some(nb) = notebook.try_get_untracked() {
                                         if let Some(p) = nb.active_page() {
-                                            let mut temp = p.clone();
-                                            temp.elements.retain(|e| s.contains(&e.id));
-                                            let svg = export_page_to_svg(
-                                                &temp,
+                                            let svg = export_selection_to_svg(
+                                                p,
+                                                &s,
                                                 is_dark.try_get_untracked().unwrap_or(false),
                                             );
                                             copy_text_to_clipboard(&svg);
@@ -6246,37 +6280,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }).collect_view()}
                                 <div class="wb-dock-sep" />
-                                <button
-                                    type="button"
-                                    class=move || {
-                                        if active_tool.get() == WhiteboardTool::Image {
-                                            "wb-dock-btn active"
-                                        } else {
-                                            "wb-dock-btn"
-                                        }
-                                    }
-                                    title="Insert image (9)"
-                                    aria-label="Insert image (9)"
-                                    on:click=move |_| {
-                                        let _ = show_menu.try_set(false);
-                                        let _ = show_more_tools.try_set(false);
-                                        let _ = show_zoom_menu.try_set(false);
-                                        if let Some(inp) = image_input_ref.get_untracked() {
-                                            inp.click();
-                                        }
-                                    }
-                                >
-                                    <Icon kind=IconKind::ImagePlus size=16 />
-                                    <span class="wb-dock-kbd">"9"</span>
-                                    <span class="wb-tooltip">"Insert image — 9"</span>
-                                </button>
                                 <div class="wb-more-wrap">
                                     <button
                                         type="button"
                                         class=move || {
                                             let more_active = matches!(
                                                 active_tool.get(),
-                                                WhiteboardTool::Frame
+                                                WhiteboardTool::Image
+                                                    | WhiteboardTool::Frame
                                                     | WhiteboardTool::StickyNote
                                                     | WhiteboardTool::Laser
                                                     | WhiteboardTool::BucketFill
@@ -6287,7 +6298,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 "wb-dock-btn"
                                             }
                                         }
-                                        title="More tools (Frame, Sticky note, Laser, Lasso, Fill)"
+                                        title="More tools (Insert image, Frame, Sticky note, Laser, Lasso, Fill)"
                                         aria-label="More tools"
                                         on:click=move |_| {
                                             let _ = show_menu.try_set(false);
@@ -6301,6 +6312,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                     {move || show_more_tools.get().then(|| view! {
                                         <div class="wb-menu wb-more-menu" role="menu" aria-label="More tools">
                                             <div class="wb-menu-section-label">"More tools"</div>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Image { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = show_more_tools.try_set(false);
+                                                    if let Some(inp) = image_input_ref.get_untracked() {
+                                                        inp.click();
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::ImagePlus size=14 />
+                                                <span>"Insert image"</span>
+                                                <span class="wb-menu-kbd">"9"</span>
+                                            </button>
                                             <button
                                                 type="button"
                                                 class=move || if active_tool.get() == WhiteboardTool::Frame { "wb-menu-item active" } else { "wb-menu-item" }
@@ -6403,148 +6428,15 @@ pub fn WhiteboardView() -> impl IntoView {
                     let persist_zen = Arc::clone(&persist_for_quick_controls);
                     let persist_view = Arc::clone(&persist_for_quick_controls);
                     let clr = clear_canvas.clone();
-                    let sync_acc = Arc::clone(&sync_for_account);
 
                     (!nb.zen_mode).then(|| view! {
                         <div class="wb-top-right">
-                            {move || match auth.user.get() {
-                                Some(user) => {
-                                    let initial = user
-                                        .email
-                                        .as_deref()
-                                        .and_then(|e| e.chars().next())
-                                        .unwrap_or('U')
-                                        .to_ascii_uppercase();
-                                    let email_txt = user.email.clone().unwrap_or_default();
-                                    let provider_label = user
-                                        .email
-                                        .as_deref()
-                                        .and_then(|e| validate_official_email(e).provider_name)
-                                        .unwrap_or_else(|| "Official Account".to_string());
-                                    let sync_btn = Arc::clone(&sync_acc);
-                                    view! {
-                                        <div class="latex-toolbar-account">
-                                            <button
-                                                id="btn-wb-account-profile"
-                                                type="button"
-                                                class="icon-button latex-toolbar-icon latex-account-profile"
-                                                aria-label="Whiteboard account and cloud sync"
-                                                title="Whiteboard account and cloud sync"
-                                                aria-expanded=move || account_menu_open.get().to_string()
-                                                on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    let _ = show_more_tools.try_set(false);
-                                                    let _ = show_zoom_menu.try_set(false);
-                                                    let _ = account_menu_open.try_update(|v| *v = !*v);
-                                                }
-                                            >
-                                                <span aria-hidden="true">{initial.to_string()}</span>
-                                            </button>
-                                            {move || account_menu_open.get().then(|| {
-                                                let sync_click = Arc::clone(&sync_btn);
-                                                let email_inner = email_txt.clone();
-                                                let provider_inner = provider_label.clone();
-                                                view! {
-                                                    <div class="account-menu-popover" role="menu">
-                                                        <div class="account-profile-row">
-                                                            <div class="account-avatar">{initial.to_string()}</div>
-                                                            <div class="account-info">
-                                                                <span class="account-email">{email_inner}</span>
-                                                                <span class="account-provider-tag">
-                                                                    <Icon kind=IconKind::ShieldCheck size=12 />
-                                                                    <span>{provider_inner}</span>
-                                                                </span>
-                                                            </div>
-                                                        </div>
-                                                        <div class="account-menu-actions">
-                                                            <button
-                                                                type="button"
-                                                                class="btn secondary btn-sm"
-                                                                title="Sync whiteboard with Cloud now"
-                                                                on:click=move |_| {
-                                                                    let _ = account_menu_open.try_set(false);
-                                                                    sync_click();
-                                                                }
-                                                            >
-                                                                <Icon kind=IconKind::Cloud size=13 />
-                                                                <span>{move || match cloud_status.get() {
-                                                                    "syncing" => "Syncing…",
-                                                                    "synced" => "Saved to Cloud",
-                                                                    "error" => "Sync error · Retry",
-                                                                    _ => "Sync Now",
-                                                                }}</span>
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                class="btn secondary btn-sm"
-                                                                on:click=move |_| {
-                                                                    let _ = account_menu_open.try_set(false);
-                                                                    let _ = profile_open.try_set(true);
-                                                                }
-                                                            >
-                                                                <Icon kind=IconKind::User size=13 />
-                                                                <span>"Account details"</span>
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                class="btn quiet btn-sm account-signout"
-                                                                on:click=move |_| {
-                                                                    let _ = account_menu_open.try_set(false);
-                                                                    wasm_bindgen_futures::spawn_local(async move {
-                                                                        auth.sign_out().await;
-                                                                    });
-                                                                }
-                                                            >
-                                                                <Icon kind=IconKind::LogOut size=13 />
-                                                                <span>"Sign Out"</span>
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                }
-                                            })}
-                                        </div>
-                                    }.into_any()
-                                }
-                                None => view! {
-                                    <div class="auth-header-toggle" role="group" aria-label="Whiteboard account">
-                                        <button
-                                            type="button"
-                                            id="btn-signin-wb"
-                                            class="btn quiet btn-sm"
-                                            aria-label="Log in"
-                                            title="Log in"
-                                            on:click=move |_| {
-                                                let _ = auth_modal_mode.try_set(AuthMode::SignIn);
-                                                let _ = auth_modal_open.try_set(true);
-                                            }
-                                        >
-                                            <Icon kind=IconKind::LogIn size=13 />
-                                            <span class="wb-pill-label">"Log In"</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            id="btn-signup-wb"
-                                            class="btn secondary btn-sm"
-                                            aria-label="Sign up"
-                                            title="Sign up"
-                                            on:click=move |_| {
-                                                let _ = auth_modal_mode.try_set(AuthMode::SignUp);
-                                                let _ = auth_modal_open.try_set(true);
-                                            }
-                                        >
-                                            <Icon kind=IconKind::UserPlus size=13 />
-                                            <span class="wb-pill-label">"Sign Up"</span>
-                                        </button>
-                                    </div>
-                                }.into_any(),
-                            }}
                             <div class="wb-menu-wrap">
                                 <button
                                     type="button"
                                     class="wb-pill-btn primary"
                                     title="Canvas settings, Grid, & Export"
                                     on:click=move |_| {
-                                        let _ = account_menu_open.try_set(false);
                                         let _ = show_more_tools.try_set(false);
                                         let _ = show_zoom_menu.try_set(false);
                                         let _ = show_menu.try_update(|v| *v = !*v);
@@ -7283,17 +7175,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let u_fs = u_fill_style.clone();
                                             view! {
                                                 <div class="wb-seg wb-seg-3">
-                                                    {[(FillStyle::Hachure, "Hachure"), (FillStyle::CrossHatch, "Cross"), (FillStyle::Solid, "Solid")].into_iter().map(|(fs, lbl)| {
+                                                    {[
+                                                        (FillStyle::Hachure, "Hachure", IconKind::FillHachure),
+                                                        (FillStyle::CrossHatch, "Cross-hatch", IconKind::FillCrossHatch),
+                                                        (FillStyle::Solid, "Solid", IconKind::FillSolid),
+                                                    ].into_iter().map(|(fs, lbl, icon)| {
                                                         let u = u_fs.clone();
                                                         view! {
                                                             <button
                                                                 type="button"
                                                                 class=move || if default_style.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                                title=lbl
+                                                                aria-label=lbl
                                                                 on:click=move |_| {
                                                                     let _ = default_style.try_update(|s| s.fill_style = fs);
                                                                     u(Rc::new(move |el| el.style.fill_style = fs));
                                                                 }
-                                                            >{lbl}</button>
+                                                            ><Icon kind=icon size=15 /></button>
                                                         }
                                                     }).collect_view()}
                                                 </div>
@@ -8097,7 +7995,8 @@ pub fn WhiteboardView() -> impl IntoView {
 
                             // Selection Actions (Layers, Align, Group, Lock, Duplicate, Delete)
                             {move || {
-                                let sel_count = selected_ids.get().len();
+                                let sel = selected_ids.get();
+                                let sel_count = sel.len();
                                 (sel_count > 0).then(|| {
                                     let z1 = z_ord.clone();
                                     let z2 = z_ord.clone();
@@ -8197,35 +8096,141 @@ pub fn WhiteboardView() -> impl IntoView {
                                         })}
                                         <div class="wb-prop-group">
                                             <span class="wb-prop-label">"Actions"</span>
-                                            <div class="wb-seg wb-seg-4">
-                                                <button type="button" class="wb-seg-btn" title="Group / Ungroup (Ctrl+G)" aria-label="Group or ungroup" on:click=move |_| g()>
-                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                                        <rect x="3" y="3" width="7" height="7" rx="1" />
-                                                        <rect x="14" y="14" width="7" height="7" rx="1" />
-                                                        <path d="M10 6h4a2 2 0 0 1 2 2v6" />
-                                                        <path d="M6 10v6a2 2 0 0 0 2 2h6" />
-                                                    </svg>
-                                                </button>
-                                                <button type="button" class="wb-seg-btn" title="Lock / Unlock (Ctrl+Shift+L)" aria-label="Lock or unlock" on:click=move |_| l()>
-                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                                        <rect x="5" y="11" width="14" height="10" rx="2" />
-                                                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                                                    </svg>
-                                                </button>
-                                                <button type="button" class="wb-seg-btn" title="Duplicate (Ctrl+D)" aria-label="Duplicate" on:click=move |_| d1()>
-                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                                        <rect x="9" y="9" width="13" height="13" rx="2" />
-                                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                                                    </svg>
-                                                </button>
-                                                <button type="button" class="wb-seg-btn danger" title="Delete (Del)" aria-label="Delete" on:click=move |_| d2()>
-                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                                        <path d="M3 6h18" />
-                                                        <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
-                                                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                                                    </svg>
-                                                </button>
-                                            </div>
+                                            {
+                                                let single_image_sel = if sel.len() == 1 {
+                                                    let target_id = sel.iter().next().cloned();
+                                                    target_id.and_then(|id| {
+                                                        notebook.try_with_untracked(|nb| {
+                                                            nb.active_page()
+                                                                .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                                .and_then(|el| match &el.kind {
+                                                                    ElementKind::Image { crop, .. } => {
+                                                                        Some((id.clone(), crop.is_some()))
+                                                                    }
+                                                                    _ => None,
+                                                                })
+                                                        }).flatten()
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                let seg_class = if single_image_sel.is_some() {
+                                                    "wb-seg wb-seg-5"
+                                                } else {
+                                                    "wb-seg wb-seg-4"
+                                                };
+                                                let crop_btn = single_image_sel.as_ref().map(|(img_id, _)| {
+                                                    let id_toggle = img_id.clone();
+                                                    let id_active = img_id.clone();
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class=move || {
+                                                                if cropping_image_id.get().as_deref() == Some(id_active.as_str()) {
+                                                                    "wb-seg-btn active"
+                                                                } else {
+                                                                    "wb-seg-btn"
+                                                                }
+                                                            }
+                                                            title=move || {
+                                                                if cropping_image_id.get().as_deref() == Some(id_toggle.as_str()) {
+                                                                    "Finish cropping (Enter / Esc)"
+                                                                } else {
+                                                                    "Crop image (or double-click image)"
+                                                                }
+                                                            }
+                                                            aria-label="Crop image"
+                                                            on:click={
+                                                                let id_click = img_id.clone();
+                                                                move |_| {
+                                                                    let cur = cropping_image_id.try_get_untracked().flatten();
+                                                                    if cur.as_deref() == Some(id_click.as_str()) {
+                                                                        let _ = cropping_image_id.try_set(None);
+                                                                    } else {
+                                                                        let _ = cropping_image_id.try_set(Some(id_click.clone()));
+                                                                    }
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::Crop size=14 />
+                                                        </button>
+                                                    }
+                                                });
+                                                let reset_crop_btn = single_image_sel.and_then(|(img_id, has_crop)| {
+                                                    if !has_crop {
+                                                        return None;
+                                                    }
+                                                    let id_reset = img_id;
+                                                    let push_reset = push_history;
+                                                    let persist_reset = persist_for_crop.clone();
+                                                    Some(view! {
+                                                        <button
+                                                            type="button"
+                                                            class="wb-seg-btn"
+                                                            style="margin-top: 6px; width: 100%; justify-content: center; gap: 6px;"
+                                                            title="Reset image crop"
+                                                            aria-label="Reset image crop"
+                                                            on:click=move |_| {
+                                                                push_reset();
+                                                                let ts = now_ms();
+                                                                let mut updated_nb = None;
+                                                                let _ = notebook.try_update(|nb_mut| {
+                                                                    if let Some(p) = nb_mut.active_page_mut() {
+                                                                        if let Some(target) = p.elements.iter_mut().find(|e| e.id == id_reset) {
+                                                                            geometry::reset_image_crop(target);
+                                                                            target.updated_at = ts;
+                                                                        }
+                                                                        p.updated_at = ts;
+                                                                        nb_mut.updated_at = ts;
+                                                                        updated_nb = Some(nb_mut.clone());
+                                                                    }
+                                                                });
+                                                                if let Some(nb_save) = updated_nb {
+                                                                    persist_reset(&nb_save);
+                                                                }
+                                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::RotateCcw size=13 />
+                                                            <span>"Reset crop"</span>
+                                                        </button>
+                                                    })
+                                                });
+                                                view! {
+                                                    <div class=seg_class>
+                                                        {crop_btn}
+                                                        <button type="button" class="wb-seg-btn" title="Group / Ungroup (Ctrl+G)" aria-label="Group or ungroup" on:click=move |_| g()>
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                <rect x="3" y="3" width="7" height="7" rx="1" />
+                                                                <rect x="14" y="14" width="7" height="7" rx="1" />
+                                                                <path d="M10 6h4a2 2 0 0 1 2 2v6" />
+                                                                <path d="M6 10v6a2 2 0 0 0 2 2h6" />
+                                                            </svg>
+                                                        </button>
+                                                        <button type="button" class="wb-seg-btn" title="Lock / Unlock (Ctrl+Shift+L)" aria-label="Lock or unlock" on:click=move |_| l()>
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                <rect x="5" y="11" width="14" height="10" rx="2" />
+                                                                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                                                            </svg>
+                                                        </button>
+                                                        <button type="button" class="wb-seg-btn" title="Duplicate (Ctrl+D)" aria-label="Duplicate" on:click=move |_| d1()>
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                <rect x="9" y="9" width="13" height="13" rx="2" />
+                                                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                                            </svg>
+                                                        </button>
+                                                        <button type="button" class="wb-seg-btn danger" title="Delete (Del)" aria-label="Delete" on:click=move |_| d2()>
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                <path d="M3 6h18" />
+                                                                <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                                                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                                                            </svg>
+                                                        </button>
+                                                    </div>
+                                                    {reset_crop_btn}
+                                                }
+                                            }
                                         </div>
                                     }
                                 })

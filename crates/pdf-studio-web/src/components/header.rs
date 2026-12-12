@@ -23,7 +23,6 @@ pub fn Header(
     on_open_profile: Callback<()>,
 ) -> impl IntoView {
     let auth = use_auth();
-    let _ = on_open_profile;
     let theme = RwSignal::new(get_stored_theme());
 
     // Keep header icon synced when SettingsModal changes theme
@@ -76,10 +75,38 @@ pub fn Header(
                     <OfflineIndicator />
                     {move || {
                         let mode = app_mode.get();
-                        if (mode != AppMode::LatexStudio && mode != AppMode::Whiteboard)
-                            || auth.user.get().is_some()
-                        {
+                        if mode != AppMode::LatexStudio && mode != AppMode::Whiteboard {
                             return None;
+                        }
+                        if let Some(user) = auth.user.get() {
+                            let initial = user
+                                .email
+                                .as_deref()
+                                .and_then(|e| e.chars().next())
+                                .unwrap_or('U')
+                                .to_ascii_uppercase()
+                                .to_string();
+                            let email_title = user
+                                .email
+                                .clone()
+                                .unwrap_or_else(|| "Signed in · Cloud sync active".to_string());
+                            return Some(view! {
+                                <button
+                                    type="button"
+                                    class="btn quiet btn-sm"
+                                    disabled=move || is_processing.get()
+                                    on:click=move |_| on_open_profile.run(())
+                                    title=format!("Account & cloud sync ({email_title})")
+                                    aria-label="Account and cloud sync"
+                                >
+                                    <span
+                                        class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-primary text-primary-foreground text-[11px] font-semibold"
+                                        aria-hidden="true"
+                                    >{initial}</span>
+                                    <Icon kind=IconKind::Cloud size=13 />
+                                    <span class="hide-sm">"Synced"</span>
+                                </button>
+                            }.into_any());
                         }
                         Some(view! {
                             <button
@@ -87,12 +114,13 @@ pub fn Header(
                                 class="btn quiet btn-sm"
                                 disabled=move || is_processing.get()
                                 on:click=move |_| on_open_auth.run(())
-                                aria-label="Sign in to sync projects"
+                                aria-label="Sign in or sign up to sync projects"
+                                title="Sign in / Sign up"
                             >
                                 <Icon kind=IconKind::LogIn size=14 />
                                 <span class="hide-sm">"Sign in"</span>
                             </button>
-                        })
+                        }.into_any())
                     }}
                     <button
                         type="button"
