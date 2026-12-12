@@ -55,6 +55,10 @@ pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
 pub struct RenderOverlay<'a> {
     pub selected_ids: &'a HashSet<String>,
     pub marquee: Option<(f64, f64, f64, f64)>,
+    pub lasso_points: Option<&'a [[f64; 2]]>,
+    pub laser_trail: &'a [TrailPoint],
+    pub eraser_trail: &'a [TrailPoint],
+    pub now_ms: f64,
     pub editing_text_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
@@ -138,6 +142,30 @@ pub fn render_page_to_canvas(
         ctx.stroke_rect(rx, ry, rw, rh);
         ctx.restore();
     }
+
+    // Lasso polygon overlay
+    if let Some(poly) = overlay.lasso_points {
+        draw_lasso_overlay(&ctx, poly, page.camera.zoom);
+    }
+
+    // Laser pointer fading trail
+    if !overlay.laser_trail.is_empty() {
+        draw_laser_trail(&ctx, overlay.laser_trail, overlay.now_ms, page.camera.zoom);
+    }
+
+    // Eraser drag trail
+    if !overlay.eraser_trail.is_empty() {
+        draw_eraser_trail(
+            &ctx,
+            overlay.eraser_trail,
+            overlay.now_ms,
+            page.camera.zoom,
+            overlay.is_dark,
+        );
+    }
+
+    ctx.restore();
+}
 
     ctx.restore();
 }

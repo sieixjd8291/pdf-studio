@@ -17,9 +17,9 @@ use export::{
     trigger_download_bytes, trigger_download_data_url,
 };
 use geometry::{
-    apply_resize_to_element, elements_in_marquee, fit_camera_to_page, hit_test_handle,
-    hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds, snap_coord,
-    world_to_screen, ResizeHandle,
+    apply_resize_to_element, elements_in_lasso, elements_in_marquee, fit_camera_to_page,
+    hit_test_handle, hit_test_page, normalize_element_bounds, screen_to_world, selection_bounds,
+    snap_coord, try_recognize_drawn_shape, world_to_screen, ResizeHandle,
 };
 use history::HistoryStack;
 use leptos::prelude::*;
@@ -28,7 +28,7 @@ use pdf_studio_core::whiteboard::{
     ArrowRouting, Arrowhead, ElementKind, ElementStyle, FillStyle, FontFamily, NotebookWorkspace,
     StrokeStyle, TextAlign, WhiteboardElement, WhiteboardPage, WhiteboardTool,
 };
-use renderer::{preload_whiteboard_image, render_page_to_canvas, RenderOverlay};
+use renderer::{preload_whiteboard_image, render_page_to_canvas, RenderOverlay, TrailPoint};
 use sidebar::NotebookSidebar;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -84,6 +84,10 @@ enum DragAction {
         curr_wx: f64,
         curr_wy: f64,
     },
+    Lasso {
+        points: Vec<[f64; 2]>,
+    },
+    Laser,
     Erase,
 }
 
@@ -230,6 +234,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let is_dark = RwSignal::new(resolve_theme(get_stored_theme()) == "dark");
     let space_down = RwSignal::new(false);
     let show_menu = RwSignal::new(false);
+    let show_more_tools = RwSignal::new(false);
+    let draw_to_shape = RwSignal::new(true);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
     let render_tick = RwSignal::new(0u64);
     // Canvas-only text may not trigger web font downloads before the first paint.
@@ -258,6 +264,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let clipboard: Rc<RefCell<Vec<WhiteboardElement>>> = Rc::new(RefCell::new(Vec::new()));
     let drag_state: Rc<RefCell<DragAction>> = Rc::new(RefCell::new(DragAction::None));
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
+    let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
+    let eraser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
@@ -315,6 +323,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
         let drag_rc = drag_state.clone();
+        let laser_rc = laser_trail.clone();
+        let eraser_rc = eraser_trail.clone();
         move || {
             if *raf_flag.borrow() {
                 return;
@@ -322,6 +332,8 @@ pub fn WhiteboardView() -> impl IntoView {
             *raf_flag.borrow_mut() = true;
             let flag_inner = raf_flag.clone();
             let drag_inner = drag_rc.clone();
+            let laser_inner = laser_rc.clone();
+            let eraser_inner = eraser_rc.clone();
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once(move || {
                     *flag_inner.borrow_mut() = false;
@@ -350,25 +362,38 @@ pub fn WhiteboardView() -> impl IntoView {
                         .try_get_untracked()
                         .flatten()
                         .map(|e| e.element_id);
-                    let marquee = match &*drag_inner.borrow() {
+                    let now = now_ms() as f64;
+                    laser_inner.borrow_mut().retain(|p| now - p.t < 1050.0);
+                    eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
+                    let laser_snap = laser_inner.borrow().clone();
+                    let eraser_snap = eraser_inner.borrow().clone();
+                    let (marquee, lasso_snap) = match &*drag_inner.borrow() {
                         DragAction::Marquee {
                             start_wx,
                             start_wy,
                             curr_wx,
                             curr_wy,
-                        } => Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
-                        _ => None,
+                        } => (Some((*start_wx, *start_wy, *curr_wx, *curr_wy)), None),
+                        DragAction::Lasso { points } => (None, Some(points.clone())),
+                        _ => (None, None),
                     };
 
                     let canvas_el: &HtmlCanvasElement = &canvas;
                     let overlay = RenderOverlay {
                         selected_ids: &sel,
                         marquee,
+                        lasso_points: lasso_snap.as_deref(),
+                        laser_trail: &laser_snap,
+                        eraser_trail: &eraser_snap,
+                        now_ms: now,
                         editing_text_id: edit_id.as_deref(),
                         is_dark: dark,
                         on_image_loaded: None,
                     };
                     render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                    if !laser_snap.is_empty() || !eraser_snap.is_empty() {
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    }
                 });
                 let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
                 cb.forget();
@@ -739,6 +764,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = selected_ids.try_set(HashSet::new());
                         let _ = active_tool.try_set(WhiteboardTool::Select);
                         let _ = show_menu.try_set(false);
+                        let _ = show_more_tools.try_set(false);
                         return;
                     }
 
@@ -935,6 +961,18 @@ pub fn WhiteboardView() -> impl IntoView {
                         "e" | "0" => {
                             let _ = active_tool.try_set(WhiteboardTool::Eraser);
                         }
+                        "f" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Frame);
+                        }
+                        "k" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Laser);
+                        }
+                        "s" => {
+                            let _ = active_tool.try_set(WhiteboardTool::Lasso);
+                        }
+                        "b" => {
+                            let _ = active_tool.try_set(WhiteboardTool::BucketFill);
+                        }
                         "backspace" | "delete" => {
                             ev.prevent_default();
                             del_kb();
@@ -1053,10 +1091,14 @@ pub fn WhiteboardView() -> impl IntoView {
     let on_pointer_down = {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
+        let laser_rc = laser_trail.clone();
+        let redraw = schedule_redraw.clone();
+        let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
         move |ev: web_sys::PointerEvent| {
             let _ = show_menu.try_set(false);
+            let _ = show_more_tools.try_set(false);
             if editing_text.try_get_untracked().flatten().is_some() {
                 commit_txt();
             }
@@ -1150,6 +1192,65 @@ pub fn WhiteboardView() -> impl IntoView {
                     orig_cx: page.camera.x,
                     orig_cy: page.camera.y,
                 };
+                return;
+            }
+
+            if tool == WhiteboardTool::Laser {
+                laser_rc.borrow_mut().push(TrailPoint {
+                    x: raw_wx,
+                    y: raw_wy,
+                    t: ts as f64,
+                });
+                *drag_rc.borrow_mut() = DragAction::Laser;
+                redraw();
+                return;
+            }
+
+            if tool == WhiteboardTool::Lasso {
+                if !ev.shift_key() {
+                    let _ = selected_ids.try_set(HashSet::new());
+                }
+                *drag_rc.borrow_mut() = DragAction::Lasso {
+                    points: vec![[raw_wx, raw_wy]],
+                };
+                redraw();
+                return;
+            }
+
+            if tool == WhiteboardTool::BucketFill {
+                if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
+                    if !hit.locked {
+                        let hid = hit.id.clone();
+                        let style = default_style.try_get_untracked().unwrap_or_default();
+                        let fill_c = if style.fill_color == "transparent" || style.fill_color.is_empty() {
+                            style.stroke_color.clone()
+                        } else {
+                            style.fill_color.clone()
+                        };
+                        let fill_s = if style.fill_color == "transparent" {
+                            FillStyle::Solid
+                        } else {
+                            style.fill_style
+                        };
+                        push();
+                        let mut updated_nb = None;
+                        let _ = notebook.try_update(|nb_mut| {
+                            if let Some(p) = nb_mut.active_page_mut() {
+                                if let Some(el) = p.elements.iter_mut().find(|e| e.id == hid) {
+                                    el.style.fill_color = fill_c.clone();
+                                    el.style.fill_style = fill_s;
+                                    el.updated_at = ts;
+                                }
+                                p.updated_at = ts;
+                                nb_mut.updated_at = ts;
+                                updated_nb = Some(nb_mut.clone());
+                            }
+                        });
+                        if let Some(saved) = updated_nb {
+                            persist(&saved);
+                        }
+                    }
+                }
                 return;
             }
 
@@ -1346,6 +1447,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     points: vec![[0.0, 0.0]],
                     pressures: vec![init_p],
                 },
+                WhiteboardTool::Frame => {
+                    let count = page
+                        .elements
+                        .iter()
+                        .filter(|e| matches!(e.kind, ElementKind::Frame { .. }))
+                        .count()
+                        + 1;
+                    ElementKind::Frame {
+                        label: format!("Frame {count}"),
+                    }
+                }
                 _ => return,
             };
 
@@ -1395,6 +1507,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let on_pointer_move = {
         let drag_rc = drag_state.clone();
         let tracker_rc = touch_tracker.clone();
+        let laser_rc = laser_trail.clone();
         let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
@@ -1641,6 +1754,40 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
                 }
+                DragAction::Lasso { mut points } => {
+                    if let Some(nb) = notebook.try_get_untracked() {
+                        if let Some(p) = nb.active_page() {
+                            let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
+                            let min_d = (2.5 / p.camera.zoom.max(0.25)).clamp(1.0, 6.0);
+                            if points
+                                .last()
+                                .map(|last| (raw_wx - last[0]).hypot(raw_wy - last[1]) >= min_d)
+                                .unwrap_or(true)
+                            {
+                                points.push([raw_wx, raw_wy]);
+                            }
+                            let ids = elements_in_lasso(p, &points);
+                            let _ = selected_ids.try_set(ids);
+                            *drag_rc.borrow_mut() = DragAction::Lasso { points };
+                            redraw();
+                        }
+                    }
+                }
+                DragAction::Laser => {
+                    if let Some(nb) = notebook.try_get_untracked() {
+                        if let Some(p) = nb.active_page() {
+                            let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                            let t_now = now_ms() as f64;
+                            let mut tr = laser_rc.borrow_mut();
+                            for (ssx, ssy, _) in samples {
+                                let (wx, wy) = screen_to_world(&p.camera, ssx, ssy);
+                                tr.push(TrailPoint { x: wx, y: wy, t: t_now });
+                            }
+                            drop(tr);
+                            redraw();
+                        }
+                    }
+                }
                 DragAction::Erase => {
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
@@ -1674,10 +1821,26 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             match action {
                 DragAction::Create { element_id, .. } => {
+                    let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
+                    let convert_shape = curr_tool == WhiteboardTool::Pencil
+                        && draw_to_shape.try_get_untracked().unwrap_or(true);
                     let mut updated_nb = None;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             if let Some(el) = p.elements.iter_mut().find(|e| e.id == element_id) {
+                                if convert_shape {
+                                    if let ElementKind::Freehand { ref points, .. } = el.kind {
+                                        if let Some((new_kind, nx, ny, nw, nh)) =
+                                            try_recognize_drawn_shape(el.x, el.y, points)
+                                        {
+                                            el.kind = new_kind;
+                                            el.x = nx;
+                                            el.y = ny;
+                                            el.width = nw;
+                                            el.height = nh;
+                                        }
+                                    }
+                                }
                                 normalize_element_bounds(el);
                                 if el.width.abs() < 4.0 && el.height.abs() < 4.0 {
                                     if !matches!(el.kind, ElementKind::Freehand { .. }) {
@@ -1695,7 +1858,6 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some(nb) = updated_nb {
                         persist(&nb);
                     }
-                    let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
                     let locked = tool_locked.try_get_untracked().unwrap_or(false);
                     if curr_tool == WhiteboardTool::Pencil {
                         let _ = selected_ids.try_set(HashSet::new());
@@ -1724,7 +1886,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         persist(&nb);
                     }
                 }
-                DragAction::Marquee { .. } => {
+                DragAction::Marquee { .. } | DragAction::Lasso { .. } | DragAction::Laser => {
                     redraw();
                 }
                 _ => {}
@@ -2054,7 +2216,11 @@ pub fn WhiteboardView() -> impl IntoView {
         !selected_ids.get().is_empty()
             || !matches!(
                 active_tool.get(),
-                WhiteboardTool::Select | WhiteboardTool::Hand | WhiteboardTool::Eraser
+                WhiteboardTool::Select
+                    | WhiteboardTool::Hand
+                    | WhiteboardTool::Eraser
+                    | WhiteboardTool::Laser
+                    | WhiteboardTool::Lasso
             )
     });
 
@@ -2225,6 +2391,100 @@ pub fn WhiteboardView() -> impl IntoView {
                                         </button>
                                     }
                                 }).collect_view()}
+                                <div class="wb-dock-sep" />
+                                <div class="wb-more-wrap">
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            let more_active = matches!(
+                                                active_tool.get(),
+                                                WhiteboardTool::Frame
+                                                    | WhiteboardTool::Laser
+                                                    | WhiteboardTool::Lasso
+                                                    | WhiteboardTool::BucketFill
+                                            );
+                                            if show_more_tools.get() || more_active {
+                                                "wb-dock-btn active"
+                                            } else {
+                                                "wb-dock-btn"
+                                            }
+                                        }
+                                        title="More tools (Frame, Laser, Lasso, Fill)"
+                                        aria-label="More tools"
+                                        on:click=move |_| {
+                                            let _ = show_menu.try_set(false);
+                                            let _ = show_more_tools.try_update(|v| *v = !*v);
+                                        }
+                                    >
+                                        <Icon kind=IconKind::MoreHorizontal size=16 />
+                                        <span class="wb-tooltip">"More tools"</span>
+                                    </button>
+                                    {move || show_more_tools.get().then(|| view! {
+                                        <div class="wb-menu wb-more-menu" role="menu" aria-label="More tools">
+                                            <div class="wb-menu-section-label">"More tools"</div>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Frame { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = active_tool.try_set(WhiteboardTool::Frame);
+                                                    let _ = show_more_tools.try_set(false);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Frame size=14 />
+                                                <span>"Frame tool"</span>
+                                                <span class="wb-menu-kbd">"F"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Laser { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = active_tool.try_set(WhiteboardTool::Laser);
+                                                    let _ = show_more_tools.try_set(false);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Sparkles size=14 />
+                                                <span>"Laser pointer"</span>
+                                                <span class="wb-menu-kbd">"K"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Lasso { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = active_tool.try_set(WhiteboardTool::Lasso);
+                                                    let _ = show_more_tools.try_set(false);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Lasso size=14 />
+                                                <span>"Lasso selection"</span>
+                                                <span class="wb-menu-kbd">"S"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::BucketFill { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = active_tool.try_set(WhiteboardTool::BucketFill);
+                                                    let _ = show_more_tools.try_set(false);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::PaintBucket size=14 />
+                                                <span>"Bucket fill"</span>
+                                                <span class="wb-menu-kbd">"B"</span>
+                                            </button>
+                                            <div class="wb-menu-sep" />
+                                            <button
+                                                type="button"
+                                                class=move || if draw_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = draw_to_shape.try_update(|v| *v = !*v);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Wand2 size=14 />
+                                                <span>"Draw-to-shape"</span>
+                                                <span class="wb-menu-kbd">{move || if draw_to_shape.get() { "On" } else { "Off" }}</span>
+                                            </button>
+                                        </div>
+                                    })}
+                                </div>
                             </div>
                         }
                     })
@@ -2242,60 +2502,13 @@ pub fn WhiteboardView() -> impl IntoView {
 
                     (!nb.zen_mode).then(|| view! {
                         <div class="wb-top-right">
-                            <button
-                                type="button"
-                                class=move || {
-                                    let on = notebook.get().active_page().map(|p| p.grid_enabled).unwrap_or(true);
-                                    if on { "wb-pill-btn active" } else { "wb-pill-btn" }
-                                }
-                                title="Toggle grid (Ctrl+')"
-                                on:click=move |_| {
-                                    let mut out = None;
-                                    let _ = notebook.try_update(|nb_m| {
-                                        if let Some(p) = nb_m.active_page_mut() {
-                                            p.grid_enabled = !p.grid_enabled;
-                                            out = Some(nb_m.clone());
-                                        }
-                                    });
-                                    if let Some(saved) = out {
-                                        persist_grid(&saved);
-                                    }
-                                }
-                            >
-                                <Icon kind=IconKind::Grid size=14 />
-                                <span class="wb-pill-label">"Grid"</span>
-                            </button>
-
-                            <button
-                                type="button"
-                                class=move || {
-                                    let on = notebook.get().active_page().map(|p| p.snap_to_grid).unwrap_or(false);
-                                    if on { "wb-pill-btn active" } else { "wb-pill-btn" }
-                                }
-                                title="Snap objects to grid"
-                                on:click=move |_| {
-                                    let mut out = None;
-                                    let _ = notebook.try_update(|nb_m| {
-                                        if let Some(p) = nb_m.active_page_mut() {
-                                            p.snap_to_grid = !p.snap_to_grid;
-                                            out = Some(nb_m.clone());
-                                        }
-                                    });
-                                    if let Some(saved) = out {
-                                        persist_snap(&saved);
-                                    }
-                                }
-                            >
-                                <Icon kind=IconKind::Magnet size=14 />
-                                <span class="wb-pill-label">"Snap"</span>
-                            </button>
-
                             <div class="wb-menu-wrap">
                                 <button
                                     type="button"
                                     class="wb-pill-btn primary"
-                                    title="Canvas settings & Export"
+                                    title="Canvas settings, Grid, & Export"
                                     on:click=move |_| {
+                                        let _ = show_more_tools.try_set(false);
                                         let _ = show_menu.try_update(|v| *v = !*v);
                                     }
                                 >
@@ -2304,15 +2517,62 @@ pub fn WhiteboardView() -> impl IntoView {
                                 </button>
 
                                 {move || show_menu.get().then(|| {
+                                    let p_grid = persist_grid.clone();
+                                    let p_snap = persist_snap.clone();
                                     let p_bg = persist_bg.clone();
                                     let p_zen = persist_zen.clone();
                                     let p_view = persist_view.clone();
                                     let clr_fn = clr.clone();
-                                    let curr_bg = notebook.get().active_page().and_then(|p| p.background_color.clone());
-                                    let is_view = notebook.get().view_mode;
+                                    let nb_now = notebook.get();
+                                    let curr_bg = nb_now.active_page().and_then(|p| p.background_color.clone());
+                                    let grid_on = nb_now.active_page().map(|p| p.grid_enabled).unwrap_or(true);
+                                    let snap_on = nb_now.active_page().map(|p| p.snap_to_grid).unwrap_or(false);
+                                    let is_view = nb_now.view_mode;
 
                                     view! {
                                         <div class="wb-menu">
+                                            <div class="wb-menu-section-label">"Canvas & Grid"</div>
+                                            <button
+                                                type="button"
+                                                class=if grid_on { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let mut out = None;
+                                                    let _ = notebook.try_update(|nb_m| {
+                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                            p.grid_enabled = !p.grid_enabled;
+                                                            out = Some(nb_m.clone());
+                                                        }
+                                                    });
+                                                    if let Some(saved) = out {
+                                                        p_grid(&saved);
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Grid size=14 />
+                                                <span>{if grid_on { "Grid: On" } else { "Grid: Off" }}</span>
+                                                <span class="wb-menu-kbd">"Ctrl+'"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=if snap_on { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let mut out = None;
+                                                    let _ = notebook.try_update(|nb_m| {
+                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                            p.snap_to_grid = !p.snap_to_grid;
+                                                            out = Some(nb_m.clone());
+                                                        }
+                                                    });
+                                                    if let Some(saved) = out {
+                                                        p_snap(&saved);
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Magnet size=14 />
+                                                <span>{if snap_on { "Snap to grid: On" } else { "Snap to grid: Off" }}</span>
+                                            </button>
+
+                                            <div class="wb-menu-sep" />
                                             <div class="wb-menu-section-label">"Canvas background"</div>
                                             <div class="wb-bg-swatches">
                                                 {CANVAS_BG_SWATCHES.into_iter().map(|(label, bg_opt)| {
