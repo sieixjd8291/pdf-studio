@@ -590,6 +590,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let default_text_align = RwSignal::new(TextAlign::Left);
     let is_dark = RwSignal::new(resolve_theme(get_stored_theme()) == "dark");
     let space_down = RwSignal::new(false);
+    let is_panning_ui = RwSignal::new(false);
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
@@ -2582,6 +2583,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
 
             if is_pan {
+                let _ = is_panning_ui.try_set(true);
                 if let Some(ov) = overlay_canvas_ref.get_untracked() {
                     clear_overlay_canvas(&ov);
                 }
@@ -3273,6 +3275,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if let Some(ov) = overlay_canvas_ref.get_untracked() {
                     clear_overlay_canvas(&ov);
                 }
+                let _ = is_panning_ui.try_set(true);
                 let _ = notebook.try_with_untracked(|nb| {
                     if let Some(p) = nb.active_page() {
                         *drag_rc.borrow_mut() = DragAction::Pan {
@@ -3356,7 +3359,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some((snap_cx, snap_cy)) = pan_cache_origin.get_value() {
                                 let cdx = new_cx - snap_cx;
                                 let cdy = new_cy - snap_cy;
-                                if cdx.abs() <= css_w * 0.35 && cdy.abs() <= css_h * 0.35 {
+                                if cdx.abs() <= css_w * 0.65 && cdy.abs() <= css_h * 0.65 {
                                     pan_cache_canvas.with_value(|cache_opt| {
                                         if let Some(cache) = cache_opt.as_ref() {
                                             fast_blitted = render_pan_preview_from_cache(
@@ -4110,6 +4113,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     moved,
                     ..
                 } => {
+                    let _ = is_panning_ui.try_set(false);
                     pan_cache_origin.set_value(None);
                     if is_right_button && moved {
                         *suppress_ctx_rc.borrow_mut() = true;
@@ -4779,7 +4783,11 @@ pub fn WhiteboardView() -> impl IntoView {
     });
 
     let cursor_style = Signal::derive(move || {
-        if notebook.get().view_mode || space_down.get() || active_tool.get() == WhiteboardTool::Hand
+        if is_panning_ui.get() {
+            "grabbing"
+        } else if notebook.get().view_mode
+            || space_down.get()
+            || active_tool.get() == WhiteboardTool::Hand
         {
             "grab"
         } else if active_tool.get() == WhiteboardTool::Select {
