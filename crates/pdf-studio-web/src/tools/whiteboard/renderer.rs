@@ -973,7 +973,7 @@ pub fn render_active_stroke_incremental(
     brush_cursor: Option<BrushCursorOverlay<'_>>,
     is_dark: bool,
 ) -> usize {
-    let ElementKind::Freehand { points, .. } = &active_el.kind else {
+    let ElementKind::Freehand { points, pressures } = &active_el.kind else {
         render_active_stroke_to_overlay(
             overlay_canvas,
             page,
@@ -987,8 +987,7 @@ pub fn render_active_stroke_incremental(
         return 0;
     };
     let n = points.len();
-    let can_incremental = !active_el.style.simulate_pressure
-        && matches!(active_el.style.stroke_style, StrokeStyle::Solid)
+    let can_incremental = matches!(active_el.style.stroke_style, StrokeStyle::Solid)
         && active_el.style.opacity >= 0.99
         && active_el.angle.abs() <= 1e-5;
 
@@ -1022,12 +1021,6 @@ pub fn render_active_stroke_incremental(
     };
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
-    ctx.set_image_smoothing_enabled(true);
-    let _ = js_sys::Reflect::set(
-        ctx.as_ref(),
-        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("high"),
-    );
     ctx.save();
     let snap_x = (page.camera.x * dpr).round() / dpr;
     let snap_y = (page.camera.y * dpr).round() / dpr;
@@ -1037,41 +1030,71 @@ pub fn render_active_stroke_incremental(
     let stroke = resolve_theme_stroke(&active_el.style.stroke_color, is_dark);
     let base_w = active_el.style.stroke_width.max(1.0);
     ctx.set_stroke_style_str(&stroke);
-    ctx.set_line_width(base_w);
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
     set_stroke_dash(&ctx, StrokeStyle::Solid, base_w);
 
-    ctx.begin_path();
     let start_i = prev_count.max(1);
-    let mut started = false;
-    for i in start_i..n {
-        if i == 1 {
-            let p0 = points[0];
-            let p1 = points[1];
-            let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
-            let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
-            ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
-            ctx.line_to(mid_x, mid_y);
-            started = true;
-        } else {
-            let p_prev2 = points[i - 2];
-            let p_prev1 = points[i - 1];
-            let p_cur = points[i];
-            let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
-            let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
-            let cx_p = active_el.x + p_prev1[0];
-            let cy_p = active_el.y + p_prev1[1];
-            let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
-            let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
-            if !started {
+    if active_el.style.simulate_pressure {
+        for i in start_i..n {
+            let p_val = pressures.get(i).copied().unwrap_or(0.5).clamp(0.05, 1.0);
+            let seg_w = (base_w * (0.35 + 1.15 * p_val)).max(0.8);
+            ctx.set_line_width(seg_w);
+            ctx.begin_path();
+            if i == 1 {
+                let p0 = points[0];
+                let p1 = points[1];
+                let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
+                let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
+                ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
+                ctx.line_to(mid_x, mid_y);
+            } else {
+                let p_prev2 = points[i - 2];
+                let p_prev1 = points[i - 1];
+                let p_cur = points[i];
+                let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
+                let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
+                let cx_p = active_el.x + p_prev1[0];
+                let cy_p = active_el.y + p_prev1[1];
+                let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
+                let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
                 ctx.move_to(m0x, m0y);
-                started = true;
+                ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
             }
-            ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
+            ctx.stroke();
         }
+    } else {
+        ctx.set_line_width(base_w);
+        ctx.begin_path();
+        let mut started = false;
+        for i in start_i..n {
+            if i == 1 {
+                let p0 = points[0];
+                let p1 = points[1];
+                let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
+                let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
+                ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
+                ctx.line_to(mid_x, mid_y);
+                started = true;
+            } else {
+                let p_prev2 = points[i - 2];
+                let p_prev1 = points[i - 1];
+                let p_cur = points[i];
+                let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
+                let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
+                let cx_p = active_el.x + p_prev1[0];
+                let cy_p = active_el.y + p_prev1[1];
+                let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
+                let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
+                if !started {
+                    ctx.move_to(m0x, m0y);
+                    started = true;
+                }
+                ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
+            }
+        }
+        ctx.stroke();
     }
-    ctx.stroke();
     ctx.restore();
     n
 }

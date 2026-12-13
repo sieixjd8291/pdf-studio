@@ -1919,6 +1919,9 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let mut s_xx = 0.0;
     let mut s_xy = 0.0;
     let mut s_yy = 0.0;
+    let mut prev_sx = 0i8;
+    let mut prev_sy = 0i8;
+    let mut axis_reversals = 0usize;
     for i in 0..points.len() {
         let p = points[i];
         min_x = min_x.min(p[0]);
@@ -1936,12 +1939,26 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
                 s_xy += dx * dy / seg;
                 s_yy += dy * dy / seg;
             }
+            if dx.abs() > 2.0 {
+                let sx = if dx > 0.0 { 1 } else { -1 };
+                if prev_sx != 0 && sx != prev_sx {
+                    axis_reversals += 1;
+                }
+                prev_sx = sx;
+            }
+            if dy.abs() > 2.0 {
+                let sy = if dy > 0.0 { 1 } else { -1 };
+                if prev_sy != 0 && sy != prev_sy {
+                    axis_reversals += 1;
+                }
+                prev_sy = sy;
+            }
         }
     }
     let bw = (max_x - min_x).max(0.0);
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
-    if path_len < 65.0 || bw.max(bh) < 14.0 || diag < 16.0 {
+    if axis_reversals < 3 || path_len < 65.0 || bw.max(bh) < 14.0 || diag < 16.0 {
         return false;
     }
     // Tight ink density: straight strokes ~1.0, letters/loops ~1.3..2.3, 3+ pass scratches >= 2.55
