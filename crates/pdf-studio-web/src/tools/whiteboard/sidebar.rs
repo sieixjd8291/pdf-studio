@@ -1090,28 +1090,31 @@ pub fn NotebookSidebar(
                 </button>
             </div>
 
-            {move || undo_banner.get().map(|banner| view! {
-                <div class="wb-undo-banner" role="status" aria-live="polite">
-                    <span class="wb-undo-banner-text">{banner.label}</span>
-                    <button
-                        type="button"
-                        class="wb-undo-banner-btn"
-                        on:click=on_undo_delete
-                    >
-                        <Icon kind=IconKind::Undo2 size=12 />
-                        <span>"Undo"</span>
-                    </button>
-                    <button
-                        type="button"
-                        class="wb-tree-mini-btn"
-                        title="Dismiss"
-                        aria-label="Dismiss undo notice"
-                        on:click=move |_| undo_banner.set(None)
-                    >
-                        <Icon kind=IconKind::X size=11 />
-                    </button>
-                </div>
-            })}
+            {
+                let on_undo_cb = Callback::new(on_undo_delete);
+                move || undo_banner.get().map(move |banner| view! {
+                    <div class="wb-undo-banner" role="status" aria-live="polite">
+                        <span class="wb-undo-banner-text">{banner.label}</span>
+                        <button
+                            type="button"
+                            class="wb-undo-banner-btn"
+                            on:click=move |ev| on_undo_cb.run(ev)
+                        >
+                            <Icon kind=IconKind::Undo2 size=12 />
+                            <span>"Undo"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="wb-tree-mini-btn"
+                            title="Dismiss"
+                            aria-label="Dismiss undo notice"
+                            on:click=move |_| undo_banner.set(None)
+                        >
+                            <Icon kind=IconKind::X size=11 />
+                        </button>
+                    </div>
+                })
+            }
 
             {move || status_note.get().map(|msg| view! {
                 <div class="wb-sidebar-status" role="status">{msg}</div>

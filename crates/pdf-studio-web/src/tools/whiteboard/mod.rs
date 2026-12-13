@@ -665,6 +665,7 @@ pub fn WhiteboardView() -> impl IntoView {
             WhiteboardTool::StickyNote => "Sticky Note — N",
             WhiteboardTool::Laser => "Laser Pointer — K",
             WhiteboardTool::BucketFill => "Bucket Fill — G",
+            WhiteboardTool::Custom(_) => "Custom Tool",
         }
     };
     let switch_tool = move |target: WhiteboardTool| {
