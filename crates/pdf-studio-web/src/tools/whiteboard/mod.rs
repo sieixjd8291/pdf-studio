@@ -998,6 +998,8 @@ pub fn WhiteboardView() -> impl IntoView {
         last_known_element_ids.set_value(ids);
     };
 
+    let upload_in_flight = StoredValue::new(false);
+
     // Fast coalescing local + cloud persistence: short 250ms debounce so edits flush rapidly
     // without stalling behind requestIdleCallback, and cloud_status only reports "synced"
     // after a confirmed 2xx Supabase Storage upload.
@@ -1008,6 +1010,7 @@ pub fn WhiteboardView() -> impl IntoView {
             if let Some(u) = auth.user.try_get_untracked().flatten() {
                 let uid = u.uid.clone();
                 let tombs = page_tombstones.get_value();
+                upload_in_flight.set_value(true);
                 let _ = cloud_status.try_set("syncing");
                 enqueue_cloud_notebook_save_with_callback(
                     uid.clone(),
@@ -1020,6 +1023,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             .flatten()
                             .is_some_and(|cur| cur.uid == uid)
                         {
+                            upload_in_flight.set_value(false);
                             return;
                         }
                         match res {
@@ -1041,11 +1045,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }
                                 if local_dirty_rev.get_value() == expected_rev {
+                                    upload_in_flight.set_value(false);
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
+                                } else {
+                                    upload_in_flight.set_value(false);
                                 }
                             }
                             Err(err) => {
+                                upload_in_flight.set_value(false);
                                 local_dirty.set_value(true);
                                 let _ = cloud_status.try_set("error");
                                 if show_error_toast {
@@ -1056,6 +1064,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     },
                 );
             } else {
+                upload_in_flight.set_value(false);
                 if local_dirty_rev.get_value() == expected_rev {
                     local_dirty.set_value(false);
                 }
@@ -1103,15 +1112,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 let cb = Closure::once(move || {
                     persist_timer.set_value(None);
-                    // If the user started another stroke, defer briefly until idle.
+                    // If the user is mid-stroke, wait briefly; even if still drawing after the
+                    // grace window, flush anyway so cloud_status never gets stranded on "syncing".
                     if is_drawing_freehand.get_value() {
                         if let Some(w) = web_sys::window() {
                             let flush_retry = flush_now.clone();
                             let retry_cb = Closure::once(move || {
                                 persist_timer.set_value(None);
-                                if is_drawing_freehand.get_value() {
-                                    return;
-                                }
                                 flush_retry(local_dirty_rev.get_value(), false);
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -1332,13 +1339,22 @@ pub fn WhiteboardView() -> impl IntoView {
 
         if let Some(win) = web_sys::window() {
             let pull_interval = pull_cloud_now.clone();
+            let flush_interval = flush_persist_now.clone();
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
                     .map(|d| !d.hidden())
                     .unwrap_or(true);
                 if visible {
-                    pull_interval(false);
+                    if local_dirty.get_value()
+                        && persist_timer.get_value().is_none()
+                        && !upload_in_flight.get_value()
+                        && !is_drawing_freehand.get_value()
+                    {
+                        flush_interval(local_dirty_rev.get_value(), false);
+                    } else {
+                        pull_interval(false);
+                    }
                 }
             });
             let interval_id = win
@@ -1349,8 +1365,16 @@ pub fn WhiteboardView() -> impl IntoView {
                 .ok();
 
             let pull_focus = pull_cloud_now.clone();
+            let flush_focus = flush_persist_now.clone();
             let focus_cb = Closure::<dyn FnMut()>::new(move || {
-                pull_focus(false);
+                if local_dirty.get_value()
+                    && persist_timer.get_value().is_none()
+                    && !upload_in_flight.get_value()
+                {
+                    flush_focus(local_dirty_rev.get_value(), false);
+                } else {
+                    pull_focus(false);
+                }
             });
             let _ = win.add_event_listener_with_callback("focus", focus_cb.as_ref().unchecked_ref());
 
@@ -1376,13 +1400,21 @@ pub fn WhiteboardView() -> impl IntoView {
 
             let doc_opt = win.document();
             let pull_vis = pull_cloud_now.clone();
+            let flush_vis = flush_persist_now.clone();
             let vis_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
                     .map(|d| !d.hidden())
                     .unwrap_or(false);
                 if visible {
-                    pull_vis(false);
+                    if local_dirty.get_value()
+                        && persist_timer.get_value().is_none()
+                        && !upload_in_flight.get_value()
+                    {
+                        flush_vis(local_dirty_rev.get_value(), false);
+                    } else {
+                        pull_vis(false);
+                    }
                 } else {
                     flush_before_unload();
                 }

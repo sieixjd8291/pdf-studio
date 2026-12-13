@@ -804,6 +804,68 @@ fn gzip_compress_fast(content: &str) -> Vec<u8> {
     content.as_bytes().to_vec()
 }
 
+/// Runs `window.fetch(req)` with an `AbortController` timeout so a stalled upload or
+/// download can never lock a single-flight sync queue on "Syncing…" forever.
+async fn fetch_with_timeout(
+    win: &web_sys::Window,
+    url: &str,
+    opts: &web_sys::RequestInit,
+    timeout_ms: i32,
+) -> Result<web_sys::Response, String> {
+    let mut timeout_handle: Option<i32> = None;
+    let mut abort_closure: Option<wasm_bindgen::closure::Closure<dyn FnMut()>> = None;
+
+    if let Ok(ctor_val) = js_sys::Reflect::get(win.as_ref(), &wasm_bindgen::JsValue::from_str("AbortController")) {
+        if let Ok(ctor) = ctor_val.dyn_into::<js_sys::Function>() {
+            if let Ok(controller) = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()) {
+                if let Ok(signal) = js_sys::Reflect::get(&controller, &wasm_bindgen::JsValue::from_str("signal")) {
+                    let _ = js_sys::Reflect::set(
+                        opts.as_ref(),
+                        &wasm_bindgen::JsValue::from_str("signal"),
+                        &signal,
+                    );
+                    let ctrl_for_abort = controller.clone();
+                    let cb = wasm_bindgen::closure::Closure::once(move || {
+                        if let Ok(abort_fn_val) = js_sys::Reflect::get(
+                            &ctrl_for_abort,
+                            &wasm_bindgen::JsValue::from_str("abort"),
+                        ) {
+                            if let Ok(abort_fn) = abort_fn_val.dyn_into::<js_sys::Function>() {
+                                let _ = abort_fn.call0(&ctrl_for_abort);
+                            }
+                        }
+                    });
+                    if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        timeout_ms,
+                    ) {
+                        timeout_handle = Some(id);
+                        abort_closure = Some(cb);
+                    }
+                }
+            }
+        }
+    }
+
+    let req = web_sys::Request::new_with_str_and_init(url, opts)
+        .map_err(|_| "Request init failed".to_string());
+    let result = match req {
+        Ok(req) => match JsFuture::from(win.fetch_with_request(&req)).await {
+            Ok(resp_val) => resp_val
+                .dyn_into::<web_sys::Response>()
+                .map_err(|_| "Invalid response".to_string()),
+            Err(_) => Err("Network timeout or connection error".to_string()),
+        },
+        Err(e) => Err(e),
+    };
+
+    if let Some(id) = timeout_handle {
+        win.clear_timeout_with_handle(id);
+    }
+    drop(abort_closure);
+    result
+}
+
 async fn upload_storage_file_with_etag(
     uid: &str,
     file_id: &str,
@@ -853,12 +915,9 @@ async fn upload_storage_file_with_etag(
         opts.set_headers(&headers);
         opts.set_body(&u8_arr.into());
 
-        let req = web_sys::Request::new_with_str_and_init(&url, &opts)
-            .map_err(|_| "Request init failed")?;
-        let resp_val = JsFuture::from(win.fetch_with_request(&req))
+        let resp = fetch_with_timeout(&win, &url, &opts, 45_000)
             .await
-            .map_err(|_| "Storage upload network error")?;
-        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "Invalid response")?;
+            .map_err(|_| "Storage upload timed out or failed".to_string())?;
         let status = resp.status();
         if resp.ok() {
             let etag = resp.headers().get("etag").ok().flatten();
@@ -1167,16 +1226,14 @@ pub async fn load_cloud_notebook_conditional(
         let _ = headers.set("apikey", &anon_key);
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+        if let Some(etag) = known_etag.filter(|s| !s.is_empty()) {
+            let _ = headers.set("If-None-Match", etag);
+        }
         opts.set_headers(&headers);
 
-        let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) else {
-            return CloudNotebookFetch::Error("Request init failed".into());
-        };
-        let Ok(resp_val) = JsFuture::from(win.fetch_with_request(&req)).await else {
-            return CloudNotebookFetch::Error("Network error".into());
-        };
-        let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
-            return CloudNotebookFetch::Error("Invalid response".into());
+        let resp = match fetch_with_timeout(&win, &url, &opts, 20_000).await {
+            Ok(r) => r,
+            Err(e) => return CloudNotebookFetch::Error(e),
         };
         let status = resp.status();
         if status == 304 {

@@ -1477,6 +1477,7 @@ fn LaTeXProjectEditor(
             let cb = wasm_bindgen::closure::Closure::once(move || {
                 cloud_save_timer.set(None);
                 let Some(curr_u) = auth.user.get_untracked() else {
+                    let _ = cloud_status.try_set("local");
                     return;
                 };
                 if curr_u.uid != uid {
