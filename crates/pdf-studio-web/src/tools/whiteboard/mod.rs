@@ -48,7 +48,7 @@ use pdf_studio_core::whiteboard::{
 };
 use renderer::{
     clear_overlay_canvas, minimap_viewport_rect, preload_whiteboard_image,
-    render_active_stroke_incremental, render_active_stroke_to_overlay, render_cursor_to_overlay,
+    render_active_stroke_to_overlay, render_cursor_to_overlay,
     render_eraser_overlay,
     render_minimap, render_page_to_canvas, render_pan_preview_from_cache,
     render_single_element_overlay, snapshot_canvas_to_cache, sync_text_element_bounds,
@@ -147,7 +147,6 @@ struct ActiveFreehandStroke {
     smooth_pressure: f64,
     ema_x: f64,
     ema_y: f64,
-    drawn_count: usize,
     hold_converted: bool,
     hold_anchor_sx: f64,
     hold_anchor_sy: f64,
@@ -1492,7 +1491,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let Some(page) = nb.active_page() else {
                     return;
                 };
-                if let Some(active_stroke) = active_fh_rc.borrow_mut().as_mut() {
+                if let Some(active_stroke) = active_fh_rc.borrow().as_ref() {
                     let live_pt = if !is_space && !is_panning {
                         hover_pt.or_else(|| {
                             if let ElementKind::Freehand { points, .. } = &active_stroke.element.kind {
@@ -1522,31 +1521,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         brush_cursor
                     };
-                    if active_stroke.hold_converted {
-                        render_active_stroke_to_overlay(
-                            &overlay_canvas,
-                            page,
-                            &active_stroke.element,
-                            css_w,
-                            css_h,
-                            dpr,
-                            stroke_cursor,
-                            dark,
-                        );
-                    } else {
-                        let next_drawn = render_active_stroke_incremental(
-                            &overlay_canvas,
-                            page,
-                            &active_stroke.element,
-                            active_stroke.drawn_count,
-                            css_w,
-                            css_h,
-                            dpr,
-                            stroke_cursor,
-                            dark,
-                        );
-                        active_stroke.drawn_count = next_drawn;
-                    }
+                    // Clear and redraw only the single active stroke on the transparent overlay
+                    // canvas using the exact same smooth quadratic Bézier midpoint / tapered
+                    // ribbon curve math as committed Freehand strokes (1:1 parity on pointerup).
+                    render_active_stroke_to_overlay(
+                        &overlay_canvas,
+                        page,
+                        &active_stroke.element,
+                        css_w,
+                        css_h,
+                        dpr,
+                        stroke_cursor,
+                        dark,
+                    );
                     if let Some(ref cursor_canvas) = cursor_canvas_opt {
                         render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
                     }
@@ -3615,10 +3602,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         is_pen,
                         last_sample_ms: ev.time_stamp(),
                         smooth_pressure: init_p,
-                        ema_x: 0.0,
-                        ema_y: 0.0,
-                        drawn_count: 0,
-                        hold_converted: false,
+                            ema_x: 0.0,
+                            ema_y: 0.0,
+                            hold_converted: false,
                         hold_anchor_sx: sx,
                         hold_anchor_sy: sy,
                     });
@@ -4213,7 +4199,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 smooth_pressure: init_p,
                 ema_x: 0.0,
                 ema_y: 0.0,
-                drawn_count: 0,
                 hold_converted: false,
                 hold_anchor_sx: sx,
                 hold_anchor_sy: sy,
