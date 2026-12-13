@@ -25,6 +25,7 @@ use geometry::{
     elements_in_marquee, erase_freehand_along_sweep, erase_freehand_points,
     find_arrow_endpoint_for_element, find_bindable_target, fit_camera_to_bounds,
     fit_camera_to_page, frame_contained_element_ids, group_should_lock_aspect,
+    reset_camera_to_last_stroke,
     has_visible_elements_in_viewport, hit_test_handle, hit_test_linear_handle, hit_test_page,
     is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
     rotated_aabb, screen_to_world, selection_bounds, snap_coord, try_recognize_drawn_shape,
@@ -2298,11 +2299,16 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             "0" => {
                                 ev.prevent_default();
+                                let (vw, vh) = stage_ref
+                                    .get_untracked()
+                                    .map(|s| {
+                                        let r = s.get_bounding_client_rect();
+                                        (r.width(), r.height())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
                                 let _ = notebook.try_update(|nb| {
                                     if let Some(page) = nb.active_page_mut() {
-                                        page.camera.zoom = 1.0;
-                                        page.camera.x = 0.0;
-                                        page.camera.y = 0.0;
+                                        page.camera = reset_camera_to_last_stroke(page, vw, vh);
                                     }
                                 });
                             }
@@ -9044,11 +9050,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                     class="wb-menu-item"
                                     on:click=move |_| {
                                         let _ = show_zoom_menu.try_set(false);
+                                        let (vw, vh) = stage_ref
+                                            .get_untracked()
+                                            .map(|s| {
+                                                let r = s.get_bounding_client_rect();
+                                                (r.width(), r.height())
+                                            })
+                                            .unwrap_or((0.0, 0.0));
                                         let _ = notebook.try_update(|nb| {
                                             if let Some(p) = nb.active_page_mut() {
-                                                p.camera.zoom = 1.0;
-                                                p.camera.x = 0.0;
-                                                p.camera.y = 0.0;
+                                                p.camera = reset_camera_to_last_stroke(p, vw, vh);
                                             }
                                         });
                                     }

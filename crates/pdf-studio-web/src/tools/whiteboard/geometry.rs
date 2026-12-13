@@ -1432,6 +1432,33 @@ pub fn fit_camera_to_page(
     fit_camera_to_bounds((min_x, min_y, max_x, max_y), viewport_w, viewport_h)
 }
 
+pub fn reset_camera_to_last_stroke(
+    page: &WhiteboardPage,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> CameraState {
+    if viewport_w < 10.0 || viewport_h < 10.0 {
+        return CameraState::default();
+    }
+    let target = page
+        .elements
+        .iter()
+        .rev()
+        .find(|el| matches!(el.kind, ElementKind::Freehand { .. }))
+        .or_else(|| page.elements.last());
+    let Some(el) = target else {
+        return CameraState::default();
+    };
+    let (min_x, min_y, max_x, max_y) = rotated_aabb(el);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    CameraState {
+        x: viewport_w * 0.5 - cx,
+        y: viewport_h * 0.5 - cy,
+        zoom: 1.0,
+    }
+}
+
 #[allow(dead_code)]
 pub fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
     if poly.len() < 3 {
