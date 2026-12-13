@@ -3183,7 +3183,8 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = pressure_enabled.try_set(true);
                     }
                 }
-                let is_palm_contact = ev.width() > 36 || ev.height() > 36;
+                let is_palm_contact =
+                    ev.width() > 30 || ev.height() > 30 || (ev.width() * ev.height()) > 700;
                 let had_touch = tr.pointers.values().any(|(_, _, t)| t == "touch");
                 if ptype == "touch" && !had_touch {
                     tr.touch_start_ms = ts;
@@ -3192,6 +3193,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     tr.first_touch_ms = ts;
                     tr.first_touch_is_palm = is_palm_contact;
                     tr.first_finger_up_ms = 0;
+                    tr.two_finger_tap_active = false;
+                    tr.two_finger_moved = false;
                 }
                 tr.pointers.insert(ev.pointer_id(), (sx, sy, ptype.clone()));
 
@@ -3204,10 +3207,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     .map(|(&pid, &(x, y, _))| (pid, x, y))
                     .collect();
                 if touch_entries.len() >= 2 && !has_pen_pointer {
-                    let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 800;
+                    let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 700;
                     let landed_together = ts.saturating_sub(tr.first_touch_ms) <= 120;
                     let any_palm = is_palm_contact || tr.first_touch_is_palm;
                     let prev_action = drag_rc.borrow().clone();
+                    let was_pan_or_pinch = matches!(
+                        prev_action,
+                        DragAction::Pan { .. } | DragAction::Pinch { .. }
+                    );
                     let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
                         matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
                     });
@@ -3221,8 +3228,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         _ => false,
                     };
                     if touch_entries.len() == 2
+                        && two_finger_tap_undo.try_get_untracked().unwrap_or(false)
                         && !recent_pen
                         && !any_palm
+                        && !tr.touch_moved
+                        && !was_pan_or_pinch
                         && landed_together
                         && !was_real_stroke
                     {
@@ -3233,6 +3243,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         tr.first_finger_up_ms = 0;
                     } else {
                         tr.two_finger_tap_active = false;
+                        tr.two_finger_moved = true;
                     }
                     // Cancel accidental <180ms 1-finger tap dot (without polluting HistoryStack),
                     // or commit an already-in-progress stroke cleanly
@@ -4156,6 +4167,24 @@ pub fn WhiteboardView() -> impl IntoView {
                 if ptype == "pen" {
                     tr.last_pen_ms = now_ms();
                     tr.two_finger_tap_active = false;
+                    tr.two_finger_moved = true;
+                }
+                let has_pen_active = tr.pointers.values().any(|(_, _, t)| t == "pen");
+                if tr.two_finger_tap_active {
+                    let is_palm_move =
+                        ev.width() > 30 || ev.height() > 30 || (ev.width() * ev.height()) > 700;
+                    let moved_too_far = has_pen_active
+                        || is_palm_move
+                        || matches!(&*drag_rc.borrow(), DragAction::Pan { .. })
+                        || tr.two_finger_start_pts.iter().any(|&(pid, sx0, sy0)| {
+                            tr.pointers
+                                .get(&pid)
+                                .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > 10.0)
+                        });
+                    if moved_too_far {
+                        tr.two_finger_moved = true;
+                        tr.two_finger_tap_active = false;
+                    }
                 }
                 let touch_count = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
                 if touch_count >= 2 {
@@ -4165,19 +4194,8 @@ pub fn WhiteboardView() -> impl IntoView {
                         .filter(|(_, _, t)| t == "touch")
                         .map(|(x, y, _)| (*x, *y))
                         .collect();
-                    if tr.two_finger_tap_active && touch_count == 2 {
-                        let is_palm_move = ev.width() > 36 || ev.height() > 36;
-                        let moved_too_far = is_palm_move
-                            || tr.two_finger_start_pts.iter().any(|&(pid, sx0, sy0)| {
-                                tr.pointers
-                                    .get(&pid)
-                                    .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) >= 12.0)
-                            });
-                        if moved_too_far {
-                            tr.two_finger_moved = true;
-                            tr.two_finger_tap_active = false;
-                        }
-                    } else if touch_count > 2 {
+                    if touch_count > 2 {
+                        tr.two_finger_moved = true;
                         tr.two_finger_tap_active = false;
                     }
                     Some(pts)
@@ -5183,18 +5201,25 @@ pub fn WhiteboardView() -> impl IntoView {
                 if ev.pointer_type() == "pen" {
                     tr.last_pen_ms = ts_up;
                     tr.two_finger_tap_active = false;
+                    tr.two_finger_moved = true;
                 }
                 if tr.two_finger_tap_active {
-                    let is_palm_up = ev.width() > 36 || ev.height() > 36;
+                    let is_palm_up =
+                        ev.width() > 30 || ev.height() > 30 || (ev.width() * ev.height()) > 700;
+                    let up_pos = canvas_ref.get_untracked().map(|c| {
+                        let r = c.get_bounding_client_rect();
+                        (ev.client_x() as f64 - r.left(), ev.client_y() as f64 - r.top())
+                    });
                     let moved_up = is_palm_up
                         || tr
                             .two_finger_start_pts
                             .iter()
                             .find(|&&(pid, _, _)| pid == ev_pid)
-                            .and_then(|&(_, sx0, sy0)| {
-                                tr.pointers
-                                    .get(&ev_pid)
-                                    .map(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) >= 12.0)
+                            .map(|&(_, sx0, sy0)| {
+                                let cur = up_pos.or_else(|| {
+                                    tr.pointers.get(&ev_pid).map(|&(cx, cy, _)| (cx, cy))
+                                });
+                                cur.is_some_and(|(cx, cy)| (cx - sx0).hypot(cy - sy0) > 10.0)
                             })
                             .unwrap_or(false);
                     if moved_up {
@@ -5203,8 +5228,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 tr.pointers.remove(&ev_pid);
+                let has_pen_remaining = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 let remaining_touch = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                let recent_pen = ts_up.saturating_sub(tr.last_pen_ms) < 800;
+                let recent_pen = has_pen_remaining || ts_up.saturating_sub(tr.last_pen_ms) < 700;
                 if is_cancel || recent_pen {
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
@@ -5216,11 +5242,12 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     false
                 } else if ev.pointer_type() == "touch" && remaining_touch == 0 {
-                    let lifted_together = tr.first_finger_up_ms == 0
-                        || ts_up.saturating_sub(tr.first_finger_up_ms) <= 140;
+                    let lifted_together = tr.first_finger_up_ms > 0
+                        && ts_up.saturating_sub(tr.first_finger_up_ms) <= 140;
                     let was_tap = tr.two_finger_tap_active
                         && !tr.two_finger_moved
                         && lifted_together
+                        && ts_up.saturating_sub(tr.first_touch_ms) <= 250
                         && ts_up.saturating_sub(tr.two_finger_start_ms) <= 250;
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
