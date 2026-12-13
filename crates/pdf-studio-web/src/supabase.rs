@@ -1384,11 +1384,19 @@ pub async fn download_wb_asset_bytes(
     Err("Media fetch failed.".into())
 }
 
+thread_local! {
+    static FAILED_WB_ASSETS: RefCell<HashMap<String, f64>> = RefCell::new(HashMap::new());
+}
+
+const WB_ASSET_RETRY_COOLDOWN_MS: f64 = 30_000.0;
+
 pub async fn sync_wb_assets_for_notebook(
     uid: &str,
     notebook: &pdf_studio_core::whiteboard::NotebookWorkspace,
 ) -> Result<(), String> {
+    let now = js_sys::Date::now();
     let asset_ids = crate::storage::collect_notebook_asset_ids(notebook);
+    let mut pending_ids: Vec<String> = Vec::new();
     for aid in asset_ids {
         let already = UPLOADED_WB_ASSETS.with(|m| {
             m.borrow()
@@ -1398,9 +1406,48 @@ pub async fn sync_wb_assets_for_notebook(
         if already {
             continue;
         }
-        if let Some((mime, bytes)) = crate::storage::get_wb_asset_bytes(&aid).await {
-            upload_wb_asset_bytes(uid, &aid, &mime, &bytes).await?;
+        let cool_key = format!("{uid}:{aid}");
+        let cooling_down = FAILED_WB_ASSETS.with(|m| {
+            m.borrow()
+                .get(&cool_key)
+                .is_some_and(|&ts| (now - ts) < WB_ASSET_RETRY_COOLDOWN_MS)
+        });
+        if cooling_down {
+            continue;
         }
+        pending_ids.push(aid);
+    }
+
+    // Upload missing assets in bounded concurrent batches of 4 so multi-page PDFs
+    // and multiple high-res images sync rapidly without stalling or blocking metadata.
+    for chunk in pending_ids.chunks(4) {
+        let batch = js_sys::Array::new();
+        for aid in chunk {
+            let uid_s = uid.to_string();
+            let aid_s = aid.clone();
+            let fut = async move {
+                if let Some((mime, bytes)) = crate::storage::get_wb_asset_bytes(&aid_s).await {
+                    if let Err(err) = upload_wb_asset_bytes(&uid_s, &aid_s, &mime, &bytes).await {
+                        let cool_key = format!("{uid_s}:{aid_s}");
+                        let ts = js_sys::Date::now();
+                        FAILED_WB_ASSETS.with(|m| {
+                            m.borrow_mut().insert(cool_key, ts);
+                        });
+                        web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&format!(
+                            "[wb-sync] asset {aid_s} upload deferred: {err}"
+                        )));
+                    } else {
+                        let cool_key = format!("{uid_s}:{aid_s}");
+                        FAILED_WB_ASSETS.with(|m| {
+                            m.borrow_mut().remove(&cool_key);
+                        });
+                    }
+                }
+                Ok(wasm_bindgen::JsValue::UNDEFINED)
+            };
+            batch.push(&wasm_bindgen_futures::future_to_promise(fut));
+        }
+        let _ = JsFuture::from(js_sys::Promise::all(&batch)).await;
     }
     Ok(())
 }
