@@ -557,6 +557,24 @@ pub fn WhiteboardView() -> impl IntoView {
     let notebook = RwSignal::new(initial_nb);
     let sidebar_open = RwSignal::new(true);
     let active_tool = RwSignal::new(WhiteboardTool::Select);
+    let last_tool = RwSignal::new(WhiteboardTool::Select);
+    let switch_tool = move |target: WhiteboardTool| {
+        let cur = active_tool
+            .try_get_untracked()
+            .unwrap_or(WhiteboardTool::Select);
+        if cur == target {
+            let prev = last_tool
+                .try_get_untracked()
+                .unwrap_or(WhiteboardTool::Select);
+            if prev != cur {
+                let _ = last_tool.try_set(cur);
+                let _ = active_tool.try_set(prev);
+            }
+        } else {
+            let _ = last_tool.try_set(cur);
+            let _ = active_tool.try_set(target);
+        }
+    };
     let tool_locked = RwSignal::new(false);
     let selected_ids = RwSignal::new(HashSet::<String>::new());
     let default_style = RwSignal::new(ElementStyle::default());
@@ -2144,7 +2162,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = tool_locked.try_update(|v| *v = !*v);
                         }
                         "h" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Hand);
+                            switch_tool(WhiteboardTool::Hand);
                         }
                         "v" | "1" => {
                             let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
@@ -2153,28 +2171,29 @@ pub fn WhiteboardView() -> impl IntoView {
                             } else {
                                 WhiteboardTool::Select
                             };
+                            let _ = last_tool.try_set(cur);
                             let _ = active_tool.try_set(next);
                         }
                         "r" | "2" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Rectangle);
+                            switch_tool(WhiteboardTool::Rectangle);
                         }
                         "d" | "3" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Diamond);
+                            switch_tool(WhiteboardTool::Diamond);
                         }
                         "o" | "4" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Ellipse);
+                            switch_tool(WhiteboardTool::Ellipse);
                         }
                         "a" | "5" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Arrow);
+                            switch_tool(WhiteboardTool::Arrow);
                         }
                         "l" | "6" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Line);
+                            switch_tool(WhiteboardTool::Line);
                         }
                         "p" | "7" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Pencil);
+                            switch_tool(WhiteboardTool::Pencil);
                         }
                         "t" | "8" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Text);
+                            switch_tool(WhiteboardTool::Text);
                         }
                         "9" => {
                             if let Some(inp) = image_input_ref.get_untracked() {
@@ -2182,22 +2201,22 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         "e" | "0" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Eraser);
+                            switch_tool(WhiteboardTool::Eraser);
                         }
                         "f" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Frame);
+                            switch_tool(WhiteboardTool::Frame);
                         }
                         "n" => {
-                            let _ = active_tool.try_set(WhiteboardTool::StickyNote);
+                            switch_tool(WhiteboardTool::StickyNote);
                         }
                         "k" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Laser);
+                            switch_tool(WhiteboardTool::Laser);
                         }
                         "s" => {
-                            let _ = active_tool.try_set(WhiteboardTool::Lasso);
+                            switch_tool(WhiteboardTool::Lasso);
                         }
                         "b" => {
-                            let _ = active_tool.try_set(WhiteboardTool::BucketFill);
+                            switch_tool(WhiteboardTool::BucketFill);
                         }
                         "backspace" | "delete" => {
                             ev.prevent_default();
@@ -6628,9 +6647,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     } else {
                                                         WhiteboardTool::Select
                                                     };
+                                                    let _ = last_tool.try_set(cur);
                                                     let _ = active_tool.try_set(next);
                                                 } else {
-                                                    let _ = active_tool.try_set(t_click.clone());
+                                                    switch_tool(t_click.clone());
                                                 }
                                             }
                                         >
@@ -6720,7 +6740,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || if active_tool.get() == WhiteboardTool::Frame { "wb-menu-item active" } else { "wb-menu-item" }
                                                 on:click=move |_| {
-                                                    let _ = active_tool.try_set(WhiteboardTool::Frame);
+                                                    switch_tool(WhiteboardTool::Frame);
                                                     let _ = show_more_tools.try_set(false);
                                                 }
                                             >
@@ -6732,7 +6752,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || if active_tool.get() == WhiteboardTool::StickyNote { "wb-menu-item active" } else { "wb-menu-item" }
                                                 on:click=move |_| {
-                                                    let _ = active_tool.try_set(WhiteboardTool::StickyNote);
+                                                    switch_tool(WhiteboardTool::StickyNote);
                                                     let _ = show_more_tools.try_set(false);
                                                 }
                                             >
@@ -6744,7 +6764,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || if active_tool.get() == WhiteboardTool::Laser { "wb-menu-item active" } else { "wb-menu-item" }
                                                 on:click=move |_| {
-                                                    let _ = active_tool.try_set(WhiteboardTool::Laser);
+                                                    switch_tool(WhiteboardTool::Laser);
                                                     let _ = show_more_tools.try_set(false);
                                                 }
                                             >
@@ -6756,7 +6776,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || if active_tool.get() == WhiteboardTool::Lasso { "wb-menu-item active" } else { "wb-menu-item" }
                                                 on:click=move |_| {
-                                                    let _ = active_tool.try_set(WhiteboardTool::Lasso);
+                                                    switch_tool(WhiteboardTool::Lasso);
                                                     let _ = show_more_tools.try_set(false);
                                                 }
                                             >
@@ -6768,7 +6788,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || if active_tool.get() == WhiteboardTool::BucketFill { "wb-menu-item active" } else { "wb-menu-item" }
                                                 on:click=move |_| {
-                                                    let _ = active_tool.try_set(WhiteboardTool::BucketFill);
+                                                    switch_tool(WhiteboardTool::BucketFill);
                                                     let _ = show_more_tools.try_set(false);
                                                 }
                                             >
