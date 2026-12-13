@@ -500,8 +500,8 @@ fn resolve_brush_pressure_damped(
             return prev;
         }
         let target = raw_pressure.clamp(0.15, 1.0);
-        let damped = prev * 0.65 + target * 0.35;
-        let max_delta = 0.16;
+        let damped = prev * 0.72 + target * 0.28;
+        let max_delta = 0.12;
         return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.15, 1.0);
     }
     if raw_pressure.is_finite() && raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
@@ -4400,11 +4400,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         // tablet & mobile strokes across all zoom levels while keeping 1:1 live parity.
                         let is_touch = ptype == "touch";
                         let (min_screen_px, streamline_alpha) = if is_pen {
-                            (2.2_f64, 0.42_f64)
+                            (1.35_f64, 0.62_f64)
                         } else if is_touch {
-                            (2.6_f64, 0.38_f64)
+                            (2.2_f64, 0.44_f64)
                         } else {
-                            (2.0_f64, 0.46_f64)
+                            (1.8_f64, 0.50_f64)
                         };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
