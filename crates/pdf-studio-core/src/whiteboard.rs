@@ -498,6 +498,9 @@ pub struct WhiteboardPage {
     /// Quick Draft scratchpad page (unorganized, bypasses manual Folder -> Notebook creation).
     #[serde(default)]
     pub is_draft: bool,
+    /// Unorganized Quick Note canvas page (lives under the Notes tab until moved into a Notebook).
+    #[serde(default)]
+    pub is_quick_note: bool,
     #[serde(default)]
     pub order: i64,
     #[serde(default)]
@@ -534,6 +537,7 @@ impl WhiteboardPage {
             notebook_id: None,
             folder_id: None,
             is_draft: false,
+            is_quick_note: false,
             order: 0,
             background_color: None,
             camera: CameraState::default(),
@@ -549,6 +553,12 @@ impl WhiteboardPage {
     pub fn new_draft(id: String, name: String, now: u64) -> Self {
         let mut page = Self::new(id, name, now);
         page.is_draft = true;
+        page
+    }
+
+    pub fn new_quick_note(id: String, name: String, now: u64) -> Self {
+        let mut page = Self::new(id, name, now);
+        page.is_quick_note = true;
         page
     }
 }
@@ -682,7 +692,12 @@ impl NotebookWorkspace {
             if page.is_draft {
                 page.is_draft = false;
             }
+            if page.is_quick_note && page.notebook_id.is_none() {
+                page.folder_id = None;
+                continue;
+            }
             if let Some(book) = self.notebooks.iter().find(|b| Some(&b.id) == page.notebook_id.as_ref()) {
+                page.is_quick_note = false;
                 page.folder_id.clone_from(&book.folder_id);
                 continue;
             }
@@ -928,8 +943,25 @@ pub fn merge_notebooks(
     merged
 }
 
+fn data_url_mime_type(data_url: &str) -> String {
+    if let Some(rest) = data_url.strip_prefix("data:") {
+        let end = rest.find(|c| c == ';' || c == ',').unwrap_or(rest.len());
+        let mime = rest[..end].trim();
+        if !mime.is_empty() {
+            return mime.to_string();
+        }
+    }
+    "image/png".to_string()
+}
+
 /// Export a single whiteboard page into an Excalidraw-compatible JSON document (`.excalidraw`).
 pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
+    let mut files = serde_json::Map::new();
+    let page_ts = if page.updated_at > 0 {
+        page.updated_at
+    } else {
+        page.created_at
+    };
     let elements: Vec<serde_json::Value> = page
         .elements
         .iter()
@@ -1087,6 +1119,25 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         crop,
                     } => {
                         map.insert("type".into(), "image".into());
+                        map.insert("status".into(), "saved".into());
+                        map.insert("scale".into(), serde_json::json!([1, 1]));
+                        if !data_url.is_empty() {
+                            let file_id = format!("file_{}", el.id);
+                            let ts = if el.updated_at > 0 { el.updated_at } else { page_ts };
+                            map.insert("fileId".into(), file_id.clone().into());
+                            files.insert(
+                                file_id.clone(),
+                                serde_json::json!({
+                                    "id": file_id,
+                                    "mimeType": data_url_mime_type(data_url),
+                                    "dataURL": data_url,
+                                    "created": ts,
+                                    "lastRetrieved": ts,
+                                }),
+                            );
+                        } else {
+                            map.insert("fileId".into(), serde_json::Value::Null);
+                        }
                         map.insert(
                             "customData".into(),
                             serde_json::json!({
@@ -1109,6 +1160,26 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         natural_height,
                     } => {
                         map.insert("type".into(), "image".into());
+                        map.insert("status".into(), "saved".into());
+                        map.insert("scale".into(), serde_json::json!([1, 1]));
+                        let active_idx = (*current_page).min(pages.len().saturating_sub(1));
+                        if let Some(page_url) = pages.get(active_idx).filter(|u| !u.is_empty()) {
+                            let file_id = format!("pdf_{}_{}", el.id, active_idx);
+                            let ts = if el.updated_at > 0 { el.updated_at } else { page_ts };
+                            map.insert("fileId".into(), file_id.clone().into());
+                            files.insert(
+                                file_id.clone(),
+                                serde_json::json!({
+                                    "id": file_id,
+                                    "mimeType": data_url_mime_type(page_url),
+                                    "dataURL": page_url,
+                                    "created": ts,
+                                    "lastRetrieved": ts,
+                                }),
+                            );
+                        } else {
+                            map.insert("fileId".into(), serde_json::Value::Null);
+                        }
                         map.insert(
                             "customData".into(),
                             serde_json::json!({
@@ -1181,7 +1252,8 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
             "scrollX": page.camera.x,
             "scrollY": page.camera.y,
             "zoom": { "value": page.camera.zoom }
-        }
+        },
+        "files": files
     });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
@@ -1249,6 +1321,18 @@ pub fn import_notebook_or_excalidraw_json(
                 page.camera.zoom = z.clamp(0.1, 8.0);
             }
         }
+
+        let files_map = val.get("files").and_then(|v| v.as_object());
+        let resolve_file_data_url = |item: &serde_json::Value| -> Option<String> {
+            let file_id = item.get("fileId").and_then(|v| v.as_str())?;
+            let entry = files_map.and_then(|m| m.get(file_id))?;
+            entry
+                .get("dataURL")
+                .or_else(|| entry.get("dataUrl"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        };
 
         if let Some(arr) = val.get("elements").and_then(|v| v.as_array()) {
             for (idx, item) in arr.iter().enumerate() {
@@ -1460,7 +1544,7 @@ pub fn import_notebook_or_excalidraw_json(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("Document.pdf")
                                     .to_string();
-                                let pages: Vec<String> = pdf_doc
+                                let mut pages: Vec<String> = pdf_doc
                                     .get("pages")
                                     .and_then(|v| v.as_array())
                                     .map(|arr| {
@@ -1469,6 +1553,11 @@ pub fn import_notebook_or_excalidraw_json(
                                             .collect()
                                     })
                                     .unwrap_or_default();
+                                if pages.is_empty() {
+                                    if let Some(fallback_url) = resolve_file_data_url(item) {
+                                        pages.push(fallback_url);
+                                    }
+                                }
                                 let current_page = pdf_doc
                                     .get("currentPage")
                                     .and_then(|v| v.as_u64())
@@ -1496,23 +1585,40 @@ pub fn import_notebook_or_excalidraw_json(
                                     natural_height: nh,
                                 }
                             } else {
-                                let data_url = cd
-                                    .and_then(|c| c.get("dataUrl"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let nw = cd
-                                    .and_then(|c| c.get("naturalWidth"))
+                                let ps = cd.and_then(|c| c.get("pdfStudio"));
+                                let data_url = resolve_file_data_url(item)
+                                    .or_else(|| {
+                                        ps.and_then(|p| {
+                                            p.get("dataUrl").or_else(|| p.get("dataURL"))
+                                        })
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                    })
+                                    .or_else(|| {
+                                        cd.and_then(|c| {
+                                            c.get("dataUrl").or_else(|| c.get("dataURL"))
+                                        })
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                    })
+                                    .unwrap_or_default();
+                                let nw = ps
+                                    .and_then(|p| p.get("naturalWidth"))
+                                    .or_else(|| cd.and_then(|c| c.get("naturalWidth")))
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(width.max(1.0) as u64)
                                     as u32;
-                                let nh = cd
-                                    .and_then(|c| c.get("naturalHeight"))
+                                let nh = ps
+                                    .and_then(|p| p.get("naturalHeight"))
+                                    .or_else(|| cd.and_then(|c| c.get("naturalHeight")))
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(height.max(1.0) as u64)
                                     as u32;
-                                let crop = cd
-                                    .and_then(|c| c.get("crop"))
+                                let crop = ps
+                                    .and_then(|p| p.get("crop"))
+                                    .or_else(|| cd.and_then(|c| c.get("crop")))
                                     .and_then(|v| serde_json::from_value::<ImageCrop>(v.clone()).ok());
                                 ElementKind::Image {
                                     data_url,
