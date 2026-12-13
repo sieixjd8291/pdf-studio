@@ -4454,7 +4454,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 });
                                 if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                                     cb.as_ref().unchecked_ref(),
-                                    900,
+                                    1000,
                                 ) {
                                     hold_shape_timer.set_value(Some(h));
                                 }
