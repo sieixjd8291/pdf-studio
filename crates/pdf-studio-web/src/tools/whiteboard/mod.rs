@@ -706,8 +706,76 @@ pub fn WhiteboardView() -> impl IntoView {
     let copied_style = RwSignal::new(Option::<ElementStyle>::None);
     let ctx_toast = RwSignal::new(Option::<String>::None);
     let open_color_popover = RwSignal::new(Option::<&'static str>::None);
-    let draw_to_shape = RwSignal::new(false);
-    let hold_to_shape = RwSignal::new(false);
+    const WB_PREFS_STORAGE_KEY: &str = "pdf-studio-whiteboard-prefs-v1";
+    fn default_true() -> bool {
+        true
+    }
+    fn default_eraser_radius() -> f64 {
+        14.0
+    }
+    fn default_laser_color() -> String {
+        "#ef4444".to_string()
+    }
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    struct WhiteboardPrefs {
+        #[serde(default)]
+        draw_to_shape: bool,
+        #[serde(default)]
+        hold_to_shape: bool,
+        #[serde(default = "default_true")]
+        scribble_to_erase: bool,
+        #[serde(default)]
+        pen_mode: bool,
+        #[serde(default)]
+        pressure_enabled: bool,
+        #[serde(default = "default_true")]
+        two_finger_tap_undo: bool,
+        #[serde(default)]
+        eraser_point_mode: bool,
+        #[serde(default = "default_eraser_radius")]
+        eraser_radius: f64,
+        #[serde(default = "default_laser_color")]
+        laser_color: String,
+        #[serde(default)]
+        minimap_open: bool,
+        #[serde(default)]
+        snap_to_objects: bool,
+        #[serde(default = "default_true")]
+        arrow_binding_enabled: bool,
+        #[serde(default = "default_true")]
+        snap_to_midpoints: bool,
+        #[serde(default)]
+        props_panel_pinned: bool,
+    }
+    impl Default for WhiteboardPrefs {
+        fn default() -> Self {
+            Self {
+                draw_to_shape: false,
+                hold_to_shape: false,
+                scribble_to_erase: true,
+                pen_mode: false,
+                pressure_enabled: false,
+                two_finger_tap_undo: true,
+                eraser_point_mode: false,
+                eraser_radius: 14.0,
+                laser_color: "#ef4444".to_string(),
+                minimap_open: false,
+                snap_to_objects: false,
+                arrow_binding_enabled: true,
+                snap_to_midpoints: true,
+                props_panel_pinned: false,
+            }
+        }
+    }
+    let saved_prefs: WhiteboardPrefs = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(WB_PREFS_STORAGE_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<WhiteboardPrefs>(&raw).ok())
+        .unwrap_or_default();
+
+    let draw_to_shape = RwSignal::new(saved_prefs.draw_to_shape);
+    let hold_to_shape = RwSignal::new(saved_prefs.hold_to_shape);
+    let scribble_to_erase = RwSignal::new(saved_prefs.scribble_to_erase);
     let hold_shape_timer: StoredValue<Option<i32>> = StoredValue::new(None);
     let live_zoom_pct = RwSignal::new(
         notebook.with_untracked(|nb| {
@@ -718,20 +786,49 @@ pub fn WhiteboardView() -> impl IntoView {
     );
     let menu_scroll_ref = NodeRef::<leptos::html::Div>::new();
     let menu_can_scroll_down = RwSignal::new(false);
-    let pen_mode = RwSignal::new(false);
-    let pressure_enabled = RwSignal::new(false);
-    let two_finger_tap_undo = RwSignal::new(true);
+    let pen_mode = RwSignal::new(saved_prefs.pen_mode);
+    let pressure_enabled = RwSignal::new(saved_prefs.pressure_enabled);
+    let two_finger_tap_undo = RwSignal::new(saved_prefs.two_finger_tap_undo);
     let show_scroll_back = RwSignal::new(false);
     let last_written_element_id = RwSignal::new(Option::<String>::None);
-    let eraser_mode = RwSignal::new(EraserMode::Stroke);
-    let eraser_radius = RwSignal::new(14.0f64);
-    let laser_color = RwSignal::new("#ef4444".to_string());
+    let eraser_mode = RwSignal::new(if saved_prefs.eraser_point_mode {
+        EraserMode::Point
+    } else {
+        EraserMode::Stroke
+    });
+    let eraser_radius = RwSignal::new(saved_prefs.eraser_radius.clamp(6.0, 60.0));
+    let laser_color = RwSignal::new(saved_prefs.laser_color);
     let laser_style = RwSignal::new(LaserStyle::Beam);
-    let minimap_open = RwSignal::new(false);
-    let snap_to_objects = RwSignal::new(false);
-    let arrow_binding_enabled = RwSignal::new(true);
-    let snap_to_midpoints = RwSignal::new(true);
-    let props_panel_pinned = RwSignal::new(false);
+    let minimap_open = RwSignal::new(saved_prefs.minimap_open);
+    let snap_to_objects = RwSignal::new(saved_prefs.snap_to_objects);
+    let arrow_binding_enabled = RwSignal::new(saved_prefs.arrow_binding_enabled);
+    let snap_to_midpoints = RwSignal::new(saved_prefs.snap_to_midpoints);
+    let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
+
+    Effect::new(move |_| {
+        let prefs = WhiteboardPrefs {
+            draw_to_shape: draw_to_shape.get(),
+            hold_to_shape: hold_to_shape.get(),
+            scribble_to_erase: scribble_to_erase.get(),
+            pen_mode: pen_mode.get(),
+            pressure_enabled: pressure_enabled.get(),
+            two_finger_tap_undo: two_finger_tap_undo.get(),
+            eraser_point_mode: eraser_mode.get() == EraserMode::Point,
+            eraser_radius: eraser_radius.get(),
+            laser_color: laser_color.get(),
+            minimap_open: minimap_open.get(),
+            snap_to_objects: snap_to_objects.get(),
+            arrow_binding_enabled: arrow_binding_enabled.get(),
+            snap_to_midpoints: snap_to_midpoints.get(),
+            props_panel_pinned: props_panel_pinned.get(),
+        };
+        if let Ok(json) = serde_json::to_string(&prefs) {
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+            {
+                let _ = storage.set_item(WB_PREFS_STORAGE_KEY, &json);
+            }
+        }
+    });
     let drop_active = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
     let cropping_image_id = RwSignal::new(Option::<String>::None);
@@ -4276,12 +4373,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }
                                 }
+                                let anchor_drift = (sx - active.hold_anchor_sx)
+                                    .hypot(sy - active.hold_anchor_sy);
                                 if hold_enabled
                                     && points.len() >= 6
-                                    && (changed
-                                        || (sx - active.hold_anchor_sx)
-                                            .hypot(sy - active.hold_anchor_sy)
-                                            > 6.0)
+                                    && (hold_shape_timer.get_value().is_none()
+                                        || anchor_drift > 7.5)
                                 {
                                     active.hold_anchor_sx = sx;
                                     active.hold_anchor_sy = sy;
@@ -4335,7 +4432,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 });
                                 if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                                     cb.as_ref().unchecked_ref(),
-                                    2500,
+                                    1400,
                                 ) {
                                     hold_shape_timer.set_value(Some(h));
                                 }
