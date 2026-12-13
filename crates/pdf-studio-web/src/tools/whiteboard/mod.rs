@@ -127,8 +127,6 @@ struct ActiveFreehandStroke {
     element: WhiteboardElement,
     last_sample_ms: f64,
     smooth_pressure: f64,
-    stream_x: f64,
-    stream_y: f64,
     drawn_count: usize,
 }
 
@@ -3046,14 +3044,12 @@ pub fn WhiteboardView() -> impl IntoView {
                     z_index: max_z + 1,
                     updated_at: ts,
                 };
-                *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
-                    element: el,
-                    last_sample_ms: ev.time_stamp(),
-                    smooth_pressure: init_p,
-                    stream_x: raw_wx,
-                    stream_y: raw_wy,
-                    drawn_count: 0,
-                });
+            *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
+                element: el,
+                last_sample_ms: ev.time_stamp(),
+                smooth_pressure: init_p,
+                drawn_count: 0,
+            });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
                 is_drawing_freehand.set_value(true);
                 // Immediate synchronous dot render onto the transparent overlay canvas
@@ -3375,7 +3371,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
                         .flatten();
                     if let Some(cam) = cam_opt {
-                        let min_dist = (1.2 / cam.zoom.max(0.25)).clamp(0.45, 2.2);
+                        let min_dist = (0.75 / cam.zoom.max(0.25)).clamp(0.25, 1.4);
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
@@ -3386,11 +3382,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             {
                                 for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
                                     let (rw_x, rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
-                                    // Excalidraw-style input point streamlining (EMA position smoothing)
-                                    active.stream_x += (rw_x - active.stream_x) * 0.58;
-                                    active.stream_y += (rw_y - active.stream_y) * 0.58;
-                                    let rx = active.stream_x - origin_x;
-                                    let ry = active.stream_y - origin_y;
+                                    let rx = rw_x - origin_x;
+                                    let ry = rw_y - origin_y;
                                     if let Some(last) = points.last() {
                                         let d = (rx - last[0]).hypot(ry - last[1]);
                                         if d >= min_dist {
@@ -3417,9 +3410,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             }
                         }
-                        if changed || ptype != "touch" {
-                            // Synchronous direct draw onto the transparent overlay canvas
-                            // eliminates 1-frame rAF latency across mouse, touch, and stylus.
+                        if changed {
                             draw_active_now();
                         }
                     }
@@ -8884,6 +8875,45 @@ pub fn WhiteboardView() -> impl IntoView {
                     </div>
                 </div>
 
+                // Bottom-Center "Scroll back to content" pill (direct child of stage so left:50% centers within viewport)
+                {move || show_scroll_back.get().then(|| view! {
+                    <button
+                        type="button"
+                        class="wb-scroll-back-pill"
+                        title="Center view on latest written content"
+                        on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                        on:click=move |ev: web_sys::MouseEvent| {
+                            ev.stop_propagation();
+                            let stage_dims = stage_ref
+                                .get_untracked()
+                                .map(|s| {
+                                    let r = s.get_bounding_client_rect();
+                                    (r.width(), r.height())
+                                })
+                                .unwrap_or((960.0, 640.0));
+                            let last_id = last_written_element_id.try_get_untracked().flatten();
+                            let _ = notebook.try_update(|nb_m| {
+                                if let Some(p) = nb_m.active_page_mut() {
+                                    if let Some(target) = latest_written_element(p, last_id.as_deref()) {
+                                        p.camera = center_camera_on_element(
+                                            target,
+                                            p.camera.zoom,
+                                            stage_dims.0,
+                                            stage_dims.1,
+                                        );
+                                    } else {
+                                        p.camera = fit_camera_to_page(p, stage_dims.0, stage_dims.1);
+                                    }
+                                }
+                            });
+                            let _ = show_scroll_back.try_set(false);
+                        }
+                    >
+                        <Icon kind=IconKind::Compass size=14 />
+                        <span>"Scroll back to content"</span>
+                    </button>
+                })}
+
                 // Bottom-Right Minimap Panel (when toggled on) & Zen / View Mode Exit Pills
                 <div class="wb-bottom-right">
                     {move || {
@@ -8894,43 +8924,6 @@ pub fn WhiteboardView() -> impl IntoView {
                     let mm_move = on_minimap_pointer_move.clone();
                     let mm_up = on_minimap_pointer_up.clone();
                     view! {
-                        {show_scroll_back.get().then(|| view! {
-                            <button
-                                type="button"
-                                class="wb-scroll-back-pill"
-                                title="Center view on latest written content"
-                                on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
-                                on:click=move |ev: web_sys::MouseEvent| {
-                                    ev.stop_propagation();
-                                    let stage_dims = stage_ref
-                                        .get_untracked()
-                                        .map(|s| {
-                                            let r = s.get_bounding_client_rect();
-                                            (r.width(), r.height())
-                                        })
-                                        .unwrap_or((960.0, 640.0));
-                                    let last_id = last_written_element_id.try_get_untracked().flatten();
-                                    let _ = notebook.try_update(|nb_m| {
-                                        if let Some(p) = nb_m.active_page_mut() {
-                                            if let Some(target) = latest_written_element(p, last_id.as_deref()) {
-                                                p.camera = center_camera_on_element(
-                                                    target,
-                                                    p.camera.zoom,
-                                                    stage_dims.0,
-                                                    stage_dims.1,
-                                                );
-                                            } else {
-                                                p.camera = fit_camera_to_page(p, stage_dims.0, stage_dims.1);
-                                            }
-                                        }
-                                    });
-                                    let _ = show_scroll_back.try_set(false);
-                                }
-                            >
-                                <Icon kind=IconKind::Compass size=14 />
-                                <span>"Scroll back to content"</span>
-                            </button>
-                        })}
                         {(!nb.zen_mode && minimap_open.get()).then(move || {
                             let mm_d = mm_down.clone();
                             let mm_m = mm_move.clone();
