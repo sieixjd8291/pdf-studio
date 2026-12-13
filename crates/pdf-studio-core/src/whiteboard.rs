@@ -155,7 +155,7 @@ fn default_opacity() -> f64 {
 }
 
 fn default_simulate_pressure() -> bool {
-    true
+    false
 }
 
 impl Default for ElementStyle {
@@ -169,7 +169,7 @@ impl Default for ElementStyle {
             roughness: 1,
             roundness: 8.0,
             opacity: 1.0,
-            simulate_pressure: true,
+            simulate_pressure: false,
         }
     }
 }

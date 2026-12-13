@@ -5947,8 +5947,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   backdrop-filter: blur(8px);
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: visible;
   pointer-events: auto;
 }
 .wb-dock::-webkit-scrollbar {
@@ -6531,11 +6530,40 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 /* More tools dropdown wrapper */
 .wb-more-wrap {
   position: relative;
+  z-index: 40;
 }
 .wb-more-menu {
   top: calc(100% + 8px);
   right: 0;
   min-width: 210px;
+  z-index: 60;
+}
+
+/* Scroll back to content pill */
+.wb-scroll-back-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background var(--t), transform var(--t), box-shadow var(--t);
+}
+.wb-scroll-back-pill:hover {
+  background: var(--muted);
+  box-shadow: var(--shadow-md, var(--shadow-sm));
 }
 
 /* Two-mode Eraser floating sub-bar */

@@ -138,6 +138,9 @@ pub enum IconKind {
     CircleDot,
     StickyNote,
     Coffee,
+    ExtractAllPages,
+    PressureVariable,
+    PressureUniform,
 }
 
 #[component]
@@ -498,6 +501,15 @@ pub fn Icon(
         }
         IconKind::Coffee => {
             r#"<path d="M3 14c.83 .642 2.077 1.017 3.5 1c1.423 .017 2.67 -.358 3.5 -1c.83 -.642 2.077 -1.017 3.5 -1c1.423 -.017 2.67 .358 3.5 1"/><path d="M8 3a2.4 2.4 0 0 0 -1 2a2.4 2.4 0 0 0 1 2"/><path d="M12 3a2.4 2.4 0 0 0 -1 2a2.4 2.4 0 0 0 1 2"/><path d="M3 10h14v5a6 6 0 0 1 -6 6h-2a6 6 0 0 1 -6 -6v-5z"/><path d="M16.746 16.726a3 3 0 1 0 .252 -5.555"/>"#
+        }
+        IconKind::ExtractAllPages => {
+            r#"<rect x="3" y="7" width="11" height="14" rx="1.5"/><path d="M7 7V4.5A1.5 1.5 0 0 1 8.5 3h8A1.5 1.5 0 0 1 18 4.5v4"/><path d="M12 13h9"/><path d="m18 10 3 3-3 3"/>"#
+        }
+        IconKind::PressureVariable => {
+            r#"<path d="M3 16c3.5-5 7-9 11-9 2.2 0 4.5 1.2 7 3-3 1.2-5 3.2-7.5 5.2C10.5 17.5 6.5 17.8 3 16Z" fill="currentColor" stroke-width="1.2"/>"#
+        }
+        IconKind::PressureUniform => {
+            r#"<path d="M3 15c3.5-4.5 6.5-6 9-6s5.5 1.5 9 6" stroke-width="2.6"/>"#
         }
     };
 

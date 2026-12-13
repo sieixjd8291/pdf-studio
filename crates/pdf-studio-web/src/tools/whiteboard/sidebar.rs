@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardNotebook, WhiteboardPage};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Folder, Book, Page }
@@ -95,7 +96,14 @@ enum Action {
     Open(Kind, String),
     Rename(Kind, String, String),
     Move(Kind, String, String),
-    Reorder(String, bool),
+    DropMove {
+        src_kind: Kind,
+        src_id: String,
+        dst_kind: Kind,
+        dst_id: String,
+        position: &'static str,
+    },
+    DropToDrafts(String),
     Delete(Kind, String),
 }
 
@@ -141,6 +149,9 @@ pub fn NotebookSidebar(
     let show_drafts = RwSignal::new(false);
     let editing = RwSignal::new(None::<String>);
     let draft = RwSignal::new(String::new());
+    let drag_item = RwSignal::new(None::<(Kind, String)>);
+    let drop_target = RwSignal::new(None::<(Kind, String, &'static str)>);
+    let drafts_drop_hover = RwSignal::new(false);
     let start_rename = move |id: String, name: String| {
         draft.set(name);
         editing.set(Some(id));
@@ -226,18 +237,159 @@ pub fn NotebookSidebar(
                     }
                 }
                 Action::Move(Kind::Folder, ..) => return,
-                Action::Reorder(id, down) => {
-                    let Some(parent) = nb.pages.iter().find(|p| p.id == id).map(|p| p.notebook_id.clone()) else { return };
-                    let mut pages: Vec<_> = nb.pages.iter_mut().filter(|p| p.notebook_id == parent).collect();
-                    pages.sort_by(|a, b| a.order.cmp(&b.order).then(a.name.cmp(&b.name)));
-                    let Some(pos) = pages.iter().position(|p| p.id == id) else { return };
-                    let other = if down { pos + 1 } else { pos.saturating_sub(1) };
-                    if other == pos || other >= pages.len() { return; }
-                    pages.swap(pos, other);
-                    for (i, page) in pages.into_iter().enumerate() {
-                        page.order = i as i64;
-                        page.updated_at = ts;
+                Action::DropToDrafts(pid) => {
+                    if let Some(p) = nb.pages.iter_mut().find(|p| p.id == pid) {
+                        p.is_draft = true;
+                        p.notebook_id = None;
+                        p.folder_id = None;
+                        p.updated_at = ts;
                     }
+                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
+                }
+                Action::DropMove {
+                    src_kind,
+                    src_id,
+                    dst_kind,
+                    dst_id,
+                    position,
+                } => {
+                    if src_id == dst_id {
+                        return;
+                    }
+                    match (src_kind, dst_kind) {
+                        (Kind::Page, Kind::Book) => {
+                            place_page(nb, src_id, dst_id, ts);
+                        }
+                        (Kind::Page, Kind::Page) => {
+                            let Some((target_book, target_folder, target_draft)) = nb
+                                .pages
+                                .iter()
+                                .find(|p| p.id == dst_id)
+                                .map(|p| (p.notebook_id.clone(), p.folder_id.clone(), p.is_draft))
+                            else {
+                                return;
+                            };
+                            if let Some(ref bid) = target_book {
+                                if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == *bid) {
+                                    b.collapsed = false;
+                                }
+                            }
+                            expand_folder(nb, target_folder.as_ref(), ts);
+                            if let Some(p) = nb.pages.iter_mut().find(|p| p.id == src_id) {
+                                p.notebook_id = target_book.clone();
+                                p.folder_id = target_folder;
+                                p.is_draft = target_draft;
+                                p.updated_at = ts;
+                            }
+                            let mut siblings: Vec<String> = nb
+                                .pages
+                                .iter()
+                                .filter(|p| {
+                                    p.is_draft == target_draft
+                                        && p.notebook_id == target_book
+                                        && p.id != src_id
+                                })
+                                .map(|p| (p.order, p.name.clone(), p.id.clone()))
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .map(|x| x)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .map(|(_, _, id)| id)
+                                .collect();
+                            // Sort siblings by current order then name before inserting
+                            let order_map: HashMap<String, (i64, String)> = nb
+                                .pages
+                                .iter()
+                                .map(|p| (p.id.clone(), (p.order, p.name.clone())))
+                                .collect();
+                            siblings.sort_by(|a, b| order_map.get(a).cmp(&order_map.get(b)));
+                            let insert_at = siblings
+                                .iter()
+                                .position(|id| id == &dst_id)
+                                .map(|idx| if position == "after" { idx + 1 } else { idx })
+                                .unwrap_or(siblings.len());
+                            siblings.insert(insert_at, src_id);
+                            for (i, sid) in siblings.into_iter().enumerate() {
+                                if let Some(p) = nb.pages.iter_mut().find(|p| p.id == sid) {
+                                    p.order = i as i64;
+                                    p.updated_at = ts;
+                                }
+                            }
+                        }
+                        (Kind::Book, Kind::Folder) => {
+                            let target_folder = Some(dst_id);
+                            expand_folder(nb, target_folder.as_ref(), ts);
+                            let next_order = nb
+                                .notebooks
+                                .iter()
+                                .filter(|b| b.folder_id == target_folder && b.id != src_id)
+                                .map(|b| b.order)
+                                .max()
+                                .unwrap_or(-1)
+                                .saturating_add(1);
+                            if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == src_id) {
+                                b.folder_id = target_folder.clone();
+                                b.order = next_order;
+                                b.updated_at = ts;
+                            }
+                            for p in nb
+                                .pages
+                                .iter_mut()
+                                .filter(|p| p.notebook_id.as_ref() == Some(&src_id))
+                            {
+                                p.folder_id.clone_from(&target_folder);
+                            }
+                        }
+                        (Kind::Book, Kind::Book) => {
+                            let Some(target_folder) = nb
+                                .notebooks
+                                .iter()
+                                .find(|b| b.id == dst_id)
+                                .map(|b| b.folder_id.clone())
+                            else {
+                                return;
+                            };
+                            expand_folder(nb, target_folder.as_ref(), ts);
+                            if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == src_id) {
+                                b.folder_id = target_folder.clone();
+                                b.updated_at = ts;
+                            }
+                            for p in nb
+                                .pages
+                                .iter_mut()
+                                .filter(|p| p.notebook_id.as_ref() == Some(&src_id))
+                            {
+                                p.folder_id.clone_from(&target_folder);
+                            }
+                            let order_map: HashMap<String, (i64, String)> = nb
+                                .notebooks
+                                .iter()
+                                .map(|b| (b.id.clone(), (b.order, b.name.clone())))
+                                .collect();
+                            let mut siblings: Vec<String> = nb
+                                .notebooks
+                                .iter()
+                                .filter(|b| b.folder_id == target_folder && b.id != src_id)
+                                .map(|b| b.id.clone())
+                                .collect();
+                            siblings.sort_by(|a, b| order_map.get(a).cmp(&order_map.get(b)));
+                            let insert_at = siblings
+                                .iter()
+                                .position(|id| id == &dst_id)
+                                .map(|idx| if position == "after" { idx + 1 } else { idx })
+                                .unwrap_or(siblings.len());
+                            siblings.insert(insert_at, src_id);
+                            for (i, bid) in siblings.into_iter().enumerate() {
+                                if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == bid) {
+                                    b.order = i as i64;
+                                    b.updated_at = ts;
+                                }
+                            }
+                        }
+                        _ => return,
+                    }
+                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
                 }
                 Action::Delete(kind, id) => {
                     match kind {
@@ -309,7 +461,24 @@ pub fn NotebookSidebar(
                     role="tab"
                     class=move || if show_drafts.get() { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
                     aria-selected=move || show_drafts.get().to_string()
+                    style:box-shadow=move || if drafts_drop_hover.get() { "inset 0 0 0 1.5px var(--accent, #6366f1)" } else { "none" }
                     on:click=move |_| show_drafts.set(true)
+                    on:dragover=move |ev: web_sys::DragEvent| {
+                        if matches!(drag_item.get_untracked(), Some((Kind::Page, _))) {
+                            ev.prevent_default();
+                            drafts_drop_hover.set(true);
+                        }
+                    }
+                    on:dragleave=move |_| drafts_drop_hover.set(false)
+                    on:drop=move |ev: web_sys::DragEvent| {
+                        ev.prevent_default();
+                        drafts_drop_hover.set(false);
+                        if let Some((Kind::Page, pid)) = drag_item.get_untracked() {
+                            drag_item.set(None);
+                            drop_target.set(None);
+                            dispatch.run(Action::DropToDrafts(pid));
+                        }
+                    }
                 >
                     <Icon kind=IconKind::StickyNote size=12 />
                     <span>"Quick Drafts"</span>
@@ -395,9 +564,13 @@ pub fn NotebookSidebar(
                             if !value.is_empty() { dispatch.run(Action::Rename(kind, key, value)); }
                         };
                         let add_id = id.clone();
-                        let up = id.clone();
-                        let down = id.clone();
                         let move_id = id.clone();
+                        let drag_id = id.clone();
+                        let over_id = id.clone();
+                        let leave_id = id.clone();
+                        let drop_id = id.clone();
+                        let style_id = id.clone();
+                        let opacity_id = id.clone();
                         let options: Vec<(String, String)> = match kind {
                             Kind::Folder => Vec::new(),
                             Kind::Book => std::iter::once((String::new(), "Root".to_owned()))
@@ -415,14 +588,129 @@ pub fn NotebookSidebar(
                             Kind::Book => "Delete notebook and keep pages in Notes",
                             Kind::Page => "Delete page",
                         };
-                        let show_secondary_bar = active && !renaming && (kind == Kind::Page || options.len() > 1);
+                        let show_secondary_bar = active && !renaming && options.len() > 1;
+                        let is_draggable = kind != Kind::Folder && !renaming;
                         let commit_save = commit;
                         let commit_key = commit;
                         view! {
                             <div
                                 class=if active { "wb-tree-row active" } else { "wb-tree-row" }
+                                draggable=if is_draggable { "true" } else { "false" }
                                 style="display: flex; flex-direction: column; align-items: stretch; gap: 4px; height: auto; padding-top: 5px; padding-bottom: 5px;"
                                 style:padding-left=format!("{}px", 6 + depth * 12)
+                                style:cursor=if is_draggable { "grab" } else { "default" }
+                                style:opacity=move || {
+                                    if drag_item.get().as_ref().is_some_and(|(k, did)| *k == kind && *did == opacity_id) {
+                                        "0.45"
+                                    } else {
+                                        "1"
+                                    }
+                                }
+                                style:box-shadow=move || {
+                                    match drop_target.get() {
+                                        Some((dk, ref did, "before")) if dk == kind && *did == style_id => {
+                                            "inset 0 2px 0 0 var(--accent, #6366f1)"
+                                        }
+                                        Some((dk, ref did, "after")) if dk == kind && *did == style_id => {
+                                            "inset 0 -2px 0 0 var(--accent, #6366f1)"
+                                        }
+                                        Some((dk, ref did, "inside")) if dk == kind && *did == style_id => {
+                                            "inset 0 0 0 1.5px var(--accent, #6366f1)"
+                                        }
+                                        _ => "none",
+                                    }
+                                }
+                                on:dragstart=move |ev: web_sys::DragEvent| {
+                                    if !is_draggable {
+                                        return;
+                                    }
+                                    drag_item.set(Some((kind, drag_id.clone())));
+                                    if let Some(dt) = ev.data_transfer() {
+                                        let _ = dt.set_data("text/plain", &drag_id);
+                                        dt.set_effect_allowed("move");
+                                    }
+                                }
+                                on:dragend=move |_| {
+                                    drag_item.set(None);
+                                    drop_target.set(None);
+                                    drafts_drop_hover.set(false);
+                                }
+                                on:dragover=move |ev: web_sys::DragEvent| {
+                                    let Some((src_kind, src_id)) = drag_item.get_untracked() else {
+                                        return;
+                                    };
+                                    if src_id == over_id {
+                                        return;
+                                    }
+                                    let valid = matches!(
+                                        (src_kind, kind),
+                                        (Kind::Page, Kind::Page)
+                                            | (Kind::Page, Kind::Book)
+                                            | (Kind::Book, Kind::Book)
+                                            | (Kind::Book, Kind::Folder)
+                                    );
+                                    if !valid {
+                                        return;
+                                    }
+                                    ev.prevent_default();
+                                    let pos = if matches!(
+                                        (src_kind, kind),
+                                        (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
+                                    ) {
+                                        "inside"
+                                    } else if let Some(el) = ev
+                                        .current_target()
+                                        .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                    {
+                                        let rect = el.get_bounding_client_rect();
+                                        if (ev.client_y() as f64) < rect.top() + rect.height() * 0.5 {
+                                            "before"
+                                        } else {
+                                            "after"
+                                        }
+                                    } else {
+                                        "after"
+                                    };
+                                    drop_target.set(Some((kind, over_id.clone(), pos)));
+                                }
+                                on:dragleave=move |_| {
+                                    if drop_target
+                                        .get_untracked()
+                                        .as_ref()
+                                        .is_some_and(|(dk, did, _)| *dk == kind && *did == leave_id)
+                                    {
+                                        drop_target.set(None);
+                                    }
+                                }
+                                on:drop=move |ev: web_sys::DragEvent| {
+                                    ev.prevent_default();
+                                    let dragged = drag_item.get_untracked();
+                                    let target = drop_target.get_untracked();
+                                    drag_item.set(None);
+                                    drop_target.set(None);
+                                    drafts_drop_hover.set(false);
+                                    let Some((src_kind, src_id)) = dragged else {
+                                        return;
+                                    };
+                                    let pos = target
+                                        .filter(|(dk, did, _)| *dk == kind && *did == drop_id)
+                                        .map(|(_, _, p)| p)
+                                        .unwrap_or(if matches!(
+                                            (src_kind, kind),
+                                            (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
+                                        ) {
+                                            "inside"
+                                        } else {
+                                            "after"
+                                        });
+                                    dispatch.run(Action::DropMove {
+                                        src_kind,
+                                        src_id,
+                                        dst_kind: kind,
+                                        dst_id: drop_id.clone(),
+                                        position: pos,
+                                    });
+                                }
                             >
                                 <div style="display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%;">
                                     {(kind != Kind::Page).then(|| view! {
@@ -525,12 +813,6 @@ pub fn NotebookSidebar(
                                                     view! { <option value=value selected=current>{label}</option> }
                                                 }).collect_view()}
                                             </select>
-                                        })}
-                                        {(kind == Kind::Page).then(|| view! {
-                                            <button type="button" class="wb-tree-mini-btn" style="flex-shrink: 0;" title="Move up" aria-label="Move up"
-                                                on:click=move |_| dispatch.run(Action::Reorder(up.clone(), false))><Icon kind=IconKind::ChevronUp size=11 /></button>
-                                            <button type="button" class="wb-tree-mini-btn" style="flex-shrink: 0;" title="Move down" aria-label="Move down"
-                                                on:click=move |_| dispatch.run(Action::Reorder(down.clone(), true))><Icon kind=IconKind::ChevronDown size=11 /></button>
                                         })}
                                     </div>
                                 })}
