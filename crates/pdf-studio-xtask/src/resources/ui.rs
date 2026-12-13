@@ -5661,8 +5661,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 10px 10px 8px;
+  gap: 4px;
+  padding: 8px 8px 7px;
   border-bottom: 1px solid var(--line);
 }
 .wb-sidebar-title {
@@ -5673,11 +5673,13 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-weight: 600;
   color: var(--ink);
   min-width: 0;
+  padding-left: 2px;
 }
 .wb-sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  flex-shrink: 0;
 }
 .wb-icon-btn {
   display: inline-flex;
@@ -5701,30 +5703,51 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   color: var(--danger);
 }
 .wb-sidebar-search {
-  padding: 8px 10px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--line);
 }
 .wb-search-wrap {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 8px;
-  height: 30px;
+  padding: 0 7px;
+  height: 28px;
   border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--muted);
   color: var(--secondary);
+  transition: border-color var(--t), background var(--t), box-shadow var(--t);
 }
+.wb-search-wrap:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.wb-search-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--secondary);
+  pointer-events: none;
+}
+.wb-sidebar .wb-search-wrap input[type="text"],
 .wb-search-wrap input {
-  flex: 1;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
-  border: 0;
-  background: transparent;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
   color: var(--ink);
   font-size: 12px;
-  outline: none;
-  padding: 0;
+  line-height: 1;
+  outline: none !important;
+  margin: 0;
+  padding: 0 !important;
   height: 100%;
+  appearance: none;
 }
 .wb-tree {
   flex: 1;
@@ -6514,8 +6537,58 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-sidebar-tabs {
   display: flex;
   gap: 3px;
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--line);
+}
+.wb-qnote-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wb-qnote-move-box {
+  margin: 0 4px 4px 16px;
+  padding: 5px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wb-qnote-move-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1px 4px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+.wb-qnote-move-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.wb-qnote-move-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-qnote-move-item:hover {
+  background: var(--surface);
+}
+.wb-qnote-move-item.create {
+  color: var(--accent);
+  font-weight: 600;
 }
 .wb-sidebar-tab {
   flex: 1;
