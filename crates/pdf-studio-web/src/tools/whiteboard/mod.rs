@@ -142,6 +142,9 @@ struct ActiveFreehandStroke {
     ema_x: f64,
     ema_y: f64,
     drawn_count: usize,
+    hold_converted: bool,
+    hold_anchor_sx: f64,
+    hold_anchor_sy: f64,
 }
 
 async fn measure_image_data_url(data_url: &str) -> Option<(u32, u32)> {
@@ -655,6 +658,17 @@ pub fn WhiteboardView() -> impl IntoView {
     let ctx_toast = RwSignal::new(Option::<String>::None);
     let open_color_popover = RwSignal::new(Option::<&'static str>::None);
     let draw_to_shape = RwSignal::new(false);
+    let hold_to_shape = RwSignal::new(false);
+    let hold_shape_timer: StoredValue<Option<i32>> = StoredValue::new(None);
+    let live_zoom_pct = RwSignal::new(
+        notebook.with_untracked(|nb| {
+            nb.active_page()
+                .map(|p| (p.camera.zoom * 100.0).round() as i32)
+                .unwrap_or(100)
+        }),
+    );
+    let menu_scroll_ref = NodeRef::<leptos::html::Div>::new();
+    let menu_can_scroll_down = RwSignal::new(false);
     let pen_mode = RwSignal::new(false);
     let pressure_enabled = RwSignal::new(false);
     let two_finger_tap_undo = RwSignal::new(true);
@@ -1129,18 +1143,31 @@ pub fn WhiteboardView() -> impl IntoView {
                         is_laser: false,
                         is_stylus: is_sty,
                     });
-                    let next_drawn = render_active_stroke_incremental(
-                        &overlay_canvas,
-                        page,
-                        &active_stroke.element,
-                        active_stroke.drawn_count,
-                        css_w,
-                        css_h,
-                        dpr,
-                        brush_cursor,
-                        dark,
-                    );
-                    active_stroke.drawn_count = next_drawn;
+                    if active_stroke.hold_converted {
+                        render_active_stroke_to_overlay(
+                            &overlay_canvas,
+                            page,
+                            &active_stroke.element,
+                            css_w,
+                            css_h,
+                            dpr,
+                            brush_cursor,
+                            dark,
+                        );
+                    } else {
+                        let next_drawn = render_active_stroke_incremental(
+                            &overlay_canvas,
+                            page,
+                            &active_stroke.element,
+                            active_stroke.drawn_count,
+                            css_w,
+                            css_h,
+                            dpr,
+                            brush_cursor,
+                            dark,
+                        );
+                        active_stroke.drawn_count = next_drawn;
+                    }
                 }
             });
         }
@@ -1606,7 +1633,14 @@ pub fn WhiteboardView() -> impl IntoView {
     {
         let redraw = schedule_redraw.clone();
         Effect::new(move |_| {
-            let _ = notebook.get();
+            notebook.with(|nb| {
+                if let Some(p) = nb.active_page() {
+                    let pct = (p.camera.zoom * 100.0).round() as i32;
+                    if live_zoom_pct.try_get_untracked() != Some(pct) {
+                        let _ = live_zoom_pct.try_set(pct);
+                    }
+                }
+            });
             let _ = selected_ids.get();
             let _ = is_dark.get();
             let _ = editing_text.get();
@@ -3150,6 +3184,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         ema_x: 0.0,
                         ema_y: 0.0,
                         drawn_count: 0,
+                        hold_converted: false,
+                        hold_anchor_sx: sx,
+                        hold_anchor_sy: sy,
                     });
                     *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
                     is_drawing_freehand.set_value(true);
@@ -3732,6 +3769,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 ema_x: 0.0,
                 ema_y: 0.0,
                 drawn_count: 0,
+                hold_converted: false,
+                hold_anchor_sx: sx,
+                hold_anchor_sy: sy,
             });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
                 is_drawing_freehand.set_value(true);
@@ -3954,6 +3994,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 if matches!(prev, DragAction::Freehand { .. }) {
                     *active_fh_rc.borrow_mut() = None;
                     is_drawing_freehand.set_value(false);
+                    if let Some(h) = hold_shape_timer.get_value() {
+                        if let Some(win) = web_sys::window() {
+                            win.clear_timeout_with_handle(h);
+                        }
+                        hold_shape_timer.set_value(None);
+                    }
                 } else if let DragAction::Create { element_id, .. } = prev {
                     let _ = notebook.try_update(|nb_m| {
                         if let Some(p) = nb_m.active_page_mut() {
@@ -4009,6 +4055,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                     p.camera.y = mid_y - (start_mid_y - orig_cy) * ratio;
                                 }
                             });
+                            let pct = (new_z * 100.0).round() as i32;
+                            if live_zoom_pct.try_get_untracked() != Some(pct) {
+                                let _ = live_zoom_pct.try_set(pct);
+                            }
                             redraw();
                         }
                     }
@@ -4086,9 +4136,14 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
+                        let mut schedule_hold_id: Option<String> = None;
                         let ev_pid = ev.pointer_id();
+                        let hold_enabled = hold_to_shape.try_get_untracked().unwrap_or(false);
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
                             if active.pointer_id != ev_pid {
+                                return;
+                            }
+                            if active.hold_converted {
                                 return;
                             }
                             let origin_x = active.element.x;
@@ -4128,6 +4183,70 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }
                                 }
+                                if hold_enabled
+                                    && points.len() >= 6
+                                    && (changed
+                                        || (sx - active.hold_anchor_sx)
+                                            .hypot(sy - active.hold_anchor_sy)
+                                            > 6.0)
+                                {
+                                    active.hold_anchor_sx = sx;
+                                    active.hold_anchor_sy = sy;
+                                    schedule_hold_id = Some(active.element.id.clone());
+                                }
+                            }
+                        }
+                        if let Some(stroke_id) = schedule_hold_id {
+                            if let Some(win) = web_sys::window() {
+                                if let Some(prev) = hold_shape_timer.get_value() {
+                                    win.clear_timeout_with_handle(prev);
+                                }
+                                let fh_timer_rc = active_fh_rc.clone();
+                                let draw_timer_fn = draw_active_now.clone();
+                                let cb = Closure::once(move || {
+                                    hold_shape_timer.set_value(None);
+                                    if !is_drawing_freehand.get_value()
+                                        || !hold_to_shape.try_get_untracked().unwrap_or(false)
+                                    {
+                                        return;
+                                    }
+                                    let mut converted_now = false;
+                                    if let Some(active) = fh_timer_rc.borrow_mut().as_mut() {
+                                        if active.element.id == stroke_id && !active.hold_converted
+                                        {
+                                            if let ElementKind::Freehand { ref points, .. } =
+                                                active.element.kind
+                                            {
+                                                if let Some((new_kind, nx, ny, nw, nh)) =
+                                                    try_recognize_drawn_shape(
+                                                        active.element.x,
+                                                        active.element.y,
+                                                        points,
+                                                    )
+                                                {
+                                                    active.element.kind = new_kind;
+                                                    active.element.x = nx;
+                                                    active.element.y = ny;
+                                                    active.element.width = nw;
+                                                    active.element.height = nh;
+                                                    normalize_element_bounds(&mut active.element);
+                                                    active.hold_converted = true;
+                                                    converted_now = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if converted_now {
+                                        draw_timer_fn();
+                                    }
+                                });
+                                if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    cb.as_ref().unchecked_ref(),
+                                    2500,
+                                ) {
+                                    hold_shape_timer.set_value(Some(h));
+                                }
+                                cb.forget();
                             }
                         }
                         if changed {
@@ -4880,36 +4999,46 @@ pub fn WhiteboardView() -> impl IntoView {
             match action {
                 DragAction::Freehand { .. } => {
                     is_drawing_freehand.set_value(false);
+                    if let Some(h) = hold_shape_timer.get_value() {
+                        if let Some(win) = web_sys::window() {
+                            win.clear_timeout_with_handle(h);
+                        }
+                        hold_shape_timer.set_value(None);
+                    }
                     let taken_active = active_fh_rc.borrow_mut().take();
                     if let Some(active) = taken_active {
                         push();
                         let convert_shape =
                             !is_cancel && draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
-                        if let ElementKind::Freehand {
-                            ref mut points,
-                            ref mut pressures,
-                        } = el.kind
-                        {
-                            if let Some(last) = points.last().copied() {
-                                if (active.ema_x - last[0]).hypot(active.ema_y - last[1]) >= 0.25 {
-                                    points.push([active.ema_x, active.ema_y]);
-                                    pressures.push(active.smooth_pressure);
+                        let mut was_converted = active.hold_converted;
+                        if !was_converted {
+                            if let ElementKind::Freehand {
+                                ref mut points,
+                                ref mut pressures,
+                            } = el.kind
+                            {
+                                if let Some(last) = points.last().copied() {
+                                    if (active.ema_x - last[0]).hypot(active.ema_y - last[1])
+                                        >= 0.25
+                                    {
+                                        points.push([active.ema_x, active.ema_y]);
+                                        pressures.push(active.smooth_pressure);
+                                    }
                                 }
                             }
-                        }
-                        let mut was_converted = false;
-                        if convert_shape {
-                            if let ElementKind::Freehand { ref points, .. } = el.kind {
-                                if let Some((new_kind, nx, ny, nw, nh)) =
-                                    try_recognize_drawn_shape(el.x, el.y, points)
-                                {
-                                    el.kind = new_kind;
-                                    el.x = nx;
-                                    el.y = ny;
-                                    el.width = nw;
-                                    el.height = nh;
-                                    was_converted = true;
+                            if convert_shape {
+                                if let ElementKind::Freehand { ref points, .. } = el.kind {
+                                    if let Some((new_kind, nx, ny, nw, nh)) =
+                                        try_recognize_drawn_shape(el.x, el.y, points)
+                                    {
+                                        el.kind = new_kind;
+                                        el.x = nx;
+                                        el.y = ny;
+                                        el.width = nw;
+                                        el.height = nh;
+                                        was_converted = true;
+                                    }
                                 }
                             }
                         }
@@ -5386,6 +5515,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let dy = ev.delta_y();
             let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
 
+            let mut live_z_opt = None;
             notebook.update_untracked(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     if zoom_gesture {
@@ -5397,12 +5527,19 @@ pub fn WhiteboardView() -> impl IntoView {
                         page.camera.x = sx - (sx - page.camera.x) * ratio;
                         page.camera.y = sy - (sy - page.camera.y) * ratio;
                         page.camera.zoom = new_z;
+                        live_z_opt = Some(new_z);
                     } else {
                         page.camera.x -= dx;
                         page.camera.y -= dy;
                     }
                 }
             });
+            if let Some(new_z) = live_z_opt {
+                let pct = (new_z * 100.0).round() as i32;
+                if live_zoom_pct.try_get_untracked() != Some(pct) {
+                    let _ = live_zoom_pct.try_set(pct);
+                }
+            }
             redraw();
             if let Some(win) = web_sys::window() {
                 if let Some(prev) = wheel_sync_timer.get_value() {
@@ -5652,28 +5789,24 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     // Derived UI helpers
-    let zoom_pct = Signal::derive(move || {
-        notebook
-            .get()
-            .active_page()
-            .map(|p| (p.camera.zoom * 100.0).round() as i32)
-            .unwrap_or(100)
-    });
+    let zoom_pct = Signal::derive(move || live_zoom_pct.get());
 
     let can_undo = Signal::derive(move || {
         let _ = history_version.get();
-        let nb = notebook.get();
-        nb.active_page()
-            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_undo)))
-            .unwrap_or(false)
+        notebook.with(|nb| {
+            nb.active_page()
+                .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_undo)))
+                .unwrap_or(false)
+        })
     });
 
     let can_redo = Signal::derive(move || {
         let _ = history_version.get();
-        let nb = notebook.get();
-        nb.active_page()
-            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_redo)))
-            .unwrap_or(false)
+        notebook.with(|nb| {
+            nb.active_page()
+                .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_redo)))
+                .unwrap_or(false)
+        })
     });
 
     let cursor_style = Signal::derive(move || {
@@ -7772,16 +7905,33 @@ pub fn WhiteboardView() -> impl IntoView {
                             <div class="wb-menu-wrap">
                                 <button
                                     type="button"
-                                    class="wb-pill-btn primary"
-                                    title="Canvas settings, Grid, & Export"
+                                    class="wb-pill-btn primary wb-menu-icon-btn"
+                                    title="Menu"
+                                    aria-label="Menu"
                                     on:click=move |_| {
                                         let _ = show_more_tools.try_set(false);
                                         let _ = show_zoom_menu.try_set(false);
-                                        let _ = show_menu.try_update(|v| *v = !*v);
+                                        let mut opening = false;
+                                        let _ = show_menu.try_update(|v| {
+                                            *v = !*v;
+                                            opening = *v;
+                                        });
+                                        if opening {
+                                            if let Some(win) = web_sys::window() {
+                                                let cb = Closure::once(move || {
+                                                    if let Some(el) = menu_scroll_ref.get_untracked() {
+                                                        let can_down = el.scroll_height() > el.client_height() + 4
+                                                            && el.scroll_top() + el.client_height() < el.scroll_height() - 6;
+                                                        let _ = menu_can_scroll_down.try_set(can_down);
+                                                    }
+                                                });
+                                                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                                                cb.forget();
+                                            }
+                                        }
                                     }
                                 >
-                                    <Icon kind=IconKind::Settings2 size=14 />
-                                    <span class="wb-pill-label">"Menu"</span>
+                                    <Icon kind=IconKind::Menu size=15 />
                                 </button>
 
                                 {move || show_menu.get().then(|| {
@@ -7791,14 +7941,29 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let p_zen = persist_zen.clone();
                                     let p_view = persist_view.clone();
                                     let clr_fn = clr.clone();
-                                    let nb_now = notebook.get();
-                                    let curr_bg = nb_now.active_page().and_then(|p| p.background_color.clone());
-                                    let grid_on = nb_now.active_page().map(|p| p.grid_enabled).unwrap_or(true);
-                                    let snap_on = nb_now.active_page().map(|p| p.snap_to_grid).unwrap_or(false);
-                                    let is_view = nb_now.view_mode;
+                                    let (curr_bg, grid_on, snap_on, is_view) = notebook.with(|nb_now| {
+                                        (
+                                            nb_now.active_page().and_then(|p| p.background_color.clone()),
+                                            nb_now.active_page().map(|p| p.grid_enabled).unwrap_or(true),
+                                            nb_now.active_page().map(|p| p.snap_to_grid).unwrap_or(false),
+                                            nb_now.view_mode,
+                                        )
+                                    });
 
                                     view! {
-                                        <div class="wb-menu">
+                                        <div
+                                            class="wb-menu"
+                                            node_ref=menu_scroll_ref
+                                            on:scroll=move |_| {
+                                                if let Some(el) = menu_scroll_ref.get_untracked() {
+                                                    let can_down = el.scroll_height() > el.client_height() + 4
+                                                        && el.scroll_top() + el.client_height() < el.scroll_height() - 6;
+                                                    if menu_can_scroll_down.try_get_untracked() != Some(can_down) {
+                                                        let _ = menu_can_scroll_down.try_set(can_down);
+                                                    }
+                                                }
+                                            }
+                                        >
                                             <div class="wb-menu-section-label">"Canvas & Grid"</div>
                                             <button
                                                 type="button"
@@ -7848,6 +8013,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                             >
                                                 <Icon kind=IconKind::Undo2 size=14 />
                                                 <span>{move || if two_finger_tap_undo.get() { "Two-finger tap to Undo: On" } else { "Two-finger tap to Undo: Off" }}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if hold_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = hold_to_shape.try_update(|v| *v = !*v);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Shapes size=14 />
+                                                <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
@@ -8040,6 +8215,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 <Icon kind=IconKind::Trash2 size=14 />
                                                 <span>"Reset active canvas"</span>
                                             </button>
+                                            {move || menu_can_scroll_down.get().then(|| view! {
+                                                <button
+                                                    type="button"
+                                                    class="wb-menu-scroll-cue"
+                                                    title="Scroll down for more options"
+                                                    aria-label="Scroll menu down"
+                                                    on:click=move |_| {
+                                                        if let Some(el) = menu_scroll_ref.get_untracked() {
+                                                            el.set_scroll_top(el.scroll_top() + 140);
+                                                        }
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::ChevronDown size=13 />
+                                                    <span>"More"</span>
+                                                </button>
+                                            })}
                                         </div>
                                     }
                                 })}

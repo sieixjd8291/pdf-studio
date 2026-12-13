@@ -2,8 +2,8 @@
 //! marquee selection, and custom add-on extension traits.
 
 use pdf_studio_core::whiteboard::{
-    ArrowBinding, ArrowRouting, CameraState, CustomElementPayload, ElementKind, WhiteboardElement,
-    WhiteboardPage,
+    ArrowBinding, ArrowRouting, Arrowhead, CameraState, CustomElementPayload, ElementKind,
+    WhiteboardElement, WhiteboardPage,
 };
 use std::collections::HashSet;
 
@@ -1587,9 +1587,8 @@ pub fn elements_in_lasso(page: &WhiteboardPage, poly: &[[f64; 2]]) -> HashSet<St
     out
 }
 
-/// Attempts to recognize a rough freehand stroke as a clean Line, Ellipse, Diamond, or Rectangle.
+/// Attempts to recognize a rough freehand stroke as a clean Line, Arrow, Ellipse, Diamond, or Rectangle.
 /// Returns `Some((ElementKind, x, y, width, height))` in world coordinates when matched.
-#[allow(dead_code)]
 pub fn try_recognize_drawn_shape(
     origin_x: f64,
     origin_y: f64,
@@ -1626,14 +1625,14 @@ pub fn try_recognize_drawn_shape(
     let end_dist = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
 
     // Nearly straight line
-    if end_dist > diag * 0.85 && path_len <= end_dist * 1.15 {
+    if end_dist > diag * 0.82 && path_len <= end_dist * 1.24 {
         let mut max_dev = 0.0_f64;
         for p in points {
             max_dev = max_dev.max(dist_to_segment(
                 p[0], p[1], start[0], start[1], end[0], end[1],
             ));
         }
-        if max_dev <= (diag * 0.08).max(8.0) {
+        if max_dev <= (diag * 0.11).max(11.0) {
             return Some((
                 ElementKind::Line {
                     points: vec![[0.0, 0.0], [end[0] - start[0], end[1] - start[1]]],
@@ -1643,6 +1642,59 @@ pub fn try_recognize_drawn_shape(
                 end[0] - start[0],
                 end[1] - start[1],
             ));
+        }
+    }
+
+    // Rough single-stroke Arrow: straight shaft from start to farthest tip, followed by a hooked arrowhead barb
+    if points.len() >= 8 {
+        let mut tip_idx = 0usize;
+        let mut max_d = 0.0_f64;
+        for (i, p) in points.iter().enumerate() {
+            let d = (p[0] - start[0]).hypot(p[1] - start[1]);
+            if d > max_d {
+                max_d = d;
+                tip_idx = i;
+            }
+        }
+        if tip_idx >= 3 && tip_idx + 2 < points.len() && max_d > diag * 0.72 {
+            let tip = points[tip_idx];
+            let barb_len: f64 = points[tip_idx..]
+                .windows(2)
+                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                .sum();
+            let shaft_len: f64 = points[..=tip_idx]
+                .windows(2)
+                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                .sum();
+            let mut shaft_dev = 0.0_f64;
+            for p in &points[..=tip_idx] {
+                shaft_dev = shaft_dev.max(dist_to_segment(
+                    p[0], p[1], start[0], start[1], tip[0], tip[1],
+                ));
+            }
+            let end_to_tip = (end[0] - tip[0]).hypot(end[1] - tip[1]);
+            if shaft_len <= max_d * 1.24
+                && shaft_dev <= (max_d * 0.12).max(12.0)
+                && barb_len >= 10.0
+                && barb_len <= max_d * 0.65
+                && end_to_tip >= 8.0
+                && end_to_tip <= max_d * 0.45
+            {
+                return Some((
+                    ElementKind::Arrow {
+                        points: vec![[0.0, 0.0], [tip[0] - start[0], tip[1] - start[1]]],
+                        routing: ArrowRouting::Straight,
+                        start_head: Arrowhead::None,
+                        end_head: Arrowhead::Arrow,
+                        start_binding: None,
+                        end_binding: None,
+                    },
+                    origin_x + start[0],
+                    origin_y + start[1],
+                    tip[0] - start[0],
+                    tip[1] - start[1],
+                ));
+            }
         }
     }
 

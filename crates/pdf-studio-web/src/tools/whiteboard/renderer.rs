@@ -37,6 +37,7 @@ struct FreehandCacheEntry {
 }
 
 const MAX_FREEHAND_CACHE: usize = 2048;
+const MAX_CACHED_IMAGES: usize = 64;
 
 fn freehand_cache_hash(
     id: &str,
@@ -56,6 +57,8 @@ fn freehand_cache_hash(
 
 thread_local! {
     static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
+    static IMAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(u64, usize)>> =
+        RefCell::new(std::collections::VecDeque::new());
     static IMAGE_LOAD_PENDING: RefCell<HashSet<(u64, usize)>> = RefCell::new(HashSet::new());
     static LIVE_PDF_HANDLES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
     static PDF_PAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
@@ -311,10 +314,28 @@ fn get_or_load_cached_image_with_cb(
         attach_image_load_listener(&img, key, cb);
     }
     img.set_src(data_url);
-    IMAGE_CACHE.with(|cache| {
-        cache.borrow_mut().insert(key, img.clone());
-    });
+    cache_insert_image(key, img.clone());
     Some(img)
+}
+
+fn cache_insert_image(key: (u64, usize), img: HtmlImageElement) {
+    IMAGE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, img);
+    });
+    IMAGE_CACHE_ORDER.with(|order| {
+        let mut q = order.borrow_mut();
+        if let Some(pos) = q.iter().position(|k| *k == key) {
+            q.remove(pos);
+        }
+        q.push_back(key);
+        while q.len() > MAX_CACHED_IMAGES {
+            if let Some(oldest) = q.pop_front() {
+                IMAGE_CACHE.with(|cache| {
+                    cache.borrow_mut().remove(&oldest);
+                });
+            }
+        }
+    });
 }
 
 fn get_or_load_cached_image(data_url: &str) -> Option<HtmlImageElement> {
@@ -2280,9 +2301,7 @@ pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
         let _ = img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
         cb.forget();
         img.set_src(data_url);
-        IMAGE_CACHE.with(|cache| {
-            cache.borrow_mut().insert(key, img);
-        });
+        cache_insert_image(key, img);
     }
 }
 

@@ -10,7 +10,8 @@ use pdf_studio_core::whiteboard::{
     WhiteboardElement, WhiteboardPage,
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
-use std::collections::HashSet;
+use pdf_studio_export::zip_writer::ZipBuilder;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsCast;
 use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, HtmlAnchorElement, HtmlCanvasElement, Url,
@@ -501,6 +502,128 @@ pub fn export_notebook_to_pdf_bytes(
         return Err("No pages to export".to_string());
     }
     Ok(build_pdf_from_pages(&pdf_pages, &bookmarks))
+}
+
+fn sanitize_zip_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn unique_zip_stem(used: &mut HashSet<String>, base: &str) -> String {
+    let key = base.to_lowercase();
+    if used.insert(key) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Package the entire Whiteboard workspace into a single `.zip` archive organized into
+/// `<Folder>/<Notebook>/<Page>.{svg,json}` (plus `Drafts/<Page>.{svg,json}` and root `workspace.json`).
+pub fn export_workspace_to_zip_bytes(
+    workspace: &NotebookWorkspace,
+    is_dark: bool,
+) -> Result<Vec<u8>, String> {
+    let mut zip = ZipBuilder::new();
+    let manifest_bytes = serde_json::to_vec_pretty(workspace)
+        .map_err(|e| format!("Failed to serialize workspace: {e}"))?;
+    zip.add_file("workspace.json", manifest_bytes);
+
+    let folder_map: HashMap<&str, (i64, String)> = workspace
+        .folders
+        .iter()
+        .map(|f| {
+            (
+                f.id.as_str(),
+                (f.order, sanitize_zip_segment(&f.name, "Folder")),
+            )
+        })
+        .collect();
+    let book_map: HashMap<&str, (Option<&str>, i64, String)> = workspace
+        .notebooks
+        .iter()
+        .map(|b| {
+            (
+                b.id.as_str(),
+                (
+                    b.folder_id.as_deref(),
+                    b.order,
+                    sanitize_zip_segment(&b.name, "Notebook"),
+                ),
+            )
+        })
+        .collect();
+
+    let mut pages: Vec<&WhiteboardPage> = workspace.pages.iter().collect();
+    pages.sort_by(|a, b| {
+        let key = |p: &WhiteboardPage| {
+            if p.is_draft {
+                return (2u8, i64::MAX, String::new(), i64::MAX, String::new(), p.order, p.name.clone());
+            }
+            let book = p.notebook_id.as_deref().and_then(|id| book_map.get(id));
+            let folder = book
+                .and_then(|(fid, _, _)| *fid)
+                .or(p.folder_id.as_deref())
+                .and_then(|id| folder_map.get(id));
+            let group = if folder.is_some() { 0u8 } else { 1u8 };
+            (
+                group,
+                folder.map(|(o, _)| *o).unwrap_or(i64::MAX),
+                folder.map(|(_, n)| n.clone()).unwrap_or_default(),
+                book.map(|(_, o, _)| *o).unwrap_or(i64::MAX),
+                book.map(|(_, _, n)| n.clone()).unwrap_or_default(),
+                p.order,
+                p.name.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+
+    let mut used_stems: HashSet<String> = HashSet::new();
+    for page in pages {
+        let page_name = sanitize_zip_segment(&page.name, "Page");
+        let dir = if page.is_draft {
+            "Drafts".to_string()
+        } else if let Some((fid, _, book_name)) =
+            page.notebook_id.as_deref().and_then(|id| book_map.get(id))
+        {
+            if let Some((_, folder_name)) = fid.and_then(|id| folder_map.get(id)) {
+                format!("{folder_name}/{book_name}")
+            } else {
+                book_name.clone()
+            }
+        } else {
+            "Unfiled".to_string()
+        };
+
+        let stem = unique_zip_stem(&mut used_stems, &format!("{dir}/{page_name}"));
+        let svg = export_page_to_svg(page, is_dark);
+        zip.add_file(format!("{stem}.svg"), svg.into_bytes());
+        if let Ok(json_bytes) = serde_json::to_vec_pretty(page) {
+            zip.add_file(format!("{stem}.json"), json_bytes);
+        }
+    }
+
+    Ok(zip.into_bytes())
 }
 
 pub fn trigger_download_bytes(bytes: &[u8], mime: &str, filename: &str) {
