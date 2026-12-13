@@ -163,7 +163,7 @@ pub fn sync_text_element_bounds(el: &mut WhiteboardElement) {
     }
 }
 
-const MAX_CACHED_PDF_PAGES: usize = 24;
+const MAX_CACHED_PDF_PAGES: usize = 48;
 
 pub fn register_live_pdf_handle(element_id: &str, handle: u32) {
     LIVE_PDF_HANDLES.with(|m| {

@@ -201,7 +201,6 @@ async fn load_document_from_url(url: &str) -> JsResult<JsValue> {
     let lib = module().await?;
     let settings = options(&[
         ("url", &JsValue::from_str(url)),
-        ("disableAutoFetch", &JsValue::TRUE),
         ("cMapUrl", &JsValue::from_str(&format!("{CDN_BASE}/cmaps/"))),
         ("cMapPacked", &JsValue::TRUE),
         ("standardFontDataUrl", &JsValue::from_str(&format!("{CDN_BASE}/standard_fonts/"))),
@@ -221,6 +220,16 @@ pub(in crate::pdf_interop) async fn open_raster_document(
 pub(in crate::pdf_interop) async fn open_raster_file_document(
     file: &web_sys::File,
 ) -> Result<(u32, u32), String> {
+    // Load PDF bytes directly into memory for files <= 64 MB so PDF.js retains full
+    // multi-page random access (pages 2..=N) without blob-URL range/fetch failures.
+    if file.size() <= 64.0 * 1024.0 * 1024.0 {
+        if let Ok(buf) = JsFuture::from(file.array_buffer()).await {
+            let bytes = Uint8Array::new(&buf);
+            if let Ok(doc) = load_document(bytes).await {
+                return register_document(doc).map_err(message);
+            }
+        }
+    }
     let url = web_sys::Url::create_object_url_with_blob(file).map_err(message)?;
     match load_document_from_url(&url).await {
         Ok(doc) => match register_document(doc) {

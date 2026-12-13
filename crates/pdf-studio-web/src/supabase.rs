@@ -1061,7 +1061,31 @@ pub fn enqueue_cloud_notebook_save(
                 PENDING.with(|queue| { queue.borrow_mut().remove(&uid); });
                 break;
             }
-            if let Ok(json) = serde_json::to_string(&payload) {
+            let to_upload = if let Some((remote_nb, remote_tombs)) = load_cloud_notebook(&uid).await {
+                let mut merged_tombs = payload.tombstones;
+                for (k, v) in remote_tombs {
+                    merged_tombs
+                        .entry(k)
+                        .and_modify(|e| {
+                            if v > *e {
+                                *e = v;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                let merged_nb = pdf_studio_core::whiteboard::merge_notebooks(
+                    &payload.notebook,
+                    &remote_nb,
+                    &merged_tombs,
+                );
+                CloudNotebookPayload {
+                    notebook: merged_nb,
+                    tombstones: merged_tombs,
+                }
+            } else {
+                payload
+            };
+            if let Ok(json) = serde_json::to_string(&to_upload) {
                 let _ = upload_storage_file(&uid, CLOUD_NOTEBOOK_FILE_ID, &json).await;
             }
         }
