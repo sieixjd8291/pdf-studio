@@ -43,6 +43,7 @@ use pdf_studio_core::whiteboard::{
 use renderer::{
     clear_overlay_canvas, minimap_viewport_rect, preload_whiteboard_image,
     render_active_stroke_incremental, render_active_stroke_to_overlay, render_cursor_to_overlay,
+    render_eraser_overlay,
     render_minimap, render_page_to_canvas, render_pan_preview_from_cache,
     render_single_element_overlay, snapshot_canvas_to_cache, sync_text_element_bounds,
     BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
@@ -141,6 +142,9 @@ struct ActiveFreehandStroke {
     ema_x: f64,
     ema_y: f64,
     drawn_count: usize,
+    hold_converted: bool,
+    hold_anchor_sx: f64,
+    hold_anchor_sy: f64,
 }
 
 async fn measure_image_data_url(data_url: &str) -> Option<(u32, u32)> {
@@ -195,7 +199,7 @@ struct TouchTracker {
     touch_moved: bool,
     two_finger_tap_active: bool,
     two_finger_start_ms: u64,
-    two_finger_start_pts: [(f64, f64); 2],
+    two_finger_start_pts: [(i32, f64, f64); 2],
     two_finger_moved: bool,
 }
 
@@ -654,6 +658,17 @@ pub fn WhiteboardView() -> impl IntoView {
     let ctx_toast = RwSignal::new(Option::<String>::None);
     let open_color_popover = RwSignal::new(Option::<&'static str>::None);
     let draw_to_shape = RwSignal::new(false);
+    let hold_to_shape = RwSignal::new(false);
+    let hold_shape_timer: StoredValue<Option<i32>> = StoredValue::new(None);
+    let live_zoom_pct = RwSignal::new(
+        notebook.with_untracked(|nb| {
+            nb.active_page()
+                .map(|p| (p.camera.zoom * 100.0).round() as i32)
+                .unwrap_or(100)
+        }),
+    );
+    let menu_scroll_ref = NodeRef::<leptos::html::Div>::new();
+    let menu_can_scroll_down = RwSignal::new(false);
     let pen_mode = RwSignal::new(false);
     let pressure_enabled = RwSignal::new(false);
     let two_finger_tap_undo = RwSignal::new(true);
@@ -739,6 +754,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let laser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
     let eraser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
+    let eraser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
+    let eraser_fade_raf: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let pressure_manual_uniform = StoredValue::new_local(false);
     let last_erase_world: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
@@ -1125,18 +1143,31 @@ pub fn WhiteboardView() -> impl IntoView {
                         is_laser: false,
                         is_stylus: is_sty,
                     });
-                    let next_drawn = render_active_stroke_incremental(
-                        &overlay_canvas,
-                        page,
-                        &active_stroke.element,
-                        active_stroke.drawn_count,
-                        css_w,
-                        css_h,
-                        dpr,
-                        brush_cursor,
-                        dark,
-                    );
-                    active_stroke.drawn_count = next_drawn;
+                    if active_stroke.hold_converted {
+                        render_active_stroke_to_overlay(
+                            &overlay_canvas,
+                            page,
+                            &active_stroke.element,
+                            css_w,
+                            css_h,
+                            dpr,
+                            brush_cursor,
+                            dark,
+                        );
+                    } else {
+                        let next_drawn = render_active_stroke_incremental(
+                            &overlay_canvas,
+                            page,
+                            &active_stroke.element,
+                            active_stroke.drawn_count,
+                            css_w,
+                            css_h,
+                            dpr,
+                            brush_cursor,
+                            dark,
+                        );
+                        active_stroke.drawn_count = next_drawn;
+                    }
                 }
             });
         }
@@ -1222,6 +1253,92 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    // Lightweight O(1) overlay-only eraser trail + cursor renderer & self-stopping fade rAF.
+    // Never touches the main scene canvas or invalidates scene_cache during eraser drags.
+    let draw_eraser_overlay_now: Rc<dyn Fn()> = {
+        let eraser_rc = eraser_trail.clone();
+        let fade_raf_rc = eraser_fade_raf.clone();
+        let hover_rc = hover_cursor.clone();
+        let active_fh_rc = active_freehand.clone();
+        let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let slot_clone = slot.clone();
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            if active_fh_rc.borrow().is_some() {
+                return;
+            }
+            let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
+                return;
+            };
+            let Some(main_canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = main_canvas.get_bounding_client_rect();
+            let css_w = rect.width().max(1.0);
+            let css_h = rect.height().max(1.0);
+            let dpr = canvas_dpr();
+            let dark = is_dark.try_get_untracked().unwrap_or(false);
+            let now = now_ms() as f64;
+            {
+                let mut tr = eraser_rc.borrow_mut();
+                tr.retain(|p| now - p.t < 290.0);
+            }
+            let trail_snap = eraser_rc.borrow().clone();
+            let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+            let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
+            let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
+            let hover_pt = *hover_rc.borrow();
+            let brush_cursor = if cur_tool == WhiteboardTool::Eraser {
+                hover_pt.map(|(hx, hy, is_stylus)| BrushCursorOverlay {
+                    screen_x: hx,
+                    screen_y: hy,
+                    radius_px: if cur_eraser_mode == EraserMode::Point {
+                        cur_eraser_rad
+                    } else {
+                        10.0
+                    },
+                    color: "#64748b",
+                    is_eraser: true,
+                    is_laser: false,
+                    is_stylus,
+                })
+            } else {
+                None
+            };
+            let _ = notebook.try_with_untracked(|nb| {
+                if let Some(page) = nb.active_page() {
+                    render_eraser_overlay(
+                        &overlay_canvas,
+                        page,
+                        css_w,
+                        css_h,
+                        dpr,
+                        &trail_snap,
+                        now,
+                        brush_cursor,
+                        dark,
+                    );
+                }
+            });
+            if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
+                *fade_raf_rc.borrow_mut() = true;
+                let flag = fade_raf_rc.clone();
+                let next_slot = slot_clone.clone();
+                if let Some(win) = web_sys::window() {
+                    let cb = Closure::once(move || {
+                        *flag.borrow_mut() = false;
+                        if let Some(func) = next_slot.borrow().as_ref().cloned() {
+                            func();
+                        }
+                    });
+                    let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                    cb.forget();
+                }
+            }
+        });
+        *slot.borrow_mut() = Some(f.clone());
+        f
+    };
+
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
         let drag_rc = drag_state.clone();
@@ -1281,7 +1398,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             LaserStyle::Trail => 1650.0,
                         };
                         laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
-                        eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
+                        eraser_inner.borrow_mut().retain(|p| now - p.t < 290.0);
                         let laser_snap = laser_inner.borrow().clone();
                         let eraser_snap = eraser_inner.borrow().clone();
                         let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
@@ -1426,7 +1543,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 laser_trail: &laser_snap,
                 laser_color: &cur_laser_color,
                 laser_style: cur_laser_style,
-                eraser_trail: &eraser_snap,
+                eraser_trail: if overlay_canvas_opt.is_some() {
+                    &[]
+                } else {
+                    &eraser_snap
+                },
                 brush_cursor: if overlay_canvas_opt.is_some() {
                     None
                 } else {
@@ -1447,7 +1568,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             && marquee.is_none()
                             && lasso_snap.is_none()
                             && laser_snap.is_empty()
-                            && eraser_snap.is_empty()
+                            && (overlay_canvas_opt.is_some() || eraser_snap.is_empty())
                             && edit_id.is_none()
                             && crop_id.is_none()
                             && binding_hi.is_none();
@@ -1473,7 +1594,21 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = show_scroll_back.try_set(want_scroll_back);
                         }
                         if let Some(ov) = overlay_canvas_opt {
-                            render_cursor_to_overlay(&ov, css_w, css_h, dpr, brush_cursor, dark);
+                            if !eraser_snap.is_empty() {
+                                render_eraser_overlay(
+                                    &ov,
+                                    page,
+                                    css_w,
+                                    css_h,
+                                    dpr,
+                                    &eraser_snap,
+                                    now,
+                                    brush_cursor,
+                                    dark,
+                                );
+                            } else {
+                                render_cursor_to_overlay(&ov, css_w, css_h, dpr, brush_cursor, dark);
+                            }
                         }
                         if minimap_open.try_get_untracked().unwrap_or(false) {
                             if let Some(mm_canvas) = minimap_ref.get_untracked() {
@@ -1481,7 +1616,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 *mm_tf_inner.borrow_mut() = tf;
                             }
                         }
-                        if !laser_snap.is_empty() || !eraser_snap.is_empty() {
+                        if !laser_snap.is_empty()
+                            || (overlay_canvas_ref.get_untracked().is_none() && !eraser_snap.is_empty())
+                        {
                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         }
                     });
@@ -1496,7 +1633,14 @@ pub fn WhiteboardView() -> impl IntoView {
     {
         let redraw = schedule_redraw.clone();
         Effect::new(move |_| {
-            let _ = notebook.get();
+            notebook.with(|nb| {
+                if let Some(p) = nb.active_page() {
+                    let pct = (p.camera.zoom * 100.0).round() as i32;
+                    if live_zoom_pct.try_get_untracked() != Some(pct) {
+                        let _ = live_zoom_pct.try_set(pct);
+                    }
+                }
+            });
             let _ = selected_ids.get();
             let _ = is_dark.get();
             let _ = editing_text.get();
@@ -2724,6 +2868,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let slider_drag_pushed: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let inspector_preview_tick = RwSignal::new(0u32);
     let preview_selected_elements = {
         let push = push_history;
         let pushed_flag = slider_drag_pushed.clone();
@@ -2751,6 +2896,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     nb.updated_at = ts;
                 }
             });
+            let _ = inspector_preview_tick.try_update(|t| *t = t.wrapping_add(1));
             redraw();
         }
     };
@@ -2837,7 +2983,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     if !pen_mode.try_get_untracked().unwrap_or(false) {
                         let _ = pen_mode.try_set(true);
                     }
-                    if !pressure_enabled.try_get_untracked().unwrap_or(false) {
+                    if !pressure_manual_uniform.get_value()
+                        && !pressure_enabled.try_get_untracked().unwrap_or(false)
+                    {
                         let _ = pressure_enabled.try_set(true);
                     }
                 }
@@ -2850,37 +2998,44 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 // Two-finger pinch-zoom + pan + quick two-finger tap-to-undo on touch devices
                 let has_pen_pointer = tr.pointers.values().any(|(_, _, t)| t == "pen");
-                let touch_pts: Vec<(f64, f64)> = tr
+                let touch_entries: Vec<(i32, f64, f64)> = tr
                     .pointers
-                    .values()
-                    .filter(|(_, _, t)| t == "touch")
-                    .map(|(x, y, _)| (*x, *y))
+                    .iter()
+                    .filter(|(_, (_, _, t))| t == "touch")
+                    .map(|(&pid, &(x, y, _))| (pid, x, y))
                     .collect();
-                if touch_pts.len() >= 2 && !has_pen_pointer {
+                if touch_entries.len() >= 2 && !has_pen_pointer {
                     let is_palm_contact = ev.width() > 40 || ev.height() > 40;
                     let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 900;
-                    let pen_mode_on = pen_mode.try_get_untracked().unwrap_or(false);
                     let prev_action = drag_rc.borrow().clone();
-                    let was_drawing = matches!(prev_action, DragAction::Freehand { .. });
-                    if touch_pts.len() == 2
+                    let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
+                        matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
+                    });
+                    let was_real_stroke = match prev_action {
+                        DragAction::Freehand { started_at } => {
+                            ts.saturating_sub(started_at) >= 180 || has_drawn_pts
+                        }
+                        DragAction::Create { started_at, .. } => {
+                            ts.saturating_sub(started_at) >= 180
+                        }
+                        _ => false,
+                    };
+                    if touch_entries.len() == 2
                         && !recent_pen
-                        && !pen_mode_on
                         && !is_palm_contact
-                        && !was_drawing
+                        && !was_real_stroke
                     {
                         tr.two_finger_tap_active = true;
                         tr.two_finger_start_ms = ts;
-                        tr.two_finger_start_pts = [touch_pts[0], touch_pts[1]];
+                        tr.two_finger_start_pts = [touch_entries[0], touch_entries[1]];
                         tr.two_finger_moved = false;
                     } else {
                         tr.two_finger_tap_active = false;
                     }
-                    // Cancel accidental <180ms 1-finger tap dot, or commit an already-in-progress stroke cleanly
+                    // Cancel accidental <180ms 1-finger tap dot (without polluting HistoryStack),
+                    // or commit an already-in-progress stroke cleanly
                     if let DragAction::Freehand { started_at } = prev_action {
                         is_drawing_freehand.set_value(false);
-                        let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
-                            matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
-                        });
                         if ts.saturating_sub(started_at) < 180 && !has_drawn_pts {
                             *active_fh_rc.borrow_mut() = None;
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
@@ -2891,9 +3046,6 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mut el = active.element;
                             normalize_element_bounds(&mut el);
                             el.updated_at = ts;
-                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&ov);
-                            }
                             let dpr = canvas_dpr();
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             notebook.update_untracked(|nb_m| {
@@ -2917,6 +3069,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     nb_m.updated_at = ts;
                                 }
                             });
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
                             let _ = notebook.try_with_untracked(|nb_m| persist(nb_m));
                         }
                     } else if let DragAction::Create {
@@ -2933,11 +3088,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                         }
                     }
-                    let dist = (touch_pts[1].0 - touch_pts[0].0)
-                        .hypot(touch_pts[1].1 - touch_pts[0].1)
+                    let dist = (touch_entries[1].1 - touch_entries[0].1)
+                        .hypot(touch_entries[1].2 - touch_entries[0].2)
                         .max(10.0);
-                    let mid_x = (touch_pts[0].0 + touch_pts[1].0) * 0.5;
-                    let mid_y = (touch_pts[0].1 + touch_pts[1].1) * 0.5;
+                    let mid_x = (touch_entries[0].1 + touch_entries[1].1) * 0.5;
+                    let mid_y = (touch_entries[0].2 + touch_entries[1].2) * 0.5;
                     let _ = notebook.try_with_untracked(|nb| {
                         if let Some(page) = nb.active_page() {
                             *drag_rc.borrow_mut() = DragAction::Pinch {
@@ -3031,6 +3186,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         ema_x: 0.0,
                         ema_y: 0.0,
                         drawn_count: 0,
+                        hold_converted: false,
+                        hold_anchor_sx: sx,
+                        hold_anchor_sy: sy,
                     });
                     *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
                     is_drawing_freehand.set_value(true);
@@ -3613,6 +3771,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 ema_x: 0.0,
                 ema_y: 0.0,
                 drawn_count: 0,
+                hold_converted: false,
+                hold_anchor_sx: sx,
+                hold_anchor_sy: sy,
             });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
                 is_drawing_freehand.set_value(true);
@@ -3752,12 +3913,14 @@ pub fn WhiteboardView() -> impl IntoView {
         let laser_rc = laser_trail.clone();
         let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
+        let eraser_sid_rc = eraser_stroke_id.clone();
         let last_erase_rc = last_erase_world.clone();
         let hover_rc = hover_cursor.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
         let draw_hover_now = draw_hover_cursor_now.clone();
+        let draw_eraser_now = draw_eraser_overlay_now.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
@@ -3796,20 +3959,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         .filter(|(_, _, t)| t == "touch")
                         .map(|(x, y, _)| (*x, *y))
                         .collect();
-                    if tr.two_finger_tap_active && pts.len() == 2 {
-                        let d0 = (pts[0].0 - tr.two_finger_start_pts[0].0)
-                            .hypot(pts[0].1 - tr.two_finger_start_pts[0].1)
-                            .min(
-                                (pts[0].0 - tr.two_finger_start_pts[1].0)
-                                    .hypot(pts[0].1 - tr.two_finger_start_pts[1].1),
-                            );
-                        let d1 = (pts[1].0 - tr.two_finger_start_pts[1].0)
-                            .hypot(pts[1].1 - tr.two_finger_start_pts[1].1)
-                            .min(
-                                (pts[1].0 - tr.two_finger_start_pts[0].0)
-                                    .hypot(pts[1].1 - tr.two_finger_start_pts[0].1),
-                            );
-                        if d0 > 18.0 || d1 > 18.0 {
+                    if tr.two_finger_tap_active && touch_count == 2 {
+                        let moved_too_far = tr.two_finger_start_pts.iter().any(|&(pid, sx0, sy0)| {
+                            tr.pointers
+                                .get(&pid)
+                                .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > 24.0)
+                        });
+                        if moved_too_far {
                             tr.two_finger_moved = true;
                             tr.two_finger_tap_active = false;
                         }
@@ -3840,6 +3996,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 if matches!(prev, DragAction::Freehand { .. }) {
                     *active_fh_rc.borrow_mut() = None;
                     is_drawing_freehand.set_value(false);
+                    if let Some(h) = hold_shape_timer.get_value() {
+                        if let Some(win) = web_sys::window() {
+                            win.clear_timeout_with_handle(h);
+                        }
+                        hold_shape_timer.set_value(None);
+                    }
                 } else if let DragAction::Create { element_id, .. } = prev {
                     let _ = notebook.try_update(|nb_m| {
                         if let Some(p) = nb_m.active_page_mut() {
@@ -3895,6 +4057,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                     p.camera.y = mid_y - (start_mid_y - orig_cy) * ratio;
                                 }
                             });
+                            let pct = (new_z * 100.0).round() as i32;
+                            if live_zoom_pct.try_get_untracked() != Some(pct) {
+                                let _ = live_zoom_pct.try_set(pct);
+                            }
                             redraw();
                         }
                     }
@@ -3972,9 +4138,14 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
+                        let mut schedule_hold_id: Option<String> = None;
                         let ev_pid = ev.pointer_id();
+                        let hold_enabled = hold_to_shape.try_get_untracked().unwrap_or(false);
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
                             if active.pointer_id != ev_pid {
+                                return;
+                            }
+                            if active.hold_converted {
                                 return;
                             }
                             let origin_x = active.element.x;
@@ -4014,6 +4185,70 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }
                                 }
+                                if hold_enabled
+                                    && points.len() >= 6
+                                    && (changed
+                                        || (sx - active.hold_anchor_sx)
+                                            .hypot(sy - active.hold_anchor_sy)
+                                            > 6.0)
+                                {
+                                    active.hold_anchor_sx = sx;
+                                    active.hold_anchor_sy = sy;
+                                    schedule_hold_id = Some(active.element.id.clone());
+                                }
+                            }
+                        }
+                        if let Some(stroke_id) = schedule_hold_id {
+                            if let Some(win) = web_sys::window() {
+                                if let Some(prev) = hold_shape_timer.get_value() {
+                                    win.clear_timeout_with_handle(prev);
+                                }
+                                let fh_timer_rc = active_fh_rc.clone();
+                                let draw_timer_fn = draw_active_now.clone();
+                                let cb = Closure::once(move || {
+                                    hold_shape_timer.set_value(None);
+                                    if !is_drawing_freehand.get_value()
+                                        || !hold_to_shape.try_get_untracked().unwrap_or(false)
+                                    {
+                                        return;
+                                    }
+                                    let mut converted_now = false;
+                                    if let Some(active) = fh_timer_rc.borrow_mut().as_mut() {
+                                        if active.element.id == stroke_id && !active.hold_converted
+                                        {
+                                            if let ElementKind::Freehand { ref points, .. } =
+                                                active.element.kind
+                                            {
+                                                if let Some((new_kind, nx, ny, nw, nh)) =
+                                                    try_recognize_drawn_shape(
+                                                        active.element.x,
+                                                        active.element.y,
+                                                        points,
+                                                    )
+                                                {
+                                                    active.element.kind = new_kind;
+                                                    active.element.x = nx;
+                                                    active.element.y = ny;
+                                                    active.element.width = nw;
+                                                    active.element.height = nh;
+                                                    normalize_element_bounds(&mut active.element);
+                                                    active.hold_converted = true;
+                                                    converted_now = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if converted_now {
+                                        draw_timer_fn();
+                                    }
+                                });
+                                if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    cb.as_ref().unchecked_ref(),
+                                    2500,
+                                ) {
+                                    hold_shape_timer.set_value(Some(h));
+                                }
+                                cb.forget();
                             }
                         }
                         if changed {
@@ -4526,22 +4761,63 @@ pub fn WhiteboardView() -> impl IntoView {
                         return;
                     };
 
-                    // Build continuous world-space sweep polyline starting from previous frame's point
+                    // Start a fresh stroke_id whenever a new erase drag begins so trails never bridge
+                    let is_new_erase = last_erase_rc.borrow().is_none();
+                    let sid = {
+                        let mut s = eraser_sid_rc.borrow_mut();
+                        if is_new_erase {
+                            *s = s.wrapping_add(1);
+                        }
+                        *s
+                    };
+
+                    // Build continuous world-space sweep polyline + fast AABB
                     let mut sweep: Vec<(f64, f64)> = Vec::with_capacity(samples.len() + 1);
                     if let Some(prev) = *last_erase_rc.borrow() {
                         sweep.push(prev);
+                    }
+                    let mut sw_x1 = f64::INFINITY;
+                    let mut sw_y1 = f64::INFINITY;
+                    let mut sw_x2 = f64::NEG_INFINITY;
+                    let mut sw_y2 = f64::NEG_INFINITY;
+                    if let Some(&(px, py)) = sweep.first() {
+                        sw_x1 = sw_x1.min(px);
+                        sw_y1 = sw_y1.min(py);
+                        sw_x2 = sw_x2.max(px);
+                        sw_y2 = sw_y2.max(py);
                     }
                     {
                         let mut tr = eraser_rc.borrow_mut();
                         for (ssx, ssy, _, _) in &samples {
                             let (wx, wy) = screen_to_world(&cam, *ssx, *ssy);
                             sweep.push((wx, wy));
-                            tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: 0 });
+                            sw_x1 = sw_x1.min(wx);
+                            sw_y1 = sw_y1.min(wy);
+                            sw_x2 = sw_x2.max(wx);
+                            sw_y2 = sw_y2.max(wy);
+                            let skip_dup = tr.last().is_some_and(|last| {
+                                last.stroke_id == sid && (wx - last.x).hypot(wy - last.y) < 1.2
+                            });
+                            if !skip_dup {
+                                tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: sid });
+                            }
                         }
                     }
                     if let Some(&last_pt) = sweep.last() {
                         *last_erase_rc.borrow_mut() = Some(last_pt);
                     }
+
+                    // Fast viewport + sweep AABB bounds to skip off-viewport and distant elements
+                    let z = cam.zoom.max(0.05);
+                    let pad = (eradius.max(14.0) / z.max(0.25)) + 16.0;
+                    let vis_x1 = -cam.x / z - pad;
+                    let vis_y1 = -cam.y / z - pad;
+                    let vis_x2 = (rect.width().max(1.0) - cam.x) / z + pad;
+                    let vis_y2 = (rect.height().max(1.0) - cam.y) / z + pad;
+                    let qx1 = (sw_x1 - pad).max(vis_x1);
+                    let qy1 = (sw_y1 - pad).max(vis_y1);
+                    let qx2 = (sw_x2 + pad).min(vis_x2);
+                    let qy2 = (sw_y2 + pad).min(vis_y2);
 
                     let will_hit = if pushed_history {
                         true
@@ -4555,15 +4831,24 @@ pub fn WhiteboardView() -> impl IntoView {
                                     EraserMode::Point => {
                                         let r = eradius / p.camera.zoom.max(0.25);
                                         p.elements.iter().any(|el| {
-                                            !el.locked
-                                                && !is_eraser_protected(el)
-                                                && erase_freehand_along_sweep(
-                                                    el,
-                                                    &sweep,
-                                                    r,
-                                                    &mut || String::new(),
-                                                )
-                                                .is_some()
+                                            if el.locked || is_eraser_protected(el) {
+                                                return false;
+                                            }
+                                            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                                                el.bounds()
+                                            } else {
+                                                rotated_aabb(el)
+                                            };
+                                            if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
+                                                return false;
+                                            }
+                                            erase_freehand_along_sweep(
+                                                el,
+                                                &sweep,
+                                                r,
+                                                &mut || String::new(),
+                                            )
+                                            .is_some()
                                         })
                                     }
                                 })
@@ -4581,8 +4866,8 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
 
+                    let mut any_changed = false;
                     if will_hit {
-                        let mut any_changed = false;
                         notebook.update_untracked(|nb| {
                             if let Some(p) = nb.active_page_mut() {
                                 match emode {
@@ -4599,23 +4884,42 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     EraserMode::Point => {
                                         let r = eradius / p.camera.zoom.max(0.25);
-                                        let mut next_els = Vec::with_capacity(p.elements.len());
-                                        for el in &p.elements {
-                                            if !el.locked && !is_eraser_protected(el) {
-                                                if let Some(pieces) = erase_freehand_along_sweep(
-                                                    el,
-                                                    &sweep,
-                                                    r,
-                                                    &mut || next_uid("fh"),
-                                                ) {
-                                                    any_changed = true;
-                                                    next_els.extend(pieces);
-                                                    continue;
-                                                }
+                                        let mut replacements: Vec<(usize, Vec<WhiteboardElement>)> =
+                                            Vec::new();
+                                        for (idx, el) in p.elements.iter().enumerate() {
+                                            if el.locked || is_eraser_protected(el) {
+                                                continue;
                                             }
-                                            next_els.push(el.clone());
+                                            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                                                el.bounds()
+                                            } else {
+                                                rotated_aabb(el)
+                                            };
+                                            if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
+                                                continue;
+                                            }
+                                            if let Some(pieces) = erase_freehand_along_sweep(
+                                                el,
+                                                &sweep,
+                                                r,
+                                                &mut || next_uid("fh"),
+                                            ) {
+                                                any_changed = true;
+                                                replacements.push((idx, pieces));
+                                            }
                                         }
                                         if any_changed {
+                                            let mut next_els =
+                                                Vec::with_capacity(p.elements.len() + replacements.len());
+                                            let mut rep_iter = replacements.into_iter().peekable();
+                                            for (idx, el) in p.elements.drain(..).enumerate() {
+                                                if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
+                                                    let (_, pieces) = rep_iter.next().unwrap();
+                                                    next_els.extend(pieces);
+                                                } else {
+                                                    next_els.push(el);
+                                                }
+                                            }
                                             p.elements = next_els;
                                         }
                                     }
@@ -4626,7 +4930,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             scene_cache_sig.set_value(None);
                         }
                     }
-                    redraw();
+                    // Render eraser trail + cursor on lightweight overlay at native refresh rate;
+                    // only rebuild the main scene when elements were actually erased.
+                    draw_eraser_now();
+                    if any_changed {
+                        redraw();
+                    }
                 }
                 DragAction::None => {}
             }
@@ -4667,7 +4976,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 {
                     let was_tap = tr.two_finger_tap_active
                         && !tr.two_finger_moved
-                        && now_ms().saturating_sub(tr.two_finger_start_ms) <= 320;
+                        && now_ms().saturating_sub(tr.two_finger_start_ms) <= 360;
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
                     was_tap && two_finger_tap_undo.try_get_untracked().unwrap_or(false)
@@ -4692,36 +5001,46 @@ pub fn WhiteboardView() -> impl IntoView {
             match action {
                 DragAction::Freehand { .. } => {
                     is_drawing_freehand.set_value(false);
+                    if let Some(h) = hold_shape_timer.get_value() {
+                        if let Some(win) = web_sys::window() {
+                            win.clear_timeout_with_handle(h);
+                        }
+                        hold_shape_timer.set_value(None);
+                    }
                     let taken_active = active_fh_rc.borrow_mut().take();
                     if let Some(active) = taken_active {
                         push();
                         let convert_shape =
                             !is_cancel && draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
-                        if let ElementKind::Freehand {
-                            ref mut points,
-                            ref mut pressures,
-                        } = el.kind
-                        {
-                            if let Some(last) = points.last().copied() {
-                                if (active.ema_x - last[0]).hypot(active.ema_y - last[1]) >= 0.25 {
-                                    points.push([active.ema_x, active.ema_y]);
-                                    pressures.push(active.smooth_pressure);
+                        let mut was_converted = active.hold_converted;
+                        if !was_converted {
+                            if let ElementKind::Freehand {
+                                ref mut points,
+                                ref mut pressures,
+                            } = el.kind
+                            {
+                                if let Some(last) = points.last().copied() {
+                                    if (active.ema_x - last[0]).hypot(active.ema_y - last[1])
+                                        >= 0.25
+                                    {
+                                        points.push([active.ema_x, active.ema_y]);
+                                        pressures.push(active.smooth_pressure);
+                                    }
                                 }
                             }
-                        }
-                        let mut was_converted = false;
-                        if convert_shape {
-                            if let ElementKind::Freehand { ref points, .. } = el.kind {
-                                if let Some((new_kind, nx, ny, nw, nh)) =
-                                    try_recognize_drawn_shape(el.x, el.y, points)
-                                {
-                                    el.kind = new_kind;
-                                    el.x = nx;
-                                    el.y = ny;
-                                    el.width = nw;
-                                    el.height = nh;
-                                    was_converted = true;
+                            if convert_shape {
+                                if let ElementKind::Freehand { ref points, .. } = el.kind {
+                                    if let Some((new_kind, nx, ny, nw, nh)) =
+                                        try_recognize_drawn_shape(el.x, el.y, points)
+                                    {
+                                        el.kind = new_kind;
+                                        el.x = nx;
+                                        el.y = ny;
+                                        el.width = nw;
+                                        el.height = nh;
+                                        was_converted = true;
+                                    }
                                 }
                             }
                         }
@@ -4729,14 +5048,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         let ts = now_ms();
                         el.updated_at = ts;
 
-                        if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                            clear_overlay_canvas(&ov);
-                        }
-
                         if !was_converted {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
-                            // the main canvas and the valid scene_cache bitmap so pointerup never
-                            // triggers a blocking full-scene re-render.
+                            // the main canvas and the valid scene_cache bitmap BEFORE clearing
+                            // the overlay so pointerup never flickers or triggers a full redraw.
                             let dpr = canvas_dpr();
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             let mut did_update = false;
@@ -4769,11 +5084,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                     did_update = true;
                                 }
                             });
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
                             if did_update {
                                 let _ = notebook.try_with_untracked(|nb| persist(nb));
                             }
                             draw_hover_up();
                         } else {
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
                             let mut did_update = false;
                             let committed_id = el.id.clone();
                             let _ = notebook.try_update(|nb| {
@@ -5196,6 +5517,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let dy = ev.delta_y();
             let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
 
+            let mut live_z_opt = None;
             notebook.update_untracked(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     if zoom_gesture {
@@ -5207,12 +5529,19 @@ pub fn WhiteboardView() -> impl IntoView {
                         page.camera.x = sx - (sx - page.camera.x) * ratio;
                         page.camera.y = sy - (sy - page.camera.y) * ratio;
                         page.camera.zoom = new_z;
+                        live_z_opt = Some(new_z);
                     } else {
                         page.camera.x -= dx;
                         page.camera.y -= dy;
                     }
                 }
             });
+            if let Some(new_z) = live_z_opt {
+                let pct = (new_z * 100.0).round() as i32;
+                if live_zoom_pct.try_get_untracked() != Some(pct) {
+                    let _ = live_zoom_pct.try_set(pct);
+                }
+            }
             redraw();
             if let Some(win) = web_sys::window() {
                 if let Some(prev) = wheel_sync_timer.get_value() {
@@ -5462,28 +5791,24 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     // Derived UI helpers
-    let zoom_pct = Signal::derive(move || {
-        notebook
-            .get()
-            .active_page()
-            .map(|p| (p.camera.zoom * 100.0).round() as i32)
-            .unwrap_or(100)
-    });
+    let zoom_pct = Signal::derive(move || live_zoom_pct.get());
 
     let can_undo = Signal::derive(move || {
         let _ = history_version.get();
-        let nb = notebook.get();
-        nb.active_page()
-            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_undo)))
-            .unwrap_or(false)
+        notebook.with(|nb| {
+            nb.active_page()
+                .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_undo)))
+                .unwrap_or(false)
+        })
     });
 
     let can_redo = Signal::derive(move || {
         let _ = history_version.get();
-        let nb = notebook.get();
-        nb.active_page()
-            .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_redo)))
-            .unwrap_or(false)
+        notebook.with(|nb| {
+            nb.active_page()
+                .and_then(|p| history_map.with_value(|map| map.get(&p.id).map(HistoryStack::can_redo)))
+                .unwrap_or(false)
+        })
     });
 
     let cursor_style = Signal::derive(move || {
@@ -7582,16 +7907,33 @@ pub fn WhiteboardView() -> impl IntoView {
                             <div class="wb-menu-wrap">
                                 <button
                                     type="button"
-                                    class="wb-pill-btn primary"
-                                    title="Canvas settings, Grid, & Export"
+                                    class="wb-pill-btn primary wb-menu-icon-btn"
+                                    title="Menu"
+                                    aria-label="Menu"
                                     on:click=move |_| {
                                         let _ = show_more_tools.try_set(false);
                                         let _ = show_zoom_menu.try_set(false);
-                                        let _ = show_menu.try_update(|v| *v = !*v);
+                                        let mut opening = false;
+                                        let _ = show_menu.try_update(|v| {
+                                            *v = !*v;
+                                            opening = *v;
+                                        });
+                                        if opening {
+                                            if let Some(win) = web_sys::window() {
+                                                let cb = Closure::once(move || {
+                                                    if let Some(el) = menu_scroll_ref.get_untracked() {
+                                                        let can_down = el.scroll_height() > el.client_height() + 4
+                                                            && el.scroll_top() + el.client_height() < el.scroll_height() - 6;
+                                                        let _ = menu_can_scroll_down.try_set(can_down);
+                                                    }
+                                                });
+                                                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                                                cb.forget();
+                                            }
+                                        }
                                     }
                                 >
-                                    <Icon kind=IconKind::Settings2 size=14 />
-                                    <span class="wb-pill-label">"Menu"</span>
+                                    <Icon kind=IconKind::Menu size=15 />
                                 </button>
 
                                 {move || show_menu.get().then(|| {
@@ -7601,14 +7943,29 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let p_zen = persist_zen.clone();
                                     let p_view = persist_view.clone();
                                     let clr_fn = clr.clone();
-                                    let nb_now = notebook.get();
-                                    let curr_bg = nb_now.active_page().and_then(|p| p.background_color.clone());
-                                    let grid_on = nb_now.active_page().map(|p| p.grid_enabled).unwrap_or(true);
-                                    let snap_on = nb_now.active_page().map(|p| p.snap_to_grid).unwrap_or(false);
-                                    let is_view = nb_now.view_mode;
+                                    let (curr_bg, grid_on, snap_on, is_view) = notebook.with(|nb_now| {
+                                        (
+                                            nb_now.active_page().and_then(|p| p.background_color.clone()),
+                                            nb_now.active_page().map(|p| p.grid_enabled).unwrap_or(true),
+                                            nb_now.active_page().map(|p| p.snap_to_grid).unwrap_or(false),
+                                            nb_now.view_mode,
+                                        )
+                                    });
 
                                     view! {
-                                        <div class="wb-menu">
+                                        <div
+                                            class="wb-menu"
+                                            node_ref=menu_scroll_ref
+                                            on:scroll=move |_| {
+                                                if let Some(el) = menu_scroll_ref.get_untracked() {
+                                                    let can_down = el.scroll_height() > el.client_height() + 4
+                                                        && el.scroll_top() + el.client_height() < el.scroll_height() - 6;
+                                                    if menu_can_scroll_down.try_get_untracked() != Some(can_down) {
+                                                        let _ = menu_can_scroll_down.try_set(can_down);
+                                                    }
+                                                }
+                                            }
+                                        >
                                             <div class="wb-menu-section-label">"Canvas & Grid"</div>
                                             <button
                                                 type="button"
@@ -7658,6 +8015,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                             >
                                                 <Icon kind=IconKind::Undo2 size=14 />
                                                 <span>{move || if two_finger_tap_undo.get() { "Two-finger tap to Undo: On" } else { "Two-finger tap to Undo: Off" }}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if hold_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = hold_to_shape.try_update(|v| *v = !*v);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Shapes size=14 />
+                                                <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
@@ -7850,6 +8217,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 <Icon kind=IconKind::Trash2 size=14 />
                                                 <span>"Reset active canvas"</span>
                                             </button>
+                                            {move || menu_can_scroll_down.get().then(|| view! {
+                                                <button
+                                                    type="button"
+                                                    class="wb-menu-scroll-cue"
+                                                    title="Scroll down for more options"
+                                                    aria-label="Scroll menu down"
+                                                    on:click=move |_| {
+                                                        if let Some(el) = menu_scroll_ref.get_untracked() {
+                                                            el.set_scroll_top(el.scroll_top() + 140);
+                                                        }
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::ChevronDown size=13 />
+                                                    <span>"More"</span>
+                                                </button>
+                                            })}
                                         </div>
                                     }
                                 })}
@@ -8031,151 +8414,352 @@ pub fn WhiteboardView() -> impl IntoView {
                         )
                     });
 
+                    // Effective inspector values: reflect active selection when non-empty,
+                    // otherwise fall back to future drawing defaults.
+                    #[derive(Clone, PartialEq)]
+                    struct InspectorValues {
+                        stroke_color: String,
+                        fill_color: String,
+                        fill_style: FillStyle,
+                        stroke_width: f64,
+                        stroke_style: StrokeStyle,
+                        simulate_pressure: bool,
+                        roughness: u8,
+                        roundness: f64,
+                        opacity: f64,
+                        routing: ArrowRouting,
+                        start_head: Arrowhead,
+                        end_head: Arrowhead,
+                        font_size: f64,
+                        font_family: FontFamily,
+                        text_align: TextAlign,
+                    }
+
+                    let inspector_vals = Memo::new(move |_| {
+                        let _ = inspector_preview_tick.get();
+                        let sel = selected_ids.get();
+                        let def_style = default_style.get();
+                        let mut vals = InspectorValues {
+                            stroke_color: def_style.stroke_color,
+                            fill_color: def_style.fill_color,
+                            fill_style: def_style.fill_style,
+                            stroke_width: def_style.stroke_width,
+                            stroke_style: def_style.stroke_style,
+                            simulate_pressure: pressure_enabled.get(),
+                            roughness: def_style.roughness,
+                            roundness: def_style.roundness,
+                            opacity: def_style.opacity,
+                            routing: default_routing.get(),
+                            start_head: default_start_head.get(),
+                            end_head: default_end_head.get(),
+                            font_size: default_font_size.get(),
+                            font_family: default_font_family.get(),
+                            text_align: default_text_align.get(),
+                        };
+                        if !sel.is_empty() {
+                            let nb_now = notebook.get();
+                            if let Some(p) = nb_now.active_page() {
+                                let selected: Vec<&WhiteboardElement> = p
+                                    .elements
+                                    .iter()
+                                    .filter(|e| sel.contains(&e.id))
+                                    .collect();
+                                if let Some(first) = selected.first() {
+                                    vals.opacity = first.style.opacity;
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Freehand { .. }
+                                                | ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::Line { .. }
+                                                | ElementKind::Arrow { .. }
+                                                | ElementKind::Text { .. }
+                                                | ElementKind::StickyNote { .. }
+                                        )
+                                    }) {
+                                        vals.stroke_color = el.style.stroke_color.clone();
+                                    } else {
+                                        vals.stroke_color = first.style.stroke_color.clone();
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Freehand { .. }
+                                                | ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::Line { .. }
+                                                | ElementKind::Arrow { .. }
+                                        )
+                                    }) {
+                                        vals.stroke_width = el.style.stroke_width;
+                                        vals.stroke_style = el.style.stroke_style;
+                                    }
+                                    if let Some(el) = selected
+                                        .iter()
+                                        .find(|e| matches!(e.kind, ElementKind::Freehand { .. }))
+                                    {
+                                        vals.simulate_pressure = el.style.simulate_pressure;
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::StickyNote { .. }
+                                        )
+                                    }) {
+                                        vals.fill_color = el.style.fill_color.clone();
+                                        vals.fill_style = el.style.fill_style;
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::Line { .. }
+                                                | ElementKind::Arrow { .. }
+                                        )
+                                    }) {
+                                        vals.roughness = el.style.roughness;
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                        )
+                                    }) {
+                                        vals.roundness = el.style.roundness;
+                                    }
+                                    if let Some(el) = selected
+                                        .iter()
+                                        .find(|e| matches!(e.kind, ElementKind::Arrow { .. }))
+                                    {
+                                        if let ElementKind::Arrow {
+                                            routing,
+                                            start_head,
+                                            end_head,
+                                            ..
+                                        } = &el.kind
+                                        {
+                                            vals.routing = *routing;
+                                            vals.start_head = *start_head;
+                                            vals.end_head = *end_head;
+                                        }
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Text { .. }
+                                                | ElementKind::StickyNote { .. }
+                                        )
+                                    }) {
+                                        match &el.kind {
+                                            ElementKind::Text {
+                                                font_size,
+                                                font_family,
+                                                align,
+                                                ..
+                                            }
+                                            | ElementKind::StickyNote {
+                                                font_size,
+                                                font_family,
+                                                align,
+                                                ..
+                                            } => {
+                                                vals.font_size = *font_size;
+                                                vals.font_family = *font_family;
+                                                vals.text_align = *align;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        vals
+                    });
+
                     view! {
                         <aside class="wb-props" aria-label="Element properties">
-                            // Stroke Color
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Stroke"</span>
-                                <div class="wb-swatches">
-                                    {STROKE_SWATCHES.into_iter().map(|c| {
-                                        let u = upd_stroke.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().stroke_color == c { "wb-swatch active" } else { "wb-swatch" }
-                                                style:background-color=c
-                                                title=c
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
-                                                    u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
-                                                }
-                                            />
-                                        }
-                                    }).collect_view()}
-                                    <div class="wb-swatch-sep" aria-hidden="true" />
-                                    <button
-                                        type="button"
-                                        class=move || {
-                                            let open = open_color_popover.get() == Some("stroke");
-                                            let is_tr = default_style.get().stroke_color == "transparent";
-                                            match (open, is_tr) {
-                                                (true, true) => "wb-color-trigger transparent open",
-                                                (true, false) => "wb-color-trigger open",
-                                                (false, true) => "wb-color-trigger transparent",
-                                                (false, false) => "wb-color-trigger",
-                                            }
-                                        }
-                                        style:background-color=move || {
-                                            let c = default_style.get().stroke_color;
-                                            if c == "transparent" { String::new() } else { c }
-                                        }
-                                        title="Open stroke color presets, shades & custom wheel"
-                                        aria-label="Open stroke color picker"
-                                        on:click=move |_| {
-                                            let _ = open_color_popover.try_update(|v| {
-                                                *v = if *v == Some("stroke") { None } else { Some("stroke") };
-                                            });
-                                        }
-                                    />
-                                </div>
-                                {move || {
-                                    let u_preset = upd_stroke.clone();
-                                    let u_shade = upd_stroke.clone();
-                                    let u_hex = upd_stroke_pick.clone();
-                                    let u_wheel = upd_stroke_pick.clone();
-                                    (open_color_popover.get() == Some("stroke")).then(move || {
-                                        let active_col = default_style.get().stroke_color;
-                                        let shades = shades_for_color(&active_col);
-                                        view! {
-                                            <div class="wb-color-popover">
-                                                <span class="wb-color-pop-title">"Colors"</span>
-                                                <div class="wb-color-grid">
-                                                    {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
-                                                        let u = u_preset.clone();
-                                                        let is_tr = stroke_hex == "transparent";
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class=move || {
-                                                                    let active = default_style.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
-                                                                    match (active, is_tr) {
-                                                                        (true, true) => "wb-swatch transparent active",
-                                                                        (true, false) => "wb-swatch active",
-                                                                        (false, true) => "wb-swatch transparent",
-                                                                        (false, false) => "wb-swatch",
-                                                                    }
-                                                                }
-                                                                style:background-color=if is_tr { "" } else { stroke_hex }
-                                                                title=name
-                                                                on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
-                                                                    u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
-                                                                }
-                                                            />
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                                <span class="wb-color-pop-title">"Shades"</span>
-                                                <div class="wb-shade-row">
-                                                    {shades.into_iter().enumerate().map(|(idx, sh)| {
-                                                        let u = u_shade.clone();
-                                                        let sh_click = sh.clone();
-                                                        let sh_cls = sh.clone();
-                                                        let sh_bg = sh.clone();
-                                                        let lbl = format!("S{}", idx + 1);
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class=move || if default_style.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
-                                                                style:background-color=sh_bg
-                                                                title=sh
-                                                                on:click=move |_| {
-                                                                    let c = sh_click.clone();
-                                                                    let c2 = c.clone();
-                                                                    let _ = default_style.try_update(|s| s.stroke_color = c);
-                                                                    u(Rc::new(move |el| el.style.stroke_color = c2.clone()));
-                                                                }
-                                                            >{lbl}</button>
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                                <span class="wb-color-pop-title">"Hex code & Custom wheel"</span>
-                                                <div class="wb-hex-row">
-                                                    <input
-                                                        type="text"
-                                                        class="wb-hex-input"
-                                                        aria-label="Stroke hex color"
-                                                        prop:value=move || default_style.get().stroke_color
-                                                        on:change=move |ev| {
-                                                            let raw = event_target_value(&ev).trim().to_string();
-                                                            if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
-                                                                let c2 = raw.clone();
-                                                                let _ = default_style.try_update(|s| s.stroke_color = raw);
-                                                                u_hex(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                            // Stroke Color (hidden for pure media selections like Image/PDF/FileCard)
+                            {move || {
+                                let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky) = prop_ctx.get();
+                                let show_stroke = has_pen || has_shape || has_line || has_arrow || has_text || has_sticky;
+                                let u_stroke = upd_stroke.clone();
+                                let u_stroke_pick = upd_stroke_pick.clone();
+                                show_stroke.then(move || {
+                                    let u_pop = u_stroke.clone();
+                                    let u_pick_pop = u_stroke_pick.clone();
+                                    view! {
+                                    <div class="wb-prop-group">
+                                        <span class="wb-prop-label">"Stroke"</span>
+                                        <div class="wb-swatches">
+                                            {STROKE_SWATCHES.into_iter().map(|c| {
+                                                let u = u_stroke.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if inspector_vals.get().stroke_color.eq_ignore_ascii_case(c) { "wb-swatch active" } else { "wb-swatch" }
+                                                        style:background-color=c
+                                                        title=c
+                                                        on:click=move |_| {
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
                                                             }
                                                         }
                                                     />
-                                                    <input
-                                                        type="color"
-                                                        class="wb-color-picker"
-                                                        title="Custom color wheel"
-                                                        prop:value=move || {
-                                                            let sc = default_style.get().stroke_color;
-                                                            if sc == "transparent" { "#1e1e1e".to_string() } else { sc }
-                                                        }
-                                                        on:input=move |ev| {
-                                                            let c = event_target_value(&ev);
-                                                            let c2 = c.clone();
-                                                            let _ = default_style.try_update(|s| s.stroke_color = c);
-                                                            u_wheel(Rc::new(move |el| el.style.stroke_color = c2.clone()));
-                                                        }
-                                                    />
-                                                </div>
-                                            </div>
-                                        }
-                                    })
-                                }}
-                            </div>
+                                                }
+                                            }).collect_view()}
+                                            <div class="wb-swatch-sep" aria-hidden="true" />
+                                            <button
+                                                type="button"
+                                                class=move || {
+                                                    let open = open_color_popover.get() == Some("stroke");
+                                                    let is_tr = inspector_vals.get().stroke_color == "transparent";
+                                                    match (open, is_tr) {
+                                                        (true, true) => "wb-color-trigger transparent open",
+                                                        (true, false) => "wb-color-trigger open",
+                                                        (false, true) => "wb-color-trigger transparent",
+                                                        (false, false) => "wb-color-trigger",
+                                                    }
+                                                }
+                                                style:background-color=move || {
+                                                    let c = inspector_vals.get().stroke_color;
+                                                    if c == "transparent" { String::new() } else { c }
+                                                }
+                                                title="Open stroke color presets, shades & custom wheel"
+                                                aria-label="Open stroke color picker"
+                                                on:click=move |_| {
+                                                    let _ = open_color_popover.try_update(|v| {
+                                                        *v = if *v == Some("stroke") { None } else { Some("stroke") };
+                                                    });
+                                                }
+                                            />
+                                        </div>
+                                        {move || {
+                                            let u_preset = u_pop.clone();
+                                            let u_shade = u_pop.clone();
+                                            let u_hex = u_pick_pop.clone();
+                                            let u_wheel = u_pick_pop.clone();
+                                            (open_color_popover.get() == Some("stroke")).then(move || {
+                                                let active_col = inspector_vals.get().stroke_color;
+                                                let shades = shades_for_color(&active_col);
+                                                view! {
+                                                    <div class="wb-color-popover">
+                                                        <span class="wb-color-pop-title">"Colors"</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
+                                                                let u = u_preset.clone();
+                                                                let is_tr = stroke_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = inspector_vals.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { stroke_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                        <span class="wb-color-pop-title">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_shade.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if inspector_vals.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        title=sh
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = c.clone()));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                        <span class="wb-color-pop-title">"Hex code & Custom wheel"</span>
+                                                        <div class="wb-hex-row">
+                                                            <input
+                                                                type="text"
+                                                                class="wb-hex-input"
+                                                                aria-label="Stroke hex color"
+                                                                prop:value=move || inspector_vals.get().stroke_color
+                                                                on:change=move |ev| {
+                                                                    let raw = event_target_value(&ev).trim().to_string();
+                                                                    if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                            let _ = default_style.try_update(|s| s.stroke_color = raw);
+                                                                        } else {
+                                                                            u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            />
+                                                            <input
+                                                                type="color"
+                                                                class="wb-color-picker"
+                                                                title="Custom color wheel"
+                                                                prop:value=move || {
+                                                                    let sc = inspector_vals.get().stroke_color;
+                                                                    if sc == "transparent" { "#1e1e1e".to_string() } else { sc }
+                                                                }
+                                                                on:input=move |ev| {
+                                                                    let c = event_target_value(&ev);
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                    } else {
+                                                                        u_wheel(Rc::new(move |el| el.style.stroke_color = c.clone()));
+                                                                    }
+                                                                }
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })
+                                        }}
+                                    </div>
+                                    }
+                                })
+                            }}
 
                             // Background Fill (+ Fill Style only for shapes)
                             {move || {
@@ -8198,7 +8782,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     <button
                                                         type="button"
                                                         class=move || {
-                                                            let active = default_style.get().fill_color == c;
+                                                            let active = inspector_vals.get().fill_color.eq_ignore_ascii_case(c);
                                                             match (active, is_tr) {
                                                                 (true, true) => "wb-swatch transparent active",
                                                                 (true, false) => "wb-swatch active",
@@ -8209,8 +8793,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         style:background-color=if is_tr { "" } else { c }
                                                         title=c
                                                         on:click=move |_| {
-                                                            let _ = default_style.try_update(|s| s.fill_color = c.to_string());
-                                                            u(Rc::new(move |el| el.style.fill_color = c.to_string()));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.fill_color = c.to_string());
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.fill_color = c.to_string()));
+                                                            }
                                                         }
                                                     />
                                                 }
@@ -8220,7 +8807,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || {
                                                     let open = open_color_popover.get() == Some("fill");
-                                                    let is_tr = default_style.get().fill_color == "transparent";
+                                                    let is_tr = inspector_vals.get().fill_color == "transparent";
                                                     match (open, is_tr) {
                                                         (true, true) => "wb-color-trigger transparent open",
                                                         (true, false) => "wb-color-trigger open",
@@ -8229,7 +8816,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     }
                                                 }
                                                 style:background-color=move || {
-                                                    let c = default_style.get().fill_color;
+                                                    let c = inspector_vals.get().fill_color;
                                                     if c == "transparent" { String::new() } else { c }
                                                 }
                                                 title="Open background color presets, shades & custom wheel"
@@ -8247,7 +8834,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let u_hex = u_fill_pick_pop.clone();
                                             let u_wheel = u_fill_pick_pop.clone();
                                             (open_color_popover.get() == Some("fill")).then(move || {
-                                                let active_col = default_style.get().fill_color;
+                                                let active_col = inspector_vals.get().fill_color;
                                                 let shades = shades_for_color(&active_col);
                                                 view! {
                                                     <div class="wb-color-popover">
@@ -8260,7 +8847,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     <button
                                                                         type="button"
                                                                         class=move || {
-                                                                            let active = default_style.get().fill_color.eq_ignore_ascii_case(fill_hex);
+                                                                            let active = inspector_vals.get().fill_color.eq_ignore_ascii_case(fill_hex);
                                                                             match (active, is_tr) {
                                                                                 (true, true) => "wb-swatch transparent active",
                                                                                 (true, false) => "wb-swatch active",
@@ -8271,8 +8858,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         style:background-color=if is_tr { "" } else { fill_hex }
                                                                         title=name
                                                                         on:click=move |_| {
-                                                                            let _ = default_style.try_update(|s| s.fill_color = fill_hex.to_string());
-                                                                            u(Rc::new(move |el| el.style.fill_color = fill_hex.to_string()));
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.fill_color = fill_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = fill_hex.to_string()));
+                                                                            }
                                                                         }
                                                                     />
                                                                 }
@@ -8289,14 +8879,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 view! {
                                                                     <button
                                                                         type="button"
-                                                                        class=move || if default_style.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        class=move || if inspector_vals.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
                                                                         style:background-color=sh_bg
                                                                         title=sh
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
-                                                                            let c2 = c.clone();
-                                                                            let _ = default_style.try_update(|s| s.fill_color = c);
-                                                                            u(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.fill_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = c.clone()));
+                                                                            }
                                                                         }
                                                                     >{lbl}</button>
                                                                 }
@@ -8308,13 +8900,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 type="text"
                                                                 class="wb-hex-input"
                                                                 aria-label="Background hex color"
-                                                                prop:value=move || default_style.get().fill_color
+                                                                prop:value=move || inspector_vals.get().fill_color
                                                                 on:change=move |ev| {
                                                                     let raw = event_target_value(&ev).trim().to_string();
                                                                     if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
-                                                                        let c2 = raw.clone();
-                                                                        let _ = default_style.try_update(|s| s.fill_color = raw);
-                                                                        u_hex(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                            let _ = default_style.try_update(|s| s.fill_color = raw);
+                                                                        } else {
+                                                                            u_hex(Rc::new(move |el| el.style.fill_color = raw.clone()));
+                                                                        }
                                                                     }
                                                                 }
                                                             />
@@ -8323,14 +8917,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 class="wb-color-picker"
                                                                 title="Custom color wheel"
                                                                 prop:value=move || {
-                                                                    let fc = default_style.get().fill_color;
+                                                                    let fc = inspector_vals.get().fill_color;
                                                                     if fc == "transparent" { "#ffffff".to_string() } else { fc }
                                                                 }
                                                                 on:input=move |ev| {
                                                                     let c = event_target_value(&ev);
-                                                                    let c2 = c.clone();
-                                                                    let _ = default_style.try_update(|s| s.fill_color = c);
-                                                                    u_wheel(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.fill_color = c);
+                                                                    } else {
+                                                                        u_wheel(Rc::new(move |el| el.style.fill_color = c.clone()));
+                                                                    }
                                                                 }
                                                             />
                                                         </div>
@@ -8351,12 +8947,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         view! {
                                                             <button
                                                                 type="button"
-                                                                class=move || if default_style.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                                class=move || if inspector_vals.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                                 title=lbl
                                                                 aria-label=lbl
                                                                 on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.fill_style = fs);
-                                                                    u(Rc::new(move |el| el.style.fill_style = fs));
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.fill_style = fs);
+                                                                    } else {
+                                                                        u(Rc::new(move |el| el.style.fill_style = fs));
+                                                                    }
                                                                 }
                                                             ><Icon kind=icon size=15 /></button>
                                                         }
@@ -8369,19 +8968,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                 })
                             }}
 
-                            // Stroke / Brush Width (Presets + Custom Number & Slider) + Stroke Style (shapes/lines)
+                            // Stroke / Brush Width (Presets + Custom Number & Slider) + Explicit Stroke Style
                             {move || {
                                 let (has_pen, has_shape, has_line, has_arrow, _, _) = prop_ctx.get();
                                 let show_width = has_pen || has_shape || has_line || has_arrow;
-                                let show_stroke_style = has_shape || has_line || has_arrow;
+                                let is_pen_only = has_pen && !(has_shape || has_line || has_arrow);
                                 let u_sw = update_stroke.clone();
                                 let u_sw_num = upd_sw_num.clone();
                                 let u_ss = update_stroke.clone();
                                 show_width.then(move || view! {
                                     <div class="wb-prop-group">
                                         <div class="wb-prop-label">
-                                            <span>{if has_pen && !show_stroke_style { "Brush width" } else { "Stroke width" }}</span>
-                                            <span>{move || format!("{:.1}px", default_style.get().stroke_width)}</span>
+                                            <span>{if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
+                                            <span>{move || format!("{:.1}px", inspector_vals.get().stroke_width)}</span>
                                         </div>
                                         <div class="wb-seg wb-seg-3">
                                             {[(1.5, "Thin", IconKind::StrokeThin), (2.5, "Bold", IconKind::StrokeBold), (4.5, "Extra bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
@@ -8389,12 +8988,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if (default_style.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if (inspector_vals.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         title=lbl
                                                         aria-label=lbl
                                                         on:click=move |_| {
-                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                            u(Rc::new(move |el| el.style.stroke_width = w));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.stroke_width = w));
+                                                            }
                                                         }
                                                     ><Icon kind=icon size=16 /></button>
                                                 }
@@ -8409,7 +9011,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 max="32"
                                                 step="0.5"
                                                 aria-label="Custom brush width slider"
-                                                prop:value=move || format!("{:.1}", default_style.get().stroke_width.clamp(1.0, 32.0))
+                                                prop:value=move || format!("{:.1}", inspector_vals.get().stroke_width.clamp(1.0, 32.0))
                                                 on:pointerdown=move |ev: web_sys::PointerEvent| {
                                                     ev.stop_propagation();
                                                 }
@@ -8419,8 +9021,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 on:input=move |ev| {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
-                                                        let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                        upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
+                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                        } else {
+                                                            upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
+                                                        }
                                                     }
                                                 }
                                                 on:change=move |_| {
@@ -8434,38 +9039,42 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 step="0.5"
                                                 aria-label="Custom brush width value"
                                                 style="width:48px;height:24px;padding:0 4px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:11px;text-align:center;"
-                                                prop:value=move || format!("{}", (default_style.get().stroke_width * 10.0).round() / 10.0)
+                                                prop:value=move || format!("{}", (inspector_vals.get().stroke_width * 10.0).round() / 10.0)
                                                 on:input=move |ev| {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
-                                                        let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                        u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
+                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                        } else {
+                                                            u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
+                                                        }
                                                     }
                                                 }
                                             />
                                         </div>
-                                        {show_stroke_style.then(move || {
-                                            let u_s = u_ss.clone();
-                                            view! {
-                                                <div class="wb-seg wb-seg-3" style="margin-top:6px;">
-                                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
-                                                        let u = u_s.clone();
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class=move || if default_style.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                                title=lbl
-                                                                aria-label=lbl
-                                                                on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.stroke_style = ss);
-                                                                    u(Rc::new(move |el| el.style.stroke_style = ss));
-                                                                }
-                                                            ><Icon kind=icon size=16 /></button>
+                                    </div>
+                                    <div class="wb-prop-group">
+                                        <span class="wb-prop-label">"Stroke style"</span>
+                                        <div class="wb-seg wb-seg-3">
+                                            {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
+                                                let u = u_ss.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if inspector_vals.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        title=lbl
+                                                        aria-label=lbl
+                                                        on:click=move |_| {
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.stroke_style = ss);
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.stroke_style = ss));
+                                                            }
                                                         }
-                                                    }).collect_view()}
-                                                </div>
-                                            }
-                                        })}
+                                                    ><Icon kind=icon size=16 /></button>
+                                                }
+                                            }).collect_view()}
+                                        </div>
                                     </div>
                                 })
                             }}
@@ -8481,24 +9090,32 @@ pub fn WhiteboardView() -> impl IntoView {
                                         <div class="wb-seg wb-seg-2">
                                             <button
                                                 type="button"
-                                                class=move || if pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                class=move || if inspector_vals.get().simulate_pressure { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                 title="Pressure sensitivity on (variable width)"
                                                 aria-label="Pressure sensitivity on"
                                                 on:click=move |_| {
-                                                    let _ = pressure_enabled.try_set(true);
-                                                    let _ = default_style.try_update(|s| s.simulate_pressure = true);
-                                                    u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                        pressure_manual_uniform.set_value(false);
+                                                        let _ = pressure_enabled.try_set(true);
+                                                        let _ = default_style.try_update(|s| s.simulate_pressure = true);
+                                                    } else {
+                                                        u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                    }
                                                 }
                                             ><Icon kind=IconKind::PressureVariable size=16 /></button>
                                             <button
                                                 type="button"
-                                                class=move || if !pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                class=move || if !inspector_vals.get().simulate_pressure { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                 title="Uniform stroke width (pressure off)"
                                                 aria-label="Uniform stroke width"
                                                 on:click=move |_| {
-                                                    let _ = pressure_enabled.try_set(false);
-                                                    let _ = default_style.try_update(|s| s.simulate_pressure = false);
-                                                    u_press_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                        pressure_manual_uniform.set_value(true);
+                                                        let _ = pressure_enabled.try_set(false);
+                                                        let _ = default_style.try_update(|s| s.simulate_pressure = false);
+                                                    } else {
+                                                        u_press_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                    }
                                                 }
                                             ><Icon kind=IconKind::PressureUniform size=16 /></button>
                                         </div>
@@ -8521,12 +9138,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_style.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         title=lbl
                                                         aria-label=lbl
                                                         on:click=move |_| {
-                                                            let _ = default_style.try_update(|s| s.roughness = r);
-                                                            u(Rc::new(move |el| el.style.roughness = r));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.roughness = r);
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.roughness = r));
+                                                            }
                                                         }
                                                     ><Icon kind=icon size=16 /></button>
                                                 }
@@ -8541,12 +9161,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         view! {
                                                             <button
                                                                 type="button"
-                                                                class=move || if (default_style.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                                class=move || if (inspector_vals.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                                 title=lbl
                                                                 aria-label=lbl
                                                                 on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.roundness = rd);
-                                                                    u(Rc::new(move |el| el.style.roundness = rd));
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.roundness = rd);
+                                                                    } else {
+                                                                        u(Rc::new(move |el| el.style.roundness = rd));
+                                                                    }
                                                                 }
                                                             ><Icon kind=icon size=16 /></button>
                                                         }
@@ -8573,14 +9196,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_routing.get() == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().routing == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_routing.try_set(rt);
-                                                            u(Rc::new(move |el| {
-                                                                if let ElementKind::Arrow { routing, .. } = &mut el.kind {
-                                                                    *routing = rt;
-                                                                }
-                                                            }));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_routing.try_set(rt);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    if let ElementKind::Arrow { routing, .. } = &mut el.kind {
+                                                                        *routing = rt;
+                                                                    }
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8592,14 +9218,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_start_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().start_head == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_start_head.try_set(ah);
-                                                            u(Rc::new(move |el| {
-                                                                if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
-                                                                    *start_head = ah;
-                                                                }
-                                                            }));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_start_head.try_set(ah);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
+                                                                        *start_head = ah;
+                                                                    }
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8611,14 +9240,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_end_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().end_head == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_end_head.try_set(ah);
-                                                            u(Rc::new(move |el| {
-                                                                if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
-                                                                    *end_head = ah;
-                                                                }
-                                                            }));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_end_head.try_set(ah);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
+                                                                        *end_head = ah;
+                                                                    }
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8645,25 +9277,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if (default_font_size.get() - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if (inspector_vals.get().font_size - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_font_size.try_set(fs);
-                                                            u(Rc::new(move |el| {
-                                                                let mut is_text = false;
-                                                                match &mut el.kind {
-                                                                    ElementKind::Text { font_size, .. } => {
-                                                                        *font_size = fs;
-                                                                        is_text = true;
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_font_size.try_set(fs);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    let mut is_text = false;
+                                                                    match &mut el.kind {
+                                                                        ElementKind::Text { font_size, .. } => {
+                                                                            *font_size = fs;
+                                                                            is_text = true;
+                                                                        }
+                                                                        ElementKind::StickyNote { font_size, .. } => {
+                                                                            *font_size = fs;
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    ElementKind::StickyNote { font_size, .. } => {
-                                                                        *font_size = fs;
+                                                                    if is_text {
+                                                                        sync_text_element_bounds(el);
                                                                     }
-                                                                    _ => {}
-                                                                }
-                                                                if is_text {
-                                                                    sync_text_element_bounds(el);
-                                                                }
-                                                            }));
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8675,25 +9310,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_font_family.get() == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().font_family == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_font_family.try_set(ff);
-                                                            u(Rc::new(move |el| {
-                                                                let mut is_text = false;
-                                                                match &mut el.kind {
-                                                                    ElementKind::Text { font_family, .. } => {
-                                                                        *font_family = ff;
-                                                                        is_text = true;
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_font_family.try_set(ff);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    let mut is_text = false;
+                                                                    match &mut el.kind {
+                                                                        ElementKind::Text { font_family, .. } => {
+                                                                            *font_family = ff;
+                                                                            is_text = true;
+                                                                        }
+                                                                        ElementKind::StickyNote { font_family, .. } => {
+                                                                            *font_family = ff;
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    ElementKind::StickyNote { font_family, .. } => {
-                                                                        *font_family = ff;
+                                                                    if is_text {
+                                                                        sync_text_element_bounds(el);
                                                                     }
-                                                                    _ => {}
-                                                                }
-                                                                if is_text {
-                                                                    sync_text_element_bounds(el);
-                                                                }
-                                                            }));
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8705,18 +9343,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_text_align.get() == al { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().text_align == al { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_text_align.try_set(al);
-                                                            u(Rc::new(move |el| {
-                                                                match &mut el.kind {
-                                                                    ElementKind::Text { align, .. }
-                                                                    | ElementKind::StickyNote { align, .. } => {
-                                                                        *align = al;
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_text_align.try_set(al);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    match &mut el.kind {
+                                                                        ElementKind::Text { align, .. }
+                                                                        | ElementKind::StickyNote { align, .. } => {
+                                                                            *align = al;
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    _ => {}
-                                                                }
-                                                            }));
+                                                                }));
+                                                            }
                                                         }
                                                     ><Icon kind=ic size=13 /></button>
                                                 }
@@ -9194,14 +9835,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             <div class="wb-prop-group">
                                 <div class="wb-prop-label">
                                     <span>"Opacity"</span>
-                                    <span>{move || format!("{}%", (default_style.get().opacity * 100.0).round() as i32)}</span>
+                                    <span>{move || format!("{}%", (inspector_vals.get().opacity * 100.0).round() as i32)}</span>
                                 </div>
                                 <input
                                     type="range"
                                     class="wb-range"
                                     min="10"
                                     max="100"
-                                    prop:value=move || format!("{}", (default_style.get().opacity * 100.0).round() as i32)
+                                    prop:value=move || format!("{}", (inspector_vals.get().opacity * 100.0).round() as i32)
                                     on:pointerdown=move |ev: web_sys::PointerEvent| {
                                         ev.stop_propagation();
                                     }
@@ -9211,8 +9852,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                     on:input=move |ev| {
                                         if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                             let op = (v / 100.0).clamp(0.1, 1.0);
-                                            let _ = default_style.try_update(|s| s.opacity = op);
-                                            upd_op_preview(Rc::new(move |el| el.style.opacity = op));
+                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                let _ = default_style.try_update(|s| s.opacity = op);
+                                            } else {
+                                                upd_op_preview(Rc::new(move |el| el.style.opacity = op));
+                                            }
                                         }
                                     }
                                     on:change=move |_| {

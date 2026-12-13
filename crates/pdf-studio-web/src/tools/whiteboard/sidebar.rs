@@ -441,6 +441,26 @@ pub fn NotebookSidebar(
                         on:click=move |_| dispatch.run(Action::Add(Kind::Book, None))><Icon kind=IconKind::Plus size=14 /></button>
                     <button type="button" class="wb-icon-btn" title="New folder" aria-label="New folder"
                         on:click=move |_| dispatch.run(Action::Add(Kind::Folder, None))><Icon kind=IconKind::FolderPlus size=14 /></button>
+                    <button type="button" class="wb-icon-btn" title="Export workspace as ZIP" aria-label="Export workspace as ZIP"
+                        on:click=move |_| {
+                            let is_dark = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.document_element())
+                                .map(|el| {
+                                    el.get_attribute("data-theme").as_deref() == Some("dark")
+                                        || el.class_list().contains("dark")
+                                })
+                                .unwrap_or(false);
+                            notebook.with_untracked(|nb| {
+                                if let Ok(bytes) = super::export::export_workspace_to_zip_bytes(nb, is_dark) {
+                                    super::export::trigger_download_bytes(
+                                        &bytes,
+                                        "application/zip",
+                                        "whiteboard-workspace.zip",
+                                    );
+                                }
+                            });
+                        }><Icon kind=IconKind::FolderArchive size=14 /></button>
                     <button type="button" class="wb-icon-btn" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar"
                         on:click=move |_| sidebar_open.set(false)><Icon kind=IconKind::PanelLeft size=14 /></button>
                 </div>

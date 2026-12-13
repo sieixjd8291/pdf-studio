@@ -6074,11 +6074,22 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-menu-wrap {
   position: relative;
 }
+.wb-menu-icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  justify-content: center;
+}
 .wb-menu {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 232px;
+  width: 244px;
+  max-height: min(72vh, calc(100vh - 96px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
   padding: 6px;
   border-radius: 12px;
   border: 1px solid var(--line);
@@ -6089,6 +6100,35 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   gap: 2px;
   z-index: 40;
   font-size: 12px;
+}
+.wb-menu::-webkit-scrollbar {
+  width: 6px;
+}
+.wb-menu::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 999px;
+}
+.wb-menu-scroll-cue {
+  position: sticky;
+  bottom: -6px;
+  left: 0;
+  right: 0;
+  margin: 4px -6px -6px;
+  padding: 5px 8px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: linear-gradient(to bottom, transparent, var(--surface) 38%);
+  color: var(--secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  z-index: 2;
+}
+.wb-menu-scroll-cue:hover {
+  color: var(--ink);
 }
 .wb-menu-item {
   display: flex;
