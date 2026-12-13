@@ -24,15 +24,54 @@ pub fn Header(
 ) -> impl IntoView {
     let auth = use_auth();
     let theme = RwSignal::new(get_stored_theme());
+    let is_fullscreen = RwSignal::new(
+        web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| d.fullscreen_element().is_some()),
+    );
 
-    // Keep header icon synced when SettingsModal changes theme
+    // Keep header icon synced when SettingsModal changes theme or fullscreen state changes
     if let Some(win) = web_sys::window() {
         let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
             theme.set(get_stored_theme());
         });
         let _ = win.add_event_listener_with_callback(THEME_EVENT, cb.as_ref().unchecked_ref());
         cb.forget();
+
+        if let Some(doc) = win.document() {
+            let fs_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let active = web_sys::window()
+                    .and_then(|w| w.document())
+                    .is_some_and(|d| d.fullscreen_element().is_some());
+                let _ = is_fullscreen.try_set(active);
+            });
+            let _ = doc.add_event_listener_with_callback(
+                "fullscreenchange",
+                fs_cb.as_ref().unchecked_ref(),
+            );
+            let fs_cleanup = StoredValue::new_local((doc, fs_cb));
+            on_cleanup(move || {
+                fs_cleanup.with_value(|(doc_clean, cb)| {
+                    let _ = doc_clean.remove_event_listener_with_callback(
+                        "fullscreenchange",
+                        cb.as_ref().unchecked_ref(),
+                    );
+                });
+            });
+        }
     }
+
+    let toggle_fullscreen = move |_| {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if doc.fullscreen_element().is_some() {
+                doc.exit_fullscreen();
+                let _ = is_fullscreen.try_set(false);
+            } else if let Some(root) = doc.document_element() {
+                let _ = root.request_fullscreen();
+                let _ = is_fullscreen.try_set(true);
+            }
+        }
+    };
 
     let cycle_theme = move |_| {
         let next = theme.get().next_in_cycle();
@@ -122,6 +161,22 @@ pub fn Header(
                             </button>
                         }.into_any())
                     }}
+                    {move || (app_mode.get() == AppMode::Whiteboard).then(|| view! {
+                        <button
+                            type="button"
+                            class="icon-button"
+                            on:click=toggle_fullscreen
+                            title=move || if is_fullscreen.get() { "Exit fullscreen" } else { "Enter fullscreen" }
+                            aria-label=move || if is_fullscreen.get() { "Exit fullscreen" } else { "Enter fullscreen" }
+                        >
+                            {move || view! {
+                                <Icon
+                                    kind=if is_fullscreen.get() { IconKind::Minimize2 } else { IconKind::Maximize2 }
+                                    size=16
+                                />
+                            }}
+                        </button>
+                    })}
                     <button
                         type="button"
                         class="icon-button"
