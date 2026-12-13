@@ -2114,44 +2114,13 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         return vec![(points[0][0], points[0][1], pressure_at(0))];
     }
 
-    // Streamline EMA + minimum-distance filter (perfect-freehand parity, streamline = 0.5)
-    let alpha = 0.52_f64;
-    let mut filtered: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
-    let mut sx = points[0][0];
-    let mut sy = points[0][1];
-    let mut sp = pressure_at(0);
-    filtered.push((sx, sy, sp));
-
-    for i in 1..n {
-        let rx = points[i][0];
-        let ry = points[i][1];
-        let rp = pressure_at(i);
-        let is_last = i == n - 1;
-        if is_last {
-            sx = rx;
-            sy = ry;
-            sp = sp * 0.55 + rp * 0.45;
-        } else {
-            sx += (rx - sx) * alpha;
-            sy += (ry - sy) * alpha;
-            sp += (rp - sp) * 0.32;
-        }
-        let last = *filtered.last().unwrap();
-        let dist = (sx - last.0).hypot(sy - last.1);
-        if dist >= 1.2 || is_last {
-            if is_last && dist < 0.35 && filtered.len() > 1 {
-                if let Some(tail) = filtered.last_mut() {
-                    tail.0 = sx;
-                    tail.1 = sy;
-                    tail.2 = sp;
-                }
-            } else {
-                filtered.push((sx, sy, sp));
-            }
-        }
+    // Preserve exact recorded stroke coordinates (no post-processing EMA or point dropping)
+    // so live drawing and committed strokes remain 100% identical.
+    let mut exact: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
+    for i in 0..n {
+        exact.push((points[i][0], points[i][1], pressure_at(i)));
     }
-
-    filtered
+    exact
 }
 
 fn has_pressure_variation(pressures: &[f64]) -> bool {
@@ -2377,7 +2346,7 @@ fn draw_smooth_freehand(
         return;
     }
 
-    // Silky-smooth quadratic Bezier centerline when pressure is uniform/disabled or dashed/dotted
+    // Exact quadratic midpoint centerline matching render_active_stroke_incremental 1:1
     if !el.style.simulate_pressure
         || !matches!(el.style.stroke_style, StrokeStyle::Solid)
         || n < 3
@@ -2385,15 +2354,23 @@ fn draw_smooth_freehand(
     {
         ctx.begin_path();
         ctx.move_to(el.x + smooth[0].0, el.y + smooth[0].1);
-        for i in 1..n - 1 {
-            let cx_p = el.x + smooth[i].0;
-            let cy_p = el.y + smooth[i].1;
-            let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
-            let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
-            ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
+        if n == 2 {
+            ctx.line_to(el.x + smooth[1].0, el.y + smooth[1].1);
+        } else {
+            ctx.line_to(
+                el.x + (smooth[0].0 + smooth[1].0) * 0.5,
+                el.y + (smooth[0].1 + smooth[1].1) * 0.5,
+            );
+            for i in 1..n - 1 {
+                let cx_p = el.x + smooth[i].0;
+                let cy_p = el.y + smooth[i].1;
+                let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
+                let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
+                ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
+            }
+            let last = smooth[n - 1];
+            ctx.line_to(el.x + last.0, el.y + last.1);
         }
-        let last = smooth[n - 1];
-        ctx.line_to(el.x + last.0, el.y + last.1);
         ctx.set_line_width(base_w);
         ctx.stroke();
         return;

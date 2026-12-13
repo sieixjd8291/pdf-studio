@@ -6546,6 +6546,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   bottom: 20px;
   transform: translateX(-50%);
   z-index: 25;
+  white-space: nowrap;
+  max-width: calc(100% - 24px);
   display: inline-flex;
   align-items: center;
   gap: 6px;
