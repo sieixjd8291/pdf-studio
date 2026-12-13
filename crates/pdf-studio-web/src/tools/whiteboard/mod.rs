@@ -43,6 +43,7 @@ use pdf_studio_core::whiteboard::{
 use renderer::{
     clear_overlay_canvas, minimap_viewport_rect, preload_whiteboard_image,
     render_active_stroke_incremental, render_active_stroke_to_overlay, render_cursor_to_overlay,
+    render_eraser_overlay,
     render_minimap, render_page_to_canvas, render_pan_preview_from_cache,
     render_single_element_overlay, snapshot_canvas_to_cache, sync_text_element_bounds,
     BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
@@ -195,7 +196,7 @@ struct TouchTracker {
     touch_moved: bool,
     two_finger_tap_active: bool,
     two_finger_start_ms: u64,
-    two_finger_start_pts: [(f64, f64); 2],
+    two_finger_start_pts: [(i32, f64, f64); 2],
     two_finger_moved: bool,
 }
 
@@ -739,6 +740,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let laser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
     let eraser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
+    let eraser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
+    let eraser_fade_raf: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let pressure_manual_uniform = StoredValue::new_local(false);
     let last_erase_world: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
@@ -1222,6 +1226,92 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    // Lightweight O(1) overlay-only eraser trail + cursor renderer & self-stopping fade rAF.
+    // Never touches the main scene canvas or invalidates scene_cache during eraser drags.
+    let draw_eraser_overlay_now: Rc<dyn Fn()> = {
+        let eraser_rc = eraser_trail.clone();
+        let fade_raf_rc = eraser_fade_raf.clone();
+        let hover_rc = hover_cursor.clone();
+        let active_fh_rc = active_freehand.clone();
+        let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let slot_clone = slot.clone();
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            if active_fh_rc.borrow().is_some() {
+                return;
+            }
+            let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
+                return;
+            };
+            let Some(main_canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let rect = main_canvas.get_bounding_client_rect();
+            let css_w = rect.width().max(1.0);
+            let css_h = rect.height().max(1.0);
+            let dpr = canvas_dpr();
+            let dark = is_dark.try_get_untracked().unwrap_or(false);
+            let now = now_ms() as f64;
+            {
+                let mut tr = eraser_rc.borrow_mut();
+                tr.retain(|p| now - p.t < 290.0);
+            }
+            let trail_snap = eraser_rc.borrow().clone();
+            let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+            let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
+            let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
+            let hover_pt = *hover_rc.borrow();
+            let brush_cursor = if cur_tool == WhiteboardTool::Eraser {
+                hover_pt.map(|(hx, hy, is_stylus)| BrushCursorOverlay {
+                    screen_x: hx,
+                    screen_y: hy,
+                    radius_px: if cur_eraser_mode == EraserMode::Point {
+                        cur_eraser_rad
+                    } else {
+                        10.0
+                    },
+                    color: "#64748b",
+                    is_eraser: true,
+                    is_laser: false,
+                    is_stylus,
+                })
+            } else {
+                None
+            };
+            let _ = notebook.try_with_untracked(|nb| {
+                if let Some(page) = nb.active_page() {
+                    render_eraser_overlay(
+                        &overlay_canvas,
+                        page,
+                        css_w,
+                        css_h,
+                        dpr,
+                        &trail_snap,
+                        now,
+                        brush_cursor,
+                        dark,
+                    );
+                }
+            });
+            if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
+                *fade_raf_rc.borrow_mut() = true;
+                let flag = fade_raf_rc.clone();
+                let next_slot = slot_clone.clone();
+                if let Some(win) = web_sys::window() {
+                    let cb = Closure::once(move || {
+                        *flag.borrow_mut() = false;
+                        if let Some(func) = next_slot.borrow().as_ref().cloned() {
+                            func();
+                        }
+                    });
+                    let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                    cb.forget();
+                }
+            }
+        });
+        *slot.borrow_mut() = Some(f.clone());
+        f
+    };
+
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
         let drag_rc = drag_state.clone();
@@ -1281,7 +1371,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             LaserStyle::Trail => 1650.0,
                         };
                         laser_inner.borrow_mut().retain(|p| now - p.t < laser_ttl);
-                        eraser_inner.borrow_mut().retain(|p| now - p.t < 450.0);
+                        eraser_inner.borrow_mut().retain(|p| now - p.t < 290.0);
                         let laser_snap = laser_inner.borrow().clone();
                         let eraser_snap = eraser_inner.borrow().clone();
                         let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
@@ -1426,7 +1516,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 laser_trail: &laser_snap,
                 laser_color: &cur_laser_color,
                 laser_style: cur_laser_style,
-                eraser_trail: &eraser_snap,
+                eraser_trail: if overlay_canvas_opt.is_some() {
+                    &[]
+                } else {
+                    &eraser_snap
+                },
                 brush_cursor: if overlay_canvas_opt.is_some() {
                     None
                 } else {
@@ -1447,7 +1541,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             && marquee.is_none()
                             && lasso_snap.is_none()
                             && laser_snap.is_empty()
-                            && eraser_snap.is_empty()
+                            && (overlay_canvas_opt.is_some() || eraser_snap.is_empty())
                             && edit_id.is_none()
                             && crop_id.is_none()
                             && binding_hi.is_none();
@@ -1473,7 +1567,21 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = show_scroll_back.try_set(want_scroll_back);
                         }
                         if let Some(ov) = overlay_canvas_opt {
-                            render_cursor_to_overlay(&ov, css_w, css_h, dpr, brush_cursor, dark);
+                            if !eraser_snap.is_empty() {
+                                render_eraser_overlay(
+                                    &ov,
+                                    page,
+                                    css_w,
+                                    css_h,
+                                    dpr,
+                                    &eraser_snap,
+                                    now,
+                                    brush_cursor,
+                                    dark,
+                                );
+                            } else {
+                                render_cursor_to_overlay(&ov, css_w, css_h, dpr, brush_cursor, dark);
+                            }
                         }
                         if minimap_open.try_get_untracked().unwrap_or(false) {
                             if let Some(mm_canvas) = minimap_ref.get_untracked() {
@@ -1481,7 +1589,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 *mm_tf_inner.borrow_mut() = tf;
                             }
                         }
-                        if !laser_snap.is_empty() || !eraser_snap.is_empty() {
+                        if !laser_snap.is_empty()
+                            || (overlay_canvas_ref.get_untracked().is_none() && !eraser_snap.is_empty())
+                        {
                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         }
                     });
@@ -2837,7 +2947,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     if !pen_mode.try_get_untracked().unwrap_or(false) {
                         let _ = pen_mode.try_set(true);
                     }
-                    if !pressure_enabled.try_get_untracked().unwrap_or(false) {
+                    if !pressure_manual_uniform.get_value()
+                        && !pressure_enabled.try_get_untracked().unwrap_or(false)
+                    {
                         let _ = pressure_enabled.try_set(true);
                     }
                 }
@@ -2850,37 +2962,44 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 // Two-finger pinch-zoom + pan + quick two-finger tap-to-undo on touch devices
                 let has_pen_pointer = tr.pointers.values().any(|(_, _, t)| t == "pen");
-                let touch_pts: Vec<(f64, f64)> = tr
+                let touch_entries: Vec<(i32, f64, f64)> = tr
                     .pointers
-                    .values()
-                    .filter(|(_, _, t)| t == "touch")
-                    .map(|(x, y, _)| (*x, *y))
+                    .iter()
+                    .filter(|(_, (_, _, t))| t == "touch")
+                    .map(|(&pid, &(x, y, _))| (pid, x, y))
                     .collect();
-                if touch_pts.len() >= 2 && !has_pen_pointer {
+                if touch_entries.len() >= 2 && !has_pen_pointer {
                     let is_palm_contact = ev.width() > 40 || ev.height() > 40;
                     let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 900;
-                    let pen_mode_on = pen_mode.try_get_untracked().unwrap_or(false);
                     let prev_action = drag_rc.borrow().clone();
-                    let was_drawing = matches!(prev_action, DragAction::Freehand { .. });
-                    if touch_pts.len() == 2
+                    let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
+                        matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
+                    });
+                    let was_real_stroke = match prev_action {
+                        DragAction::Freehand { started_at } => {
+                            ts.saturating_sub(started_at) >= 180 || has_drawn_pts
+                        }
+                        DragAction::Create { started_at, .. } => {
+                            ts.saturating_sub(started_at) >= 180
+                        }
+                        _ => false,
+                    };
+                    if touch_entries.len() == 2
                         && !recent_pen
-                        && !pen_mode_on
                         && !is_palm_contact
-                        && !was_drawing
+                        && !was_real_stroke
                     {
                         tr.two_finger_tap_active = true;
                         tr.two_finger_start_ms = ts;
-                        tr.two_finger_start_pts = [touch_pts[0], touch_pts[1]];
+                        tr.two_finger_start_pts = [touch_entries[0], touch_entries[1]];
                         tr.two_finger_moved = false;
                     } else {
                         tr.two_finger_tap_active = false;
                     }
-                    // Cancel accidental <180ms 1-finger tap dot, or commit an already-in-progress stroke cleanly
+                    // Cancel accidental <180ms 1-finger tap dot (without polluting HistoryStack),
+                    // or commit an already-in-progress stroke cleanly
                     if let DragAction::Freehand { started_at } = prev_action {
                         is_drawing_freehand.set_value(false);
-                        let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
-                            matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
-                        });
                         if ts.saturating_sub(started_at) < 180 && !has_drawn_pts {
                             *active_fh_rc.borrow_mut() = None;
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
@@ -2891,9 +3010,6 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mut el = active.element;
                             normalize_element_bounds(&mut el);
                             el.updated_at = ts;
-                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&ov);
-                            }
                             let dpr = canvas_dpr();
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             notebook.update_untracked(|nb_m| {
@@ -2917,6 +3033,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     nb_m.updated_at = ts;
                                 }
                             });
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
                             let _ = notebook.try_with_untracked(|nb_m| persist(nb_m));
                         }
                     } else if let DragAction::Create {
@@ -2933,11 +3052,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                         }
                     }
-                    let dist = (touch_pts[1].0 - touch_pts[0].0)
-                        .hypot(touch_pts[1].1 - touch_pts[0].1)
+                    let dist = (touch_entries[1].1 - touch_entries[0].1)
+                        .hypot(touch_entries[1].2 - touch_entries[0].2)
                         .max(10.0);
-                    let mid_x = (touch_pts[0].0 + touch_pts[1].0) * 0.5;
-                    let mid_y = (touch_pts[0].1 + touch_pts[1].1) * 0.5;
+                    let mid_x = (touch_entries[0].1 + touch_entries[1].1) * 0.5;
+                    let mid_y = (touch_entries[0].2 + touch_entries[1].2) * 0.5;
                     let _ = notebook.try_with_untracked(|nb| {
                         if let Some(page) = nb.active_page() {
                             *drag_rc.borrow_mut() = DragAction::Pinch {
@@ -3752,12 +3871,14 @@ pub fn WhiteboardView() -> impl IntoView {
         let laser_rc = laser_trail.clone();
         let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
+        let eraser_sid_rc = eraser_stroke_id.clone();
         let last_erase_rc = last_erase_world.clone();
         let hover_rc = hover_cursor.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
         let draw_hover_now = draw_hover_cursor_now.clone();
+        let draw_eraser_now = draw_eraser_overlay_now.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
@@ -3796,20 +3917,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         .filter(|(_, _, t)| t == "touch")
                         .map(|(x, y, _)| (*x, *y))
                         .collect();
-                    if tr.two_finger_tap_active && pts.len() == 2 {
-                        let d0 = (pts[0].0 - tr.two_finger_start_pts[0].0)
-                            .hypot(pts[0].1 - tr.two_finger_start_pts[0].1)
-                            .min(
-                                (pts[0].0 - tr.two_finger_start_pts[1].0)
-                                    .hypot(pts[0].1 - tr.two_finger_start_pts[1].1),
-                            );
-                        let d1 = (pts[1].0 - tr.two_finger_start_pts[1].0)
-                            .hypot(pts[1].1 - tr.two_finger_start_pts[1].1)
-                            .min(
-                                (pts[1].0 - tr.two_finger_start_pts[0].0)
-                                    .hypot(pts[1].1 - tr.two_finger_start_pts[0].1),
-                            );
-                        if d0 > 18.0 || d1 > 18.0 {
+                    if tr.two_finger_tap_active && touch_count == 2 {
+                        let moved_too_far = tr.two_finger_start_pts.iter().any(|&(pid, sx0, sy0)| {
+                            tr.pointers
+                                .get(&pid)
+                                .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > 24.0)
+                        });
+                        if moved_too_far {
                             tr.two_finger_moved = true;
                             tr.two_finger_tap_active = false;
                         }
@@ -4526,22 +4640,63 @@ pub fn WhiteboardView() -> impl IntoView {
                         return;
                     };
 
-                    // Build continuous world-space sweep polyline starting from previous frame's point
+                    // Start a fresh stroke_id whenever a new erase drag begins so trails never bridge
+                    let is_new_erase = last_erase_rc.borrow().is_none();
+                    let sid = {
+                        let mut s = eraser_sid_rc.borrow_mut();
+                        if is_new_erase {
+                            *s = s.wrapping_add(1);
+                        }
+                        *s
+                    };
+
+                    // Build continuous world-space sweep polyline + fast AABB
                     let mut sweep: Vec<(f64, f64)> = Vec::with_capacity(samples.len() + 1);
                     if let Some(prev) = *last_erase_rc.borrow() {
                         sweep.push(prev);
+                    }
+                    let mut sw_x1 = f64::INFINITY;
+                    let mut sw_y1 = f64::INFINITY;
+                    let mut sw_x2 = f64::NEG_INFINITY;
+                    let mut sw_y2 = f64::NEG_INFINITY;
+                    if let Some(&(px, py)) = sweep.first() {
+                        sw_x1 = sw_x1.min(px);
+                        sw_y1 = sw_y1.min(py);
+                        sw_x2 = sw_x2.max(px);
+                        sw_y2 = sw_y2.max(py);
                     }
                     {
                         let mut tr = eraser_rc.borrow_mut();
                         for (ssx, ssy, _, _) in &samples {
                             let (wx, wy) = screen_to_world(&cam, *ssx, *ssy);
                             sweep.push((wx, wy));
-                            tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: 0 });
+                            sw_x1 = sw_x1.min(wx);
+                            sw_y1 = sw_y1.min(wy);
+                            sw_x2 = sw_x2.max(wx);
+                            sw_y2 = sw_y2.max(wy);
+                            let skip_dup = tr.last().is_some_and(|last| {
+                                last.stroke_id == sid && (wx - last.x).hypot(wy - last.y) < 1.2
+                            });
+                            if !skip_dup {
+                                tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: sid });
+                            }
                         }
                     }
                     if let Some(&last_pt) = sweep.last() {
                         *last_erase_rc.borrow_mut() = Some(last_pt);
                     }
+
+                    // Fast viewport + sweep AABB bounds to skip off-viewport and distant elements
+                    let z = cam.zoom.max(0.05);
+                    let pad = (eradius.max(14.0) / z.max(0.25)) + 16.0;
+                    let vis_x1 = -cam.x / z - pad;
+                    let vis_y1 = -cam.y / z - pad;
+                    let vis_x2 = (rect.width().max(1.0) - cam.x) / z + pad;
+                    let vis_y2 = (rect.height().max(1.0) - cam.y) / z + pad;
+                    let qx1 = (sw_x1 - pad).max(vis_x1);
+                    let qy1 = (sw_y1 - pad).max(vis_y1);
+                    let qx2 = (sw_x2 + pad).min(vis_x2);
+                    let qy2 = (sw_y2 + pad).min(vis_y2);
 
                     let will_hit = if pushed_history {
                         true
@@ -4555,15 +4710,24 @@ pub fn WhiteboardView() -> impl IntoView {
                                     EraserMode::Point => {
                                         let r = eradius / p.camera.zoom.max(0.25);
                                         p.elements.iter().any(|el| {
-                                            !el.locked
-                                                && !is_eraser_protected(el)
-                                                && erase_freehand_along_sweep(
-                                                    el,
-                                                    &sweep,
-                                                    r,
-                                                    &mut || String::new(),
-                                                )
-                                                .is_some()
+                                            if el.locked || is_eraser_protected(el) {
+                                                return false;
+                                            }
+                                            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                                                el.bounds()
+                                            } else {
+                                                rotated_aabb(el)
+                                            };
+                                            if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
+                                                return false;
+                                            }
+                                            erase_freehand_along_sweep(
+                                                el,
+                                                &sweep,
+                                                r,
+                                                &mut || String::new(),
+                                            )
+                                            .is_some()
                                         })
                                     }
                                 })
@@ -4581,8 +4745,8 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
 
+                    let mut any_changed = false;
                     if will_hit {
-                        let mut any_changed = false;
                         notebook.update_untracked(|nb| {
                             if let Some(p) = nb.active_page_mut() {
                                 match emode {
@@ -4599,23 +4763,42 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     EraserMode::Point => {
                                         let r = eradius / p.camera.zoom.max(0.25);
-                                        let mut next_els = Vec::with_capacity(p.elements.len());
-                                        for el in &p.elements {
-                                            if !el.locked && !is_eraser_protected(el) {
-                                                if let Some(pieces) = erase_freehand_along_sweep(
-                                                    el,
-                                                    &sweep,
-                                                    r,
-                                                    &mut || next_uid("fh"),
-                                                ) {
-                                                    any_changed = true;
-                                                    next_els.extend(pieces);
-                                                    continue;
-                                                }
+                                        let mut replacements: Vec<(usize, Vec<WhiteboardElement>)> =
+                                            Vec::new();
+                                        for (idx, el) in p.elements.iter().enumerate() {
+                                            if el.locked || is_eraser_protected(el) {
+                                                continue;
                                             }
-                                            next_els.push(el.clone());
+                                            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                                                el.bounds()
+                                            } else {
+                                                rotated_aabb(el)
+                                            };
+                                            if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
+                                                continue;
+                                            }
+                                            if let Some(pieces) = erase_freehand_along_sweep(
+                                                el,
+                                                &sweep,
+                                                r,
+                                                &mut || next_uid("fh"),
+                                            ) {
+                                                any_changed = true;
+                                                replacements.push((idx, pieces));
+                                            }
                                         }
                                         if any_changed {
+                                            let mut next_els =
+                                                Vec::with_capacity(p.elements.len() + replacements.len());
+                                            let mut rep_iter = replacements.into_iter().peekable();
+                                            for (idx, el) in p.elements.drain(..).enumerate() {
+                                                if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
+                                                    let (_, pieces) = rep_iter.next().unwrap();
+                                                    next_els.extend(pieces);
+                                                } else {
+                                                    next_els.push(el);
+                                                }
+                                            }
                                             p.elements = next_els;
                                         }
                                     }
@@ -4626,7 +4809,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             scene_cache_sig.set_value(None);
                         }
                     }
-                    redraw();
+                    // Render eraser trail + cursor on lightweight overlay at native refresh rate;
+                    // only rebuild the main scene when elements were actually erased.
+                    draw_eraser_now();
+                    if any_changed {
+                        redraw();
+                    }
                 }
                 DragAction::None => {}
             }
@@ -4667,7 +4855,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 {
                     let was_tap = tr.two_finger_tap_active
                         && !tr.two_finger_moved
-                        && now_ms().saturating_sub(tr.two_finger_start_ms) <= 320;
+                        && now_ms().saturating_sub(tr.two_finger_start_ms) <= 360;
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
                     was_tap && two_finger_tap_undo.try_get_untracked().unwrap_or(false)
@@ -4729,14 +4917,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         let ts = now_ms();
                         el.updated_at = ts;
 
-                        if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                            clear_overlay_canvas(&ov);
-                        }
-
                         if !was_converted {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
-                            // the main canvas and the valid scene_cache bitmap so pointerup never
-                            // triggers a blocking full-scene re-render.
+                            // the main canvas and the valid scene_cache bitmap BEFORE clearing
+                            // the overlay so pointerup never flickers or triggers a full redraw.
                             let dpr = canvas_dpr();
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             let mut did_update = false;
@@ -4769,11 +4953,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                     did_update = true;
                                 }
                             });
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
                             if did_update {
                                 let _ = notebook.try_with_untracked(|nb| persist(nb));
                             }
                             draw_hover_up();
                         } else {
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
                             let mut did_update = false;
                             let committed_id = el.id.clone();
                             let _ = notebook.try_update(|nb| {
@@ -8485,6 +8675,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 title="Pressure sensitivity on (variable width)"
                                                 aria-label="Pressure sensitivity on"
                                                 on:click=move |_| {
+                                                    pressure_manual_uniform.set_value(false);
                                                     let _ = pressure_enabled.try_set(true);
                                                     let _ = default_style.try_update(|s| s.simulate_pressure = true);
                                                     u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
@@ -8496,6 +8687,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 title="Uniform stroke width (pressure off)"
                                                 aria-label="Uniform stroke width"
                                                 on:click=move |_| {
+                                                    pressure_manual_uniform.set_value(true);
                                                     let _ = pressure_enabled.try_set(false);
                                                     let _ = default_style.try_update(|s| s.simulate_pressure = false);
                                                     u_press_off(Rc::new(|el| el.style.simulate_pressure = false));

@@ -1090,6 +1090,60 @@ pub fn render_cursor_to_overlay(
     }
 }
 
+/// Renders the fading eraser trail and precision brush cursor strictly onto the
+/// lightweight transparent overlay `<canvas>` in O(1) without touching the main scene.
+pub fn render_eraser_overlay(
+    overlay_canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    eraser_trail: &[TrailPoint],
+    now_ms: f64,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if overlay_canvas.width() != target_w {
+        overlay_canvas.set_width(target_w);
+    }
+    if overlay_canvas.height() != target_h {
+        overlay_canvas.set_height(target_h);
+    }
+    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+
+    if eraser_trail.len() < 2 && brush_cursor.is_none() {
+        return;
+    }
+
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+
+    if eraser_trail.len() >= 2 {
+        ctx.save();
+        let snap_x = (page.camera.x * dpr).round() / dpr;
+        let snap_y = (page.camera.y * dpr).round() / dpr;
+        let _ = ctx.translate(snap_x, snap_y);
+        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+        draw_eraser_trail(&ctx, eraser_trail, now_ms, page.camera.zoom, is_dark);
+        ctx.restore();
+    }
+
+    if let Some(cur) = brush_cursor {
+        draw_brush_cursor(&ctx, cur, is_dark);
+    }
+}
+
 /// Clears the transparent active-stroke overlay `<canvas>`.
 pub fn clear_overlay_canvas(overlay_canvas: &HtmlCanvasElement) {
     let w = overlay_canvas.width();
@@ -1317,22 +1371,37 @@ pub fn draw_eraser_trail(
     ctx.save();
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
-    for win in trail.windows(2) {
-        let age = (now_ms - win[1].t).max(0.0);
-        let life = (1.0 - age / 420.0).clamp(0.0, 1.0);
+    for i in 1..trail.len() {
+        let p0 = trail[i - 1];
+        let p1 = trail[i];
+        if p0.stroke_id != p1.stroke_id {
+            continue;
+        }
+        let age = (now_ms - p1.t).max(0.0);
+        let life = (1.0 - age / 280.0).clamp(0.0, 1.0);
         if life <= 0.01 {
             continue;
         }
-        let color = if is_dark {
-            format!("rgba(248, 250, 252, {:.3})", life * 0.35)
+        let (prev_x, prev_y) = if i >= 2 && trail[i - 2].stroke_id == p0.stroke_id {
+            ((trail[i - 2].x + p0.x) * 0.5, (trail[i - 2].y + p0.y) * 0.5)
         } else {
-            format!("rgba(100, 116, 139, {:.3})", life * 0.35)
+            (p0.x, p0.y)
+        };
+        let (mid_x, mid_y) = if i + 1 < trail.len() && trail[i + 1].stroke_id == p1.stroke_id {
+            ((p1.x + trail[i + 1].x) * 0.5, (p1.y + trail[i + 1].y) * 0.5)
+        } else {
+            (p1.x, p1.y)
+        };
+        let color = if is_dark {
+            format!("rgba(248, 250, 252, {:.3})", life * 0.34)
+        } else {
+            format!("rgba(100, 116, 139, {:.3})", life * 0.34)
         };
         ctx.begin_path();
-        ctx.move_to(win[0].x, win[0].y);
-        ctx.line_to(win[1].x, win[1].y);
+        ctx.move_to(prev_x, prev_y);
+        ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
         ctx.set_stroke_style_str(&color);
-        ctx.set_line_width((12.0 * life + 3.0) * inv);
+        ctx.set_line_width((10.0 * life + 2.5) * inv);
         ctx.stroke();
     }
     ctx.restore();
