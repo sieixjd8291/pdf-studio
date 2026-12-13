@@ -1594,7 +1594,7 @@ pub fn try_recognize_drawn_shape(
     origin_y: f64,
     points: &[[f64; 2]],
 ) -> Option<(ElementKind, f64, f64, f64, f64)> {
-    if points.len() < 6 {
+    if points.len() < 2 {
         return None;
     }
     let mut min_x = f64::INFINITY;
@@ -1616,7 +1616,7 @@ pub fn try_recognize_drawn_shape(
     let w = max_x - min_x;
     let h = max_y - min_y;
     let diag = (w * w + h * h).sqrt();
-    if diag < 24.0 || path_len < 24.0 {
+    if diag < 18.0 || path_len < 18.0 {
         return None;
     }
 
@@ -1625,14 +1625,14 @@ pub fn try_recognize_drawn_shape(
     let end_dist = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
 
     // Nearly straight line
-    if end_dist > diag * 0.82 && path_len <= end_dist * 1.24 {
+    if end_dist > diag * 0.78 && path_len <= end_dist * 1.32 {
         let mut max_dev = 0.0_f64;
         for p in points {
             max_dev = max_dev.max(dist_to_segment(
                 p[0], p[1], start[0], start[1], end[0], end[1],
             ));
         }
-        if max_dev <= (diag * 0.11).max(11.0) {
+        if max_dev <= (diag * 0.15).max(14.0) {
             return Some((
                 ElementKind::Line {
                     points: vec![[0.0, 0.0], [end[0] - start[0], end[1] - start[1]]],
@@ -1646,7 +1646,7 @@ pub fn try_recognize_drawn_shape(
     }
 
     // Rough single-stroke Arrow: straight shaft from start to farthest tip, followed by a hooked arrowhead barb
-    if points.len() >= 8 {
+    if points.len() >= 5 {
         let mut tip_idx = 0usize;
         let mut max_d = 0.0_f64;
         for (i, p) in points.iter().enumerate() {
@@ -1656,7 +1656,7 @@ pub fn try_recognize_drawn_shape(
                 tip_idx = i;
             }
         }
-        if tip_idx >= 3 && tip_idx + 2 < points.len() && max_d > diag * 0.72 {
+        if tip_idx >= 2 && tip_idx + 1 < points.len() && max_d > diag * 0.68 {
             let tip = points[tip_idx];
             let barb_len: f64 = points[tip_idx..]
                 .windows(2)
@@ -1673,12 +1673,12 @@ pub fn try_recognize_drawn_shape(
                 ));
             }
             let end_to_tip = (end[0] - tip[0]).hypot(end[1] - tip[1]);
-            if shaft_len <= max_d * 1.24
-                && shaft_dev <= (max_d * 0.12).max(12.0)
-                && barb_len >= 10.0
-                && barb_len <= max_d * 0.65
-                && end_to_tip >= 8.0
-                && end_to_tip <= max_d * 0.45
+            if shaft_len <= max_d * 1.35
+                && shaft_dev <= (max_d * 0.16).max(15.0)
+                && barb_len >= 8.0
+                && barb_len <= max_d * 0.85
+                && end_to_tip >= 6.0
+                && end_to_tip <= max_d * 0.55
             {
                 return Some((
                     ElementKind::Arrow {
@@ -1699,7 +1699,7 @@ pub fn try_recognize_drawn_shape(
     }
 
     // Closed or nearly closed loop -> Ellipse, Diamond, or Rectangle
-    if w < 18.0 || h < 18.0 || end_dist > diag * 0.35 {
+    if points.len() < 6 || w < 14.0 || h < 14.0 || end_dist > diag * 0.45 {
         return None;
     }
 
@@ -1726,7 +1726,7 @@ pub fn try_recognize_drawn_shape(
     let wx = origin_x + min_x;
     let wy = origin_y + min_y;
     let best = ellipse_err.min(diamond_err).min(rect_err);
-    if best > 0.24 {
+    if best > 0.32 {
         return None;
     }
     let kind = if ellipse_err <= diamond_err && ellipse_err <= rect_err {
@@ -1919,6 +1919,9 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let mut s_xx = 0.0;
     let mut s_xy = 0.0;
     let mut s_yy = 0.0;
+    let mut prev_sx = 0i8;
+    let mut prev_sy = 0i8;
+    let mut axis_reversals = 0usize;
     for i in 0..points.len() {
         let p = points[i];
         min_x = min_x.min(p[0]);
@@ -1936,17 +1939,31 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
                 s_xy += dx * dy / seg;
                 s_yy += dy * dy / seg;
             }
+            if dx.abs() > 2.0 {
+                let sx = if dx > 0.0 { 1 } else { -1 };
+                if prev_sx != 0 && sx != prev_sx {
+                    axis_reversals += 1;
+                }
+                prev_sx = sx;
+            }
+            if dy.abs() > 2.0 {
+                let sy = if dy > 0.0 { 1 } else { -1 };
+                if prev_sy != 0 && sy != prev_sy {
+                    axis_reversals += 1;
+                }
+                prev_sy = sy;
+            }
         }
     }
     let bw = (max_x - min_x).max(0.0);
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
-    if path_len < 65.0 || bw.max(bh) < 14.0 || diag < 16.0 {
+    if axis_reversals < 4 || path_len < 85.0 || bw.max(bh) < 18.0 || diag < 20.0 {
         return false;
     }
-    // Tight ink density: straight strokes ~1.0, letters/loops ~1.3..2.3, 3+ pass scratches >= 2.55
+    // Tight ink density: normal letters/words ~1.3..2.9, deliberate scratches >= 3.2
     let density = path_len / diag;
-    if density < 2.55 {
+    if density < 3.2 {
         return false;
     }
 
@@ -1969,17 +1986,24 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     }
     let u_span = (u_max - u_min).max(1.0);
     let v_span = (v_max - v_min).max(1.0);
+    let is_wide_zigzag = v_span > u_span * 1.15;
 
     // Count back-and-forth oscillation passes along the dominant axis with hysteresis,
-    // recording each pass's [u_lo, u_hi] interval so progressive cursive writing is rejected.
+    // recording each pass's [u_lo, u_hi] interval and mean `v` so normal cursive writing is rejected
+    // while both compact scratch-outs and dense zig-zag scratches across words are accepted.
     let first = points[0];
-    let min_swing = (u_span * 0.24).max(8.0);
-    let mut passes: Vec<(f64, f64)> = Vec::new();
+    let min_swing = (u_span * 0.28).max(9.0);
+    let mut passes: Vec<(f64, f64, f64)> = Vec::new();
     let mut dir_sign: i8 = 0;
     let mut extreme_u = first[0] * ux + first[1] * uy;
     let mut pass_start_u = extreme_u;
+    let mut pass_v_sum = first[0] * vx + first[1] * vy;
+    let mut pass_v_cnt = 1usize;
     for p in points.iter().skip(1) {
         let u = p[0] * ux + p[1] * uy;
+        let v = p[0] * vx + p[1] * vy;
+        pass_v_sum += v;
+        pass_v_cnt += 1;
         match dir_sign {
             0 => {
                 if u - extreme_u >= min_swing {
@@ -1994,9 +2018,15 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
                 if u > extreme_u {
                     extreme_u = u;
                 } else if extreme_u - u >= min_swing {
-                    passes.push((pass_start_u.min(extreme_u), pass_start_u.max(extreme_u)));
+                    passes.push((
+                        pass_start_u.min(extreme_u),
+                        pass_start_u.max(extreme_u),
+                        pass_v_sum / (pass_v_cnt as f64),
+                    ));
                     pass_start_u = extreme_u;
                     extreme_u = u;
+                    pass_v_sum = v;
+                    pass_v_cnt = 1;
                     dir_sign = -1;
                 }
             }
@@ -2004,35 +2034,45 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
                 if u < extreme_u {
                     extreme_u = u;
                 } else if u - extreme_u >= min_swing {
-                    passes.push((pass_start_u.min(extreme_u), pass_start_u.max(extreme_u)));
+                    passes.push((
+                        pass_start_u.min(extreme_u),
+                        pass_start_u.max(extreme_u),
+                        pass_v_sum / (pass_v_cnt as f64),
+                    ));
                     pass_start_u = extreme_u;
                     extreme_u = u;
+                    pass_v_sum = v;
+                    pass_v_cnt = 1;
                     dir_sign = 1;
                 }
             }
         }
     }
     if dir_sign != 0 && (extreme_u - pass_start_u).abs() >= min_swing {
-        passes.push((pass_start_u.min(extreme_u), pass_start_u.max(extreme_u)));
+        passes.push((
+            pass_start_u.min(extreme_u),
+            pass_start_u.max(extreme_u),
+            pass_v_sum / (pass_v_cnt as f64),
+        ));
     }
-    // Need at least 4 passes (3 reversals) back-and-forth over the same band
-    if passes.len() < 4 {
+    // Need at least 5 deliberate passes (4 sharp reversals); wide zig-zags over a word need >= 6
+    let min_passes = if is_wide_zigzag { 6 } else { 5 };
+    if passes.len() < min_passes {
         return false;
     }
     let avg_swing =
-        passes.iter().map(|&(a, b)| b - a).sum::<f64>() / (passes.len() as f64);
-    if avg_swing < u_span * 0.42 {
+        passes.iter().map(|&(a, b, _)| b - a).sum::<f64>() / (passes.len() as f64);
+    let req_swing = if is_wide_zigzag { 0.58 } else { 0.48 };
+    if avg_swing < u_span * req_swing {
         return false;
     }
 
-    // Measure consecutive-pass overlap along the dominant axis:
-    // cursive writing ("mmmm", "eeee") progresses forward (low overlap), while
-    // deliberate scratch-outs repeatedly retrace the same band (high overlap).
+    // Measure consecutive-pass overlap along the dominant axis
     let mut overlap_sum = 0.0;
     let mut overlap_pairs = 0usize;
     for w in passes.windows(2) {
-        let (a0, a1) = w[0];
-        let (b0, b1) = w[1];
+        let (a0, a1, _) = w[0];
+        let (b0, b1, _) = w[1];
         let inter = (a1.min(b1) - a0.max(b0)).max(0.0);
         let denom = (a1 - a0).min(b1 - b0).max(1.0);
         overlap_sum += inter / denom;
@@ -2043,7 +2083,31 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     } else {
         0.0
     };
-    if avg_overlap < 0.55 {
+    let req_overlap = if is_wide_zigzag { 0.72 } else { 0.65 };
+    if avg_overlap < req_overlap {
+        return false;
+    }
+
+    // Reject monotonic handwriting progression unless it's a genuinely dense wide zig-zag scratch
+    if !is_wide_zigzag {
+        let mut v_pos_steps = 0usize;
+        let mut v_neg_steps = 0usize;
+        for w in passes.windows(2) {
+            let dv = w[1].2 - w[0].2;
+            if dv > 2.5 {
+                v_pos_steps += 1;
+            } else if dv < -2.5 {
+                v_neg_steps += 1;
+            }
+        }
+        let v_total_steps = v_pos_steps + v_neg_steps;
+        if v_total_steps >= 3
+            && (v_pos_steps == v_total_steps || v_neg_steps == v_total_steps)
+            && v_span > u_span * 0.65
+        {
+            return false;
+        }
+    } else if density < 3.6 {
         return false;
     }
 
@@ -2089,7 +2153,7 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             let d = chords[j + 1];
             if strict_cross(a, b, c, d) {
                 self_crossings += 1;
-                if self_crossings >= 2 {
+                if self_crossings >= 3 {
                     return true;
                 }
             } else if dist_to_segment(c[0], c[1], a[0], a[1], b[0], b[1]) <= close_band {
@@ -2097,10 +2161,10 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             }
         }
     }
-    // Allow tight parallel zig-zag scratches (e.g. clean sawtooth with >= 5 passes) even if
+    // Allow tight parallel zig-zag scratches (e.g. clean sawtooth with >= 6 passes) even if
     // chords don't strictly cross, provided ink density and close retracing are high.
-    (self_crossings >= 1 && passes.len() >= 4 && density >= 2.8)
-        || (passes.len() >= 5 && density >= 3.1 && close_retraces >= 3)
+    (self_crossings >= 2 && passes.len() >= 5 && density >= 3.6)
+        || (passes.len() >= 6 && density >= 4.0 && close_retraces >= 5)
 }
 
 fn segments_intersect_2d(
@@ -2127,7 +2191,11 @@ fn segments_intersect_2d(
         || dist_to_segment(bx, by, cx, cy, dx, dy) <= 4.0
 }
 
-fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardElement) -> bool {
+fn polyline_intersects_element(
+    scribble_pts: &[(f64, f64)],
+    scribble_stroke_w: f64,
+    el: &WhiteboardElement,
+) -> bool {
     let (cx, cy) = el.center();
     let local: Vec<(f64, f64)> = if el.angle.abs() > 1e-4 {
         scribble_pts
@@ -2137,7 +2205,7 @@ fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardEleme
     } else {
         scribble_pts.to_vec()
     };
-    let tol = (el.style.stroke_width * 0.5 + 4.0).max(5.0);
+    let tol = ((el.style.stroke_width + scribble_stroke_w) * 0.5 + 6.0).max(8.0);
     let seg_hits_poly = |poly: &[(f64, f64)]| -> bool {
         if poly.len() < 2 {
             return poly.first().is_some_and(|&(px, py)| {
@@ -2151,6 +2219,8 @@ fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardEleme
                 if segments_intersect_2d(
                     s[0].0, s[0].1, s[1].0, s[1].1, t[0].0, t[0].1, t[1].0, t[1].1,
                 ) || dist_to_segment(s[0].0, s[0].1, t[0].0, t[0].1, t[1].0, t[1].1) <= tol
+                    || dist_to_segment(t[0].0, t[0].1, s[0].0, s[0].1, s[1].0, s[1].1) <= tol
+                    || dist_to_segment(t[1].0, t[1].1, s[0].0, s[0].1, s[1].0, s[1].1) <= tol
                 {
                     return true;
                 }
@@ -2232,7 +2302,7 @@ pub fn find_scribble_erase_targets(
     if points.len() < 2 {
         return targets;
     }
-    let pad = (scribble.style.stroke_width * 0.5).max(6.0);
+    let pad = (scribble.style.stroke_width * 0.5 + 8.0).max(10.0);
     let (sx1, sy1, sx2, sy2) = rotated_aabb(scribble);
     let ex1 = sx1 - pad;
     let ey1 = sy1 - pad;
@@ -2252,7 +2322,7 @@ pub fn find_scribble_erase_targets(
         if tx2 < ex1 || tx1 > ex2 || ty2 < ey1 || ty1 > ey2 {
             continue;
         }
-        if polyline_intersects_element(&world_pts, el) {
+        if polyline_intersects_element(&world_pts, scribble.style.stroke_width, el) {
             targets.insert(el.id.clone());
         }
     }

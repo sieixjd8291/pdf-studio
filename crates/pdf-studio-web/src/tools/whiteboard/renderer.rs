@@ -363,18 +363,29 @@ impl Rng {
     }
 }
 
-pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
+#[inline]
+fn resolve_theme_stroke_str<'a>(color: &'a str, is_dark: bool) -> &'a str {
     if is_dark {
-        match color.to_ascii_lowercase().as_str() {
-            "#1e1e1e" | "#000000" | "#111827" => "#e5e7eb".to_string(),
-            _ => color.to_string(),
+        if color.eq_ignore_ascii_case("#1e1e1e")
+            || color.eq_ignore_ascii_case("#000000")
+            || color.eq_ignore_ascii_case("#111827")
+        {
+            "#e5e7eb"
+        } else {
+            color
         }
+    } else if color.eq_ignore_ascii_case("#e5e7eb")
+        || color.eq_ignore_ascii_case("#ffffff")
+        || color.eq_ignore_ascii_case("#f8fafc")
+    {
+        "#1e1e1e"
     } else {
-        match color.to_ascii_lowercase().as_str() {
-            "#e5e7eb" | "#ffffff" | "#f8fafc" => "#1e1e1e".to_string(),
-            _ => color.to_string(),
-        }
+        color
     }
+}
+
+pub fn resolve_theme_stroke(color: &str, is_dark: bool) -> String {
+    resolve_theme_stroke_str(color, is_dark).to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,8 +503,9 @@ pub fn render_page_to_canvas(
         if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
             continue;
         }
-        if ((ex2 - ex1) * z) < 0.6
-            && ((ey2 - ey1) * z) < 0.6
+        let stroke_px = (el.style.stroke_width * z).max(0.0);
+        if ((ex2 - ex1) * z + stroke_px) < 0.6
+            && ((ey2 - ey1) * z + stroke_px) < 0.6
             && !overlay.selected_ids.contains(&el.id)
         {
             continue;
@@ -973,7 +985,7 @@ pub fn render_active_stroke_incremental(
     brush_cursor: Option<BrushCursorOverlay<'_>>,
     is_dark: bool,
 ) -> usize {
-    let ElementKind::Freehand { points, .. } = &active_el.kind else {
+    let ElementKind::Freehand { points, pressures } = &active_el.kind else {
         render_active_stroke_to_overlay(
             overlay_canvas,
             page,
@@ -987,8 +999,7 @@ pub fn render_active_stroke_incremental(
         return 0;
     };
     let n = points.len();
-    let can_incremental = !active_el.style.simulate_pressure
-        && matches!(active_el.style.stroke_style, StrokeStyle::Solid)
+    let can_incremental = matches!(active_el.style.stroke_style, StrokeStyle::Solid)
         && active_el.style.opacity >= 0.99
         && active_el.angle.abs() <= 1e-5;
 
@@ -1022,56 +1033,81 @@ pub fn render_active_stroke_incremental(
     };
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
-    ctx.set_image_smoothing_enabled(true);
-    let _ = js_sys::Reflect::set(
-        ctx.as_ref(),
-        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("high"),
-    );
     ctx.save();
     let snap_x = (page.camera.x * dpr).round() / dpr;
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
 
-    let stroke = resolve_theme_stroke(&active_el.style.stroke_color, is_dark);
+    let stroke = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
     let base_w = active_el.style.stroke_width.max(1.0);
-    ctx.set_stroke_style_str(&stroke);
-    ctx.set_line_width(base_w);
+    ctx.set_stroke_style_str(stroke);
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
-    set_stroke_dash(&ctx, StrokeStyle::Solid, base_w);
 
-    ctx.begin_path();
     let start_i = prev_count.max(1);
-    let mut started = false;
-    for i in start_i..n {
-        if i == 1 {
-            let p0 = points[0];
-            let p1 = points[1];
-            let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
-            let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
-            ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
-            ctx.line_to(mid_x, mid_y);
-            started = true;
-        } else {
-            let p_prev2 = points[i - 2];
-            let p_prev1 = points[i - 1];
-            let p_cur = points[i];
-            let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
-            let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
-            let cx_p = active_el.x + p_prev1[0];
-            let cy_p = active_el.y + p_prev1[1];
-            let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
-            let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
-            if !started {
+    if active_el.style.simulate_pressure {
+        for i in start_i..n {
+            let p_prev = pressures.get(i.saturating_sub(1)).copied().unwrap_or(0.5);
+            let p_cur = pressures.get(i).copied().unwrap_or(p_prev);
+            let p_val = ((p_prev + p_cur) * 0.5).clamp(0.12, 1.0);
+            let seg_w = (base_w * (0.42 + 0.96 * p_val)).max(0.8);
+            ctx.set_line_width(seg_w);
+            ctx.begin_path();
+            if i == 1 {
+                let p0 = points[0];
+                let p1 = points[1];
+                let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
+                let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
+                ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
+                ctx.line_to(mid_x, mid_y);
+            } else {
+                let p_prev2 = points[i - 2];
+                let p_prev1 = points[i - 1];
+                let p_cur = points[i];
+                let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
+                let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
+                let cx_p = active_el.x + p_prev1[0];
+                let cy_p = active_el.y + p_prev1[1];
+                let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
+                let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
                 ctx.move_to(m0x, m0y);
-                started = true;
+                ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
             }
-            ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
+            ctx.stroke();
         }
+    } else {
+        ctx.set_line_width(base_w);
+        ctx.begin_path();
+        let mut started = false;
+        for i in start_i..n {
+            if i == 1 {
+                let p0 = points[0];
+                let p1 = points[1];
+                let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
+                let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
+                ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
+                ctx.line_to(mid_x, mid_y);
+                started = true;
+            } else {
+                let p_prev2 = points[i - 2];
+                let p_prev1 = points[i - 1];
+                let p_cur = points[i];
+                let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
+                let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
+                let cx_p = active_el.x + p_prev1[0];
+                let cy_p = active_el.y + p_prev1[1];
+                let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
+                let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
+                if !started {
+                    ctx.move_to(m0x, m0y);
+                    started = true;
+                }
+                ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
+            }
+        }
+        ctx.stroke();
     }
-    ctx.stroke();
     ctx.restore();
     n
 }
@@ -1632,7 +1668,7 @@ fn draw_grid(
     is_dark: bool,
 ) {
     let step = (page.grid_size.max(8.0)) * page.camera.zoom;
-    if step < 8.0 {
+    if step < 12.0 {
         return;
     }
     let ox = page.camera.x.rem_euclid(step);
@@ -1644,15 +1680,17 @@ fn draw_grid(
         "rgba(15,23,42,0.14)"
     });
     let dot = (1.3 * page.camera.zoom.clamp(0.6, 1.6)).max(1.0);
+    ctx.begin_path();
     let mut x = ox;
     while x < css_w {
         let mut y = oy;
         while y < css_h {
-            ctx.fill_rect(x, y, dot, dot);
+            ctx.rect(x, y, dot, dot);
             y += step;
         }
         x += step;
     }
+    ctx.fill();
     ctx.restore();
 }
 

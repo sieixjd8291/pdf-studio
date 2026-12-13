@@ -500,8 +500,8 @@ fn resolve_brush_pressure_damped(
             return prev;
         }
         let target = raw_pressure.clamp(0.15, 1.0);
-        let damped = prev * 0.65 + target * 0.35;
-        let max_delta = 0.16;
+        let damped = prev * 0.72 + target * 0.28;
+        let max_delta = 0.12;
         return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.15, 1.0);
     }
     if raw_pressure.is_finite() && raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
@@ -3186,7 +3186,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 let is_palm_contact =
-                    ev.width() > 30 || ev.height() > 30 || (ev.width() * ev.height()) > 700;
+                    ev.width() > 64 || ev.height() > 64 || (ev.width() * ev.height()) > 3200;
                 let had_touch = tr.pointers.values().any(|(_, _, t)| t == "touch");
                 if ptype == "touch" && !had_touch {
                     tr.touch_start_ms = ts;
@@ -3209,23 +3209,23 @@ pub fn WhiteboardView() -> impl IntoView {
                     .map(|(&pid, &(x, y, _))| (pid, x, y))
                     .collect();
                 if touch_entries.len() >= 2 && !has_pen_pointer {
-                    let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 700;
-                    let landed_together = ts.saturating_sub(tr.first_touch_ms) <= 120;
+                    let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 350;
+                    let landed_together = ts.saturating_sub(tr.first_touch_ms) <= 200;
                     let any_palm = is_palm_contact || tr.first_touch_is_palm;
                     let prev_action = drag_rc.borrow().clone();
                     let was_pan_or_pinch = matches!(
                         prev_action,
-                        DragAction::Pan { .. } | DragAction::Pinch { .. }
+                        DragAction::Pan { moved: true, .. } | DragAction::Pinch { .. }
                     );
                     let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
-                        matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
+                        matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 4)
                     });
                     let was_real_stroke = match prev_action {
                         DragAction::Freehand { started_at } => {
-                            ts.saturating_sub(started_at) >= 180 || has_drawn_pts
+                            ts.saturating_sub(started_at) >= 220 || has_drawn_pts
                         }
                         DragAction::Create { started_at, .. } => {
-                            ts.saturating_sub(started_at) >= 180
+                            ts.saturating_sub(started_at) >= 220
                         }
                         _ => false,
                     };
@@ -3243,15 +3243,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         tr.two_finger_start_pts = [touch_entries[0], touch_entries[1]];
                         tr.two_finger_moved = false;
                         tr.first_finger_up_ms = 0;
+                        let _ = is_panning_ui.try_set(false);
                     } else {
                         tr.two_finger_tap_active = false;
                         tr.two_finger_moved = true;
                     }
-                    // Cancel accidental <180ms 1-finger tap dot (without polluting HistoryStack),
+                    // Cancel accidental <220ms 1-finger tap dot (without polluting HistoryStack),
                     // or commit an already-in-progress stroke cleanly
                     if let DragAction::Freehand { started_at } = prev_action {
                         is_drawing_freehand.set_value(false);
-                        if ts.saturating_sub(started_at) < 180 && !has_drawn_pts {
+                        if ts.saturating_sub(started_at) < 220 && !has_drawn_pts {
                             *active_fh_rc.borrow_mut() = None;
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
@@ -4192,14 +4193,14 @@ pub fn WhiteboardView() -> impl IntoView {
                 let has_pen_active = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 if tr.two_finger_tap_active {
                     let is_palm_move =
-                        ev.width() > 30 || ev.height() > 30 || (ev.width() * ev.height()) > 700;
+                        ev.width() > 64 || ev.height() > 64 || (ev.width() * ev.height()) > 3200;
                     let moved_too_far = has_pen_active
                         || is_palm_move
-                        || matches!(&*drag_rc.borrow(), DragAction::Pan { .. })
+                        || matches!(&*drag_rc.borrow(), DragAction::Pan { moved: true, .. })
                         || tr.two_finger_start_pts.iter().any(|&(pid, sx0, sy0)| {
                             tr.pointers
                                 .get(&pid)
-                                .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > 10.0)
+                                .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > 20.0)
                         });
                     if moved_too_far {
                         tr.two_finger_moved = true;
@@ -4222,7 +4223,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } else {
                     if ptype == "touch" && touch_count == 1 && !tr.touch_moved {
                         let dist = (sx - tr.touch_start_pos.0).hypot(sy - tr.touch_start_pos.1);
-                        if dist > 10.0 {
+                        if dist > 20.0 {
                             tr.touch_moved = true;
                         } else if now_ms().saturating_sub(tr.touch_start_ms) >= 420 {
                             tr.touch_moved = true;
@@ -4399,11 +4400,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         // tablet & mobile strokes across all zoom levels while keeping 1:1 live parity.
                         let is_touch = ptype == "touch";
                         let (min_screen_px, streamline_alpha) = if is_pen {
-                            (2.2_f64, 0.42_f64)
+                            (1.35_f64, 0.62_f64)
                         } else if is_touch {
-                            (2.6_f64, 0.38_f64)
+                            (2.2_f64, 0.44_f64)
                         } else {
-                            (2.0_f64, 0.46_f64)
+                            (1.8_f64, 0.50_f64)
                         };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
@@ -4457,9 +4458,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let anchor_drift = (sx - active.hold_anchor_sx)
                                     .hypot(sy - active.hold_anchor_sy);
                                 if hold_enabled
-                                    && points.len() >= 6
+                                    && points.len() >= 2
                                     && (hold_shape_timer.get_value().is_none()
-                                        || anchor_drift > 7.5)
+                                        || anchor_drift > 12.0)
                                 {
                                     active.hold_anchor_sx = sx;
                                     active.hold_anchor_sy = sy;
@@ -5246,7 +5247,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 if tr.two_finger_tap_active {
                     let is_palm_up =
-                        ev.width() > 30 || ev.height() > 30 || (ev.width() * ev.height()) > 700;
+                        ev.width() > 64 || ev.height() > 64 || (ev.width() * ev.height()) > 3200;
                     let up_pos = canvas_ref.get_untracked().map(|c| {
                         let r = c.get_bounding_client_rect();
                         (ev.client_x() as f64 - r.left(), ev.client_y() as f64 - r.top())
@@ -5260,7 +5261,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let cur = up_pos.or_else(|| {
                                     tr.pointers.get(&ev_pid).map(|&(cx, cy, _)| (cx, cy))
                                 });
-                                cur.is_some_and(|(cx, cy)| (cx - sx0).hypot(cy - sy0) > 10.0)
+                                cur.is_some_and(|(cx, cy)| (cx - sx0).hypot(cy - sy0) > 20.0)
                             })
                             .unwrap_or(false);
                     if moved_up {
@@ -5271,7 +5272,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 tr.pointers.remove(&ev_pid);
                 let has_pen_remaining = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 let remaining_touch = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                let recent_pen = has_pen_remaining || ts_up.saturating_sub(tr.last_pen_ms) < 700;
+                let recent_pen = has_pen_remaining || ts_up.saturating_sub(tr.last_pen_ms) < 350;
                 if is_cancel || recent_pen {
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
@@ -5284,12 +5285,12 @@ pub fn WhiteboardView() -> impl IntoView {
                     false
                 } else if ev.pointer_type() == "touch" && remaining_touch == 0 {
                     let lifted_together = tr.first_finger_up_ms > 0
-                        && ts_up.saturating_sub(tr.first_finger_up_ms) <= 140;
+                        && ts_up.saturating_sub(tr.first_finger_up_ms) <= 220;
                     let was_tap = tr.two_finger_tap_active
                         && !tr.two_finger_moved
                         && lifted_together
-                        && ts_up.saturating_sub(tr.first_touch_ms) <= 250
-                        && ts_up.saturating_sub(tr.two_finger_start_ms) <= 250;
+                        && ts_up.saturating_sub(tr.first_touch_ms) <= 350
+                        && ts_up.saturating_sub(tr.two_finger_start_ms) <= 350;
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
                     tr.first_finger_up_ms = 0;
@@ -5426,6 +5427,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mut did_update = false;
                             notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
+                                    let top_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                                    if el.z_index <= top_z {
+                                        el.z_index = top_z + 1;
+                                    }
                                     if let Some(main_canvas) = canvas_ref.get_untracked() {
                                         render_single_element_overlay(
                                             &main_canvas,
@@ -7449,48 +7454,72 @@ pub fn WhiteboardView() -> impl IntoView {
                 }}
 
                 {move || ctx_toast.get().map(|msg| view! {
-                    <div class="wb-ctx-toast" role="status" aria-live="polite">{msg}</div>
+                    <div class="wb-ctx-toast" style="pointer-events: none;" role="status" aria-live="polite">{msg}</div>
                 })}
 
-                // Floating PDF Card Action Bar (visible above selected PdfDocument)
+                // Floating PDF Card Action Bar (visible above selected PdfDocument; hidden while drawing/erasing)
                 {move || {
-                    if editing_text.get().is_some() {
+                    if editing_text.get().is_some()
+                        || matches!(
+                            active_tool.get(),
+                            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                        )
+                    {
                         return None;
                     }
                     let sel = selected_ids.get();
                     if sel.len() != 1 {
                         return None;
                     }
-                    let nb_now = notebook.get();
-                    if nb_now.view_mode {
-                        return None;
-                    }
-                    let page = nb_now.active_page()?;
-                    let el = page.elements.iter().find(|e| sel.contains(&e.id))?;
-                    let ElementKind::PdfDocument {
-                        pages,
-                        current_page,
-                        total_pages,
-                        natural_width,
-                        natural_height,
-                        ..
-                    } = &el.kind
-                    else {
-                        return None;
-                    };
-                    let total = (*total_pages).max(pages.len()).max(1);
-                    let cur = (*current_page).min(total.saturating_sub(1));
-                    let (sx, sy) = world_to_screen(&page.camera, el.x, el.y);
-                    let bar_left = sx.max(12.0);
-                    let bar_top = (sy - 44.0).max(12.0);
-                    let pdf_id = el.id.clone();
-                    let src_x = el.x;
-                    let src_y = el.y;
-                    let src_w = el.width;
-                    let src_h = el.height;
-                    let nat_w = *natural_width;
-                    let nat_h = *natural_height;
-                    let pages_snap = pages.clone();
+                    let pdf_bar_info = notebook.with(|nb_now| {
+                        if nb_now.view_mode {
+                            return None;
+                        }
+                        let page = nb_now.active_page()?;
+                        let el = page.elements.iter().find(|e| sel.contains(&e.id))?;
+                        let ElementKind::PdfDocument {
+                            pages,
+                            current_page,
+                            total_pages,
+                            natural_width,
+                            natural_height,
+                            ..
+                        } = &el.kind
+                        else {
+                            return None;
+                        };
+                        let total = (*total_pages).max(pages.len()).max(1);
+                        let cur = (*current_page).min(total.saturating_sub(1));
+                        let (sx, sy) = world_to_screen(&page.camera, el.x, el.y);
+                        Some((
+                            total,
+                            cur,
+                            sx.max(12.0),
+                            (sy - 44.0).max(12.0),
+                            el.id.clone(),
+                            el.x,
+                            el.y,
+                            el.width,
+                            el.height,
+                            *natural_width,
+                            *natural_height,
+                            pages.clone(),
+                        ))
+                    });
+                    let (
+                        total,
+                        cur,
+                        bar_left,
+                        bar_top,
+                        pdf_id,
+                        src_x,
+                        src_y,
+                        src_w,
+                        src_h,
+                        nat_w,
+                        nat_h,
+                        pages_snap,
+                    ) = pdf_bar_info?;
 
                     let id_prev = pdf_id.clone();
                     let id_next = pdf_id.clone();
