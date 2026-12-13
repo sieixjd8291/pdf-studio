@@ -492,8 +492,9 @@ pub fn render_page_to_canvas(
         if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
             continue;
         }
-        if ((ex2 - ex1) * z) < 0.6
-            && ((ey2 - ey1) * z) < 0.6
+        let stroke_px = (el.style.stroke_width * z).max(0.0);
+        if ((ex2 - ex1) * z + stroke_px) < 0.6
+            && ((ey2 - ey1) * z + stroke_px) < 0.6
             && !overlay.selected_ids.contains(&el.id)
         {
             continue;
