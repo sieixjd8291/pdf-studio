@@ -122,6 +122,12 @@ enum DragAction {
     Erase,
 }
 
+fn canvas_dpr() -> f64 {
+    web_sys::window()
+        .map(|w| w.device_pixel_ratio().clamp(1.0, 4.0))
+        .unwrap_or(1.0)
+}
+
 #[derive(Clone)]
 struct ActiveFreehandStroke {
     element: WhiteboardElement,
@@ -584,6 +590,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let default_text_align = RwSignal::new(TextAlign::Left);
     let is_dark = RwSignal::new(resolve_theme(get_stored_theme()) == "dark");
     let space_down = RwSignal::new(false);
+    let is_panning_ui = RwSignal::new(false);
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
@@ -849,9 +856,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let rect = main_canvas.get_bounding_client_rect();
             let css_w = rect.width().max(1.0);
             let css_h = rect.height().max(1.0);
-            let dpr = web_sys::window()
-                .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                .unwrap_or(1.0);
+            let dpr = canvas_dpr();
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let def_style = default_style.try_get_untracked().unwrap_or_default();
             let hover_pt = *hover_rc.borrow();
@@ -891,6 +896,7 @@ pub fn WhiteboardView() -> impl IntoView {
     // and never bakes a cursor dot into the main canvas before pointerdown.
     let draw_hover_cursor_now = {
         let active_fh_rc = active_freehand.clone();
+        let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         move || {
             if active_fh_rc.borrow().is_some() {
@@ -905,9 +911,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let rect = main_canvas.get_bounding_client_rect();
             let css_w = rect.width().max(1.0);
             let css_h = rect.height().max(1.0);
-            let dpr = web_sys::window()
-                .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                .unwrap_or(1.0);
+            let dpr = canvas_dpr();
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
             let cur_style = default_style.try_get_untracked().unwrap_or_default();
@@ -917,10 +921,14 @@ pub fn WhiteboardView() -> impl IntoView {
                 .try_get_untracked()
                 .unwrap_or_else(|| "#ef4444".to_string());
             let is_space = space_down.try_get_untracked().unwrap_or(false);
+            let is_panning = matches!(
+                &*drag_rc.borrow(),
+                DragAction::Pan { .. } | DragAction::Pinch { .. }
+            );
             let hover_pt = *hover_rc.borrow();
             let _ = notebook.try_with_untracked(|nb| {
                 let zoom = nb.active_page().map(|p| p.camera.zoom).unwrap_or(1.0);
-                let brush_cursor = if !nb.view_mode && !is_space {
+                let brush_cursor = if !nb.view_mode && !is_space && !is_panning {
                     hover_pt.and_then(|(hx, hy, is_stylus)| match cur_tool {
                         WhiteboardTool::Pencil => Some(BrushCursorOverlay {
                             screen_x: hx,
@@ -995,9 +1003,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let rect = stage.get_bounding_client_rect();
                     let css_w = rect.width().max(1.0);
                     let css_h = rect.height().max(1.0);
-                    let dpr = web_sys::window()
-                        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                        .unwrap_or(1.0);
+                    let dpr = canvas_dpr();
 
                     let _ = notebook.try_with_untracked(|nb| {
                         let blank_page = WhiteboardPage::new_draft(
@@ -1032,7 +1038,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
                         let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
                         let is_space = space_down.try_get_untracked().unwrap_or(false);
-                        let brush_cursor = if !nb.view_mode && !is_space {
+                        let is_panning = matches!(
+                            &*drag_inner.borrow(),
+                            DragAction::Pan { .. } | DragAction::Pinch { .. }
+                        );
+                        let brush_cursor = if !nb.view_mode && !is_space && !is_panning {
                             hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
                                 WhiteboardTool::Pencil => Some(BrushCursorOverlay {
                                     screen_x: hx,
@@ -2573,6 +2583,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
 
             if is_pan {
+                let _ = is_panning_ui.try_set(true);
+                if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                    clear_overlay_canvas(&ov);
+                }
                 if let Some(main_canvas) = canvas_ref.get_untracked() {
                     pan_cache_canvas.update_value(|cache| {
                         snapshot_canvas_to_cache(&main_canvas, cache);
@@ -3251,9 +3265,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 if matches!(prev, DragAction::Freehand { .. }) {
                     *active_fh_rc.borrow_mut() = None;
                     is_drawing_freehand.set_value(false);
-                    if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                        clear_overlay_canvas(&ov);
-                    }
                 } else if let DragAction::Create { element_id, .. } = prev {
                     let _ = notebook.try_update(|nb_m| {
                         if let Some(p) = nb_m.active_page_mut() {
@@ -3261,6 +3272,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     });
                 }
+                if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                    clear_overlay_canvas(&ov);
+                }
+                let _ = is_panning_ui.try_set(true);
                 let _ = notebook.try_with_untracked(|nb| {
                     if let Some(p) = nb.active_page() {
                         *drag_rc.borrow_mut() = DragAction::Pan {
@@ -3335,9 +3350,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let mut fast_blitted = false;
                     let css_w = rect.width().max(1.0);
                     let css_h = rect.height().max(1.0);
-                    let dpr = web_sys::window()
-                        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                        .unwrap_or(1.0);
+                    let dpr = canvas_dpr();
                     let dark = is_dark.try_get_untracked().unwrap_or(false);
                     notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
@@ -3346,7 +3359,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some((snap_cx, snap_cy)) = pan_cache_origin.get_value() {
                                 let cdx = new_cx - snap_cx;
                                 let cdy = new_cy - snap_cy;
-                                if cdx.abs() <= css_w * 0.35 && cdy.abs() <= css_h * 0.35 {
+                                if cdx.abs() <= css_w * 0.65 && cdy.abs() <= css_h * 0.65 {
                                     pan_cache_canvas.with_value(|cache_opt| {
                                         if let Some(cache) = cache_opt.as_ref() {
                                             fast_blitted = render_pan_preview_from_cache(
@@ -3371,7 +3384,14 @@ pub fn WhiteboardView() -> impl IntoView {
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
                         .flatten();
                     if let Some(cam) = cam_opt {
-                        let min_dist = (0.75 / cam.zoom.max(0.25)).clamp(0.25, 1.4);
+                        // Excalidraw/perfect-freehand incremental point streamlining:
+                        // damps 1px mouse staircase jitter in O(1) while keeping <1px latency
+                        // and 1:1 parity between live overlay segments and committed strokes.
+                        let (min_dist, streamline_alpha) = if is_pen {
+                            ((0.85 / cam.zoom.max(0.25)).clamp(0.3, 1.5), 0.72)
+                        } else {
+                            ((1.25 / cam.zoom.max(0.25)).clamp(0.45, 2.2), 0.58)
+                        };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
@@ -3384,8 +3404,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let (rw_x, rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
                                     let rx = rw_x - origin_x;
                                     let ry = rw_y - origin_y;
-                                    if let Some(last) = points.last() {
-                                        let d = (rx - last[0]).hypot(ry - last[1]);
+                                    if let Some(last) = points.last().copied() {
+                                        let sx_pt = last[0] + (rx - last[0]) * streamline_alpha;
+                                        let sy_pt = last[1] + (ry - last[1]) * streamline_alpha;
+                                        let d = (sx_pt - last[0]).hypot(sy_pt - last[1]);
                                         if d >= min_dist {
                                             let dt = (sample_ts - active.last_sample_ms).max(0.0);
                                             active.last_sample_ms = sample_ts;
@@ -3402,7 +3424,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             } else {
                                                 0.5
                                             };
-                                            points.push([rx, ry]);
+                                            points.push([sx_pt, sy_pt]);
                                             pressures.push(p_val);
                                             changed = true;
                                         }
@@ -4037,9 +4059,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto the
                             // main canvas (pixel-identical) and update notebook untracked so
                             // pointerup never triggers a blocking full-scene re-render.
-                            let dpr = web_sys::window()
-                                .map(|w| w.device_pixel_ratio().clamp(1.0, 2.5))
-                                .unwrap_or(1.0);
+                            let dpr = canvas_dpr();
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             let mut did_update = false;
                             notebook.update_untracked(|nb| {
@@ -4093,6 +4113,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     moved,
                     ..
                 } => {
+                    let _ = is_panning_ui.try_set(false);
                     pan_cache_origin.set_value(None);
                     if is_right_button && moved {
                         *suppress_ctx_rc.borrow_mut() = true;
@@ -4100,6 +4121,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     if moved || !is_right_button {
                         let _ = notebook.try_update(|_| {});
                         redraw();
+                    } else {
+                        draw_hover_up();
                     }
                 }
                 DragAction::Pinch { .. } => {
@@ -4760,7 +4783,11 @@ pub fn WhiteboardView() -> impl IntoView {
     });
 
     let cursor_style = Signal::derive(move || {
-        if notebook.get().view_mode || space_down.get() || active_tool.get() == WhiteboardTool::Hand
+        if is_panning_ui.get() {
+            "grabbing"
+        } else if notebook.get().view_mode
+            || space_down.get()
+            || active_tool.get() == WhiteboardTool::Hand
         {
             "grab"
         } else if active_tool.get() == WhiteboardTool::Select {
