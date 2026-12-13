@@ -22,21 +22,51 @@ pub struct HistoryStack {
     past: VecDeque<Vec<Arc<WhiteboardElement>>>,
     future: Vec<Vec<Arc<WhiteboardElement>>>,
     blobs: HashMap<String, StoredBlob>,
-    /// Reusable stripped element cache keyed by element ID -> (updated_at, Arc) so
-    /// pushing a snapshot after a pen stroke does zero String allocations on cache hits.
-    cache: HashMap<String, (u64, Arc<WhiteboardElement>)>,
 }
 
 impl HistoryStack {
+    fn record_image_blob(&mut self, id: &str, data_url: &str) {
+        if data_url.is_empty() {
+            return;
+        }
+        match self.blobs.get_mut(id) {
+            Some(StoredBlob::Image(existing)) => {
+                if existing != data_url {
+                    *existing = data_url.to_string();
+                }
+            }
+            _ => {
+                self.blobs
+                    .insert(id.to_string(), StoredBlob::Image(data_url.to_string()));
+            }
+        }
+    }
+
+    fn merge_pdf_pages_blob(&mut self, id: &str, pages: &[String]) {
+        if pages.is_empty() {
+            return;
+        }
+        match self.blobs.get_mut(id) {
+            Some(StoredBlob::PdfPages(existing)) => {
+                if pages.len() > existing.len() {
+                    existing.resize(pages.len(), String::new());
+                }
+                for (idx, slot) in pages.iter().enumerate() {
+                    if !slot.is_empty() {
+                        existing[idx] = slot.clone();
+                    }
+                }
+            }
+            _ => {
+                self.blobs
+                    .insert(id.to_string(), StoredBlob::PdfPages(pages.to_vec()));
+            }
+        }
+    }
+
     fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Arc<WhiteboardElement>> {
         let mut out = Vec::with_capacity(elements.len());
         for el in elements {
-            if let Some((cached_ts, cached)) = self.cache.get(el.id.as_str()) {
-                if *cached_ts == el.updated_at {
-                    out.push(Arc::clone(cached));
-                    continue;
-                }
-            }
             let stripped = match &el.kind {
                 ElementKind::Image {
                     data_url,
@@ -44,11 +74,7 @@ impl HistoryStack {
                     natural_height,
                     crop,
                 } => {
-                    if !data_url.is_empty() {
-                        self.blobs
-                            .entry(el.id.clone())
-                            .or_insert_with(|| StoredBlob::Image(data_url.clone()));
-                    }
+                    self.record_image_blob(&el.id, data_url);
                     WhiteboardElement {
                         id: el.id.clone(),
                         x: el.x,
@@ -78,21 +104,7 @@ impl HistoryStack {
                     natural_width,
                     natural_height,
                 } => {
-                    if !pages.is_empty() {
-                        let non_empty = pages.iter().filter(|p| !p.is_empty()).count();
-                        let should_update = match self.blobs.get(&el.id) {
-                            Some(StoredBlob::PdfPages(existing)) => {
-                                let existing_non_empty =
-                                    existing.iter().filter(|p| !p.is_empty()).count();
-                                pages.len() > existing.len() || non_empty > existing_non_empty
-                            }
-                            _ => true,
-                        };
-                        if should_update {
-                            self.blobs
-                                .insert(el.id.clone(), StoredBlob::PdfPages(pages.clone()));
-                        }
-                    }
+                    self.merge_pdf_pages_blob(&el.id, pages);
                     WhiteboardElement {
                         id: el.id.clone(),
                         x: el.x,
@@ -118,12 +130,7 @@ impl HistoryStack {
                 }
                 _ => el.clone(),
             };
-            let arc = Arc::new(stripped);
-            if self.cache.len() > 4096 {
-                self.cache.clear();
-            }
-            self.cache.insert(el.id.clone(), (el.updated_at, Arc::clone(&arc)));
-            out.push(arc);
+            out.push(Arc::new(stripped));
         }
         out
     }
@@ -133,14 +140,27 @@ impl HistoryStack {
         for arc in elements {
             let mut el = (*arc).clone();
             match &mut el.kind {
-                ElementKind::Image { data_url, .. } if data_url.is_empty() => {
-                    if let Some(StoredBlob::Image(saved)) = self.blobs.get(&el.id) {
-                        *data_url = saved.clone();
+                ElementKind::Image { data_url, .. } => {
+                    if data_url.is_empty() {
+                        if let Some(StoredBlob::Image(saved)) = self.blobs.get(&el.id) {
+                            *data_url = saved.clone();
+                        }
                     }
                 }
-                ElementKind::PdfDocument { pages, .. } if pages.is_empty() => {
+                ElementKind::PdfDocument { pages, .. } => {
                     if let Some(StoredBlob::PdfPages(saved)) = self.blobs.get(&el.id) {
-                        *pages = saved.clone();
+                        if pages.is_empty() {
+                            *pages = saved.clone();
+                        } else {
+                            if saved.len() > pages.len() {
+                                pages.resize(saved.len(), String::new());
+                            }
+                            for (idx, slot) in saved.iter().enumerate() {
+                                if pages[idx].is_empty() && !slot.is_empty() {
+                                    pages[idx] = slot.clone();
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -181,10 +201,10 @@ impl HistoryStack {
         !self.future.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.past.clear();
         self.future.clear();
         self.blobs.clear();
-        self.cache.clear();
     }
 }

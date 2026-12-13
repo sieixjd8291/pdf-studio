@@ -26,8 +26,8 @@ use geometry::{
     find_arrow_endpoint_for_element, find_bindable_target, fit_camera_to_bounds,
     fit_camera_to_page, frame_contained_element_ids, group_should_lock_aspect,
     reset_camera_to_last_stroke,
-    has_visible_elements_in_viewport, hit_test_handle, hit_test_linear_handle, hit_test_page,
-    is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
+    has_visible_elements_in_viewport, hit_test_erasable_page, hit_test_handle,
+    hit_test_linear_handle, hit_test_page, is_eraser_protected, is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
     rotated_aabb, screen_to_world, selection_bounds, snap_coord, try_recognize_drawn_shape,
     update_bound_arrows, world_to_screen, wrap_text_lines, LinearHandle, ResizeHandle,
     SnapBindingCandidate,
@@ -120,7 +120,9 @@ enum DragAction {
         candidates: HashSet<String>,
     },
     Laser,
-    Erase,
+    Erase {
+        pushed_history: bool,
+    },
 }
 
 fn canvas_dpr() -> f64 {
@@ -401,25 +403,61 @@ fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
 
 /// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
 /// using `PointerEvent.getCoalescedEvents()` when supported by the browser.
+/// Filters out duplicate, non-finite, or bogus `(0, 0)` Android/tablet coalesced samples.
 /// Returns `(screen_x, screen_y, raw_pressure, time_stamp_ms)`.
 fn extract_coalesced_samples(
     ev: &web_sys::PointerEvent,
     rect_left: f64,
     rect_top: f64,
 ) -> Vec<(f64, f64, f64, f64)> {
-    let mut out = Vec::new();
+    let ev_sx = ev.client_x() as f64 - rect_left;
+    let ev_sy = ev.client_y() as f64 - rect_top;
+    let ev_p = ev.pressure() as f64;
+    let ev_ts = ev.time_stamp();
+
+    let mut out: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut push_clean = |sx: f64, sy: f64, p: f64, ts: f64| {
+        if !sx.is_finite() || !sy.is_finite() {
+            return;
+        }
+        let clean_p = if p.is_finite() { p } else { 0.5 };
+        if let Some(&(px, py, _, prev_ts)) = out.last() {
+            if (sx - px).hypot(sy - py) < 0.05 {
+                return;
+            }
+            let mono_ts = if ts.is_finite() && ts >= prev_ts {
+                ts
+            } else {
+                prev_ts
+            };
+            out.push((sx, sy, clean_p, mono_ts));
+        } else {
+            let clean_ts = if ts.is_finite() { ts } else { ev_ts };
+            out.push((sx, sy, clean_p, clean_ts));
+        }
+    };
+
     if let Ok(func_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getCoalescedEvents")) {
         if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
             if let Ok(list) = func.call0(ev.as_ref()) {
                 if let Ok(arr) = list.dyn_into::<js_sys::Array>() {
                     for i in 0..arr.length() {
                         if let Ok(pe) = arr.get(i).dyn_into::<web_sys::PointerEvent>() {
-                            out.push((
-                                pe.client_x() as f64 - rect_left,
-                                pe.client_y() as f64 - rect_top,
+                            let cx = pe.client_x() as f64;
+                            let cy = pe.client_y() as f64;
+                            // Skip bogus (0, 0) coalesced events emitted by some Android tablet browsers
+                            if cx == 0.0
+                                && cy == 0.0
+                                && (ev.client_x().abs() > 12 || ev.client_y().abs() > 12)
+                            {
+                                continue;
+                            }
+                            push_clean(
+                                cx - rect_left,
+                                cy - rect_top,
                                 pe.pressure() as f64,
                                 pe.time_stamp(),
-                            ));
+                            );
                         }
                     }
                 }
@@ -427,18 +465,13 @@ fn extract_coalesced_samples(
         }
     }
     if out.is_empty() {
-        out.push((
-            ev.client_x() as f64 - rect_left,
-            ev.client_y() as f64 - rect_top,
-            ev.pressure() as f64,
-            ev.time_stamp(),
-        ));
+        push_clean(ev_sx, ev_sy, ev_p, ev_ts);
     }
     out
 }
 
 /// Synthesizes smooth, dt-safe EMA-damped pressure from velocity when hardware
-/// reports constant mouse pressure, or clean smoothed pressure for stylus input.
+/// reports constant mouse pressure, or spike-filtered EMA pressure for tablet/stylus input.
 fn resolve_brush_pressure_damped(
     raw_pressure: f64,
     dist_world: f64,
@@ -446,19 +479,31 @@ fn resolve_brush_pressure_damped(
     prev_pressure: f64,
     is_pen: bool,
 ) -> f64 {
-    if is_pen && raw_pressure > 0.01 {
+    let prev = if prev_pressure.is_finite() {
+        prev_pressure.clamp(0.15, 1.0)
+    } else {
+        0.5
+    };
+    if is_pen {
+        // Filter out noisy zero/spiking Android tablet stylus pressure glitches by holding EMA
+        if !raw_pressure.is_finite() || raw_pressure <= 0.01 || raw_pressure > 1.0 {
+            return prev;
+        }
         let target = raw_pressure.clamp(0.15, 1.0);
-        return (prev_pressure * 0.25 + target * 0.75).clamp(0.15, 1.0);
+        let damped = prev * 0.65 + target * 0.35;
+        let max_delta = 0.16;
+        return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.15, 1.0);
     }
-    if raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
+    if raw_pressure.is_finite() && raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
         let target = raw_pressure.clamp(0.15, 1.0);
-        return (prev_pressure * 0.30 + target * 0.70).clamp(0.15, 1.0);
+        let damped = prev * 0.62 + target * 0.38;
+        return (prev + (damped - prev).clamp(-0.16, 0.16)).clamp(0.15, 1.0);
     }
     // Clamp dt so coalesced event bursts (dt ~ 0ms) never cause velocity/width spikes
     let safe_dt = dt_ms.clamp(4.0, 64.0);
     let velocity = (dist_world / safe_dt).clamp(0.0, 2.8);
     let target = (0.72 - velocity * 0.22).clamp(0.28, 0.76);
-    (prev_pressure * 0.72 + target * 0.28).clamp(0.26, 0.78)
+    (prev * 0.72 + target * 0.28).clamp(0.26, 0.78)
 }
 
 #[derive(Clone, Debug)]
@@ -1391,7 +1436,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 cropping_image_id: crop_id.as_deref(),
                 binding_highlight_id: binding_hi.as_deref(),
                             is_dark: dark,
-                            on_image_loaded: None,
+                            on_image_loaded: Some(Rc::new(move || {
+                                scene_cache_sig.set_value(None);
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            })),
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
                         let is_clean_scene = sel.is_empty()
@@ -1490,6 +1538,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         if let Some(raw) = txt_val.as_string() {
                             match import_notebook_or_excalidraw_json(&raw, now_ms()) {
                                 Ok(imported) => {
+                                    history_map.update_value(|map| map.clear());
+                                    scene_cache_sig.set_value(None);
+                                    let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
                                     let _ = notebook.try_set(imported.clone());
                                     let _ = selected_ids.try_set(HashSet::new());
                                     persist_inner(&imported);
@@ -1578,6 +1629,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                     let _ = last_written_element_id.try_set(Some(id.clone()));
                     preload_whiteboard_image(&data_url, move || {
+                        scene_cache_sig.set_value(None);
                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                     });
                     let mut sel = HashSet::new();
@@ -1656,6 +1708,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             });
                             preload_whiteboard_image(&first_url, move || {
+                                scene_cache_sig.set_value(None);
                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                             });
                             let mut new_sel = HashSet::new();
@@ -1772,8 +1825,10 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let do_undo = {
         let persist = persist_notebook.clone();
+        let redraw = schedule_redraw.clone();
         move || {
             let mut did_change = false;
+            let mut preload_urls: Vec<String> = Vec::new();
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     let prev = history_map
@@ -1784,6 +1839,26 @@ pub fn WhiteboardView() -> impl IntoView {
                         })
                         .flatten();
                     if let Some(prev) = prev {
+                        for el in &prev {
+                            match &el.kind {
+                                ElementKind::Image { data_url, .. } if !data_url.is_empty() => {
+                                    preload_urls.push(data_url.clone());
+                                }
+                                ElementKind::PdfDocument {
+                                    pages,
+                                    current_page,
+                                    ..
+                                } => {
+                                    if let Some(url) = renderer::get_cached_pdf_page_url(&el.id, *current_page)
+                                        .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned())
+                                        .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                    {
+                                        preload_urls.push(url);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         page.elements = prev;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
@@ -1792,17 +1867,27 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
+                scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
+                for url in preload_urls {
+                    preload_whiteboard_image(&url, move || {
+                        scene_cache_sig.set_value(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    });
+                }
                 let _ = notebook.try_with_untracked(|nb| persist(nb));
+                redraw();
             }
         }
     };
 
     let do_redo = {
         let persist = persist_notebook.clone();
+        let redraw = schedule_redraw.clone();
         move || {
             let mut did_change = false;
+            let mut preload_urls: Vec<String> = Vec::new();
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
                     let next = history_map
@@ -1813,6 +1898,26 @@ pub fn WhiteboardView() -> impl IntoView {
                         })
                         .flatten();
                     if let Some(next) = next {
+                        for el in &next {
+                            match &el.kind {
+                                ElementKind::Image { data_url, .. } if !data_url.is_empty() => {
+                                    preload_urls.push(data_url.clone());
+                                }
+                                ElementKind::PdfDocument {
+                                    pages,
+                                    current_page,
+                                    ..
+                                } => {
+                                    if let Some(url) = renderer::get_cached_pdf_page_url(&el.id, *current_page)
+                                        .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned())
+                                        .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                    {
+                                        preload_urls.push(url);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         page.elements = next;
                         page.updated_at = now_ms();
                         nb.updated_at = page.updated_at;
@@ -1821,9 +1926,17 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
+                scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
+                for url in preload_urls {
+                    preload_whiteboard_image(&url, move || {
+                        scene_cache_sig.set_value(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    });
+                }
                 let _ = notebook.try_with_untracked(|nb| persist(nb));
+                redraw();
             }
         }
     };
@@ -3057,8 +3170,6 @@ pub fn WhiteboardView() -> impl IntoView {
             }
 
             if tool == WhiteboardTool::Eraser {
-                push();
-                *drag_rc.borrow_mut() = DragAction::Erase;
                 eraser_rc.borrow_mut().push(TrailPoint {
                     x: raw_wx,
                     y: raw_wy,
@@ -3068,40 +3179,74 @@ pub fn WhiteboardView() -> impl IntoView {
                 *last_erase_rc.borrow_mut() = Some((raw_wx, raw_wy));
                 let emode = eraser_mode.try_get_untracked().unwrap_or_default();
                 let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
-                let _ = notebook.try_update(|nb_mut| {
-                    if let Some(p) = nb_mut.active_page_mut() {
-                        match emode {
-                            EraserMode::Stroke => {
-                                if let Some(hid) = hit_test_page(p, raw_wx, raw_wy)
-                                    .filter(|e| !e.locked)
-                                    .map(|e| e.id.clone())
-                                {
-                                    p.elements.retain(|e| e.id != hid);
-                                }
-                            }
+                let mut pushed_history = false;
+                let mut did_erase = false;
+                // Check if pointerdown hits an erasable annotation before pushing history
+                let will_hit = notebook
+                    .try_with_untracked(|nb_cur| {
+                        nb_cur.active_page().is_some_and(|p| match emode {
+                            EraserMode::Stroke => hit_test_erasable_page(p, raw_wx, raw_wy).is_some(),
                             EraserMode::Point => {
                                 let r = eradius / p.camera.zoom.max(0.25);
-                                let mut next_els = Vec::with_capacity(p.elements.len());
-                                for el in p.elements.drain(..) {
-                                    if !el.locked {
-                                        if let Some(pieces) = erase_freehand_points(
-                                            &el,
+                                p.elements.iter().any(|el| {
+                                    !el.locked
+                                        && !is_eraser_protected(el)
+                                        && erase_freehand_points(
+                                            el,
                                             raw_wx,
                                             raw_wy,
                                             r,
-                                            &mut || next_uid("fh"),
-                                        ) {
-                                            next_els.extend(pieces);
-                                            continue;
-                                        }
+                                            &mut || String::new(),
+                                        )
+                                        .is_some()
+                                })
+                            }
+                        })
+                    })
+                    .unwrap_or(false);
+                if will_hit {
+                    push();
+                    pushed_history = true;
+                    let _ = notebook.try_update(|nb_mut| {
+                        if let Some(p) = nb_mut.active_page_mut() {
+                            match emode {
+                                EraserMode::Stroke => {
+                                    if let Some(hid) = hit_test_erasable_page(p, raw_wx, raw_wy)
+                                        .map(|e| e.id.clone())
+                                    {
+                                        p.elements.retain(|e| e.id != hid);
+                                        did_erase = true;
                                     }
-                                    next_els.push(el);
                                 }
-                                p.elements = next_els;
+                                EraserMode::Point => {
+                                    let r = eradius / p.camera.zoom.max(0.25);
+                                    let mut next_els = Vec::with_capacity(p.elements.len());
+                                    for el in p.elements.drain(..) {
+                                        if !el.locked && !is_eraser_protected(&el) {
+                                            if let Some(pieces) = erase_freehand_points(
+                                                &el,
+                                                raw_wx,
+                                                raw_wy,
+                                                r,
+                                                &mut || next_uid("fh"),
+                                            ) {
+                                                next_els.extend(pieces);
+                                                did_erase = true;
+                                                continue;
+                                            }
+                                        }
+                                        next_els.push(el);
+                                    }
+                                    p.elements = next_els;
+                                }
                             }
                         }
+                    });
+                    if did_erase {
+                        scene_cache_sig.set_value(None);
                     }
-                });
+                }
+                *drag_rc.borrow_mut() = DragAction::Erase { pushed_history };
                 redraw();
                 return;
             }
@@ -3262,14 +3407,16 @@ pub fn WhiteboardView() -> impl IntoView {
                     // Direct canvas header click for interactive PdfDocument prev/next page navigation
                     if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &hit.kind {
                         let (_, y1, x2, y2) = hit.bounds();
-                        let header_h = 30.0_f64.min((y2 - y1) * 0.2);
+                        let is_touch_ptr = ptype == "touch";
+                        let header_h = (if is_touch_ptr { 38.0_f64 } else { 30.0_f64 }).min((y2 - y1) * 0.25);
+                        let nav_w = if is_touch_ptr { 112.0 } else { 96.0 };
                         let total = (*total_pages).max(pages.len()).max(1);
                         if total > 1
                             && raw_wy >= y1
                             && raw_wy <= y1 + header_h
-                            && raw_wx >= x2 - 96.0
+                            && raw_wx >= x2 - nav_w
                         {
-                            let delta: isize = if raw_wx < x2 - 48.0 { -1 } else { 1 };
+                            let delta: isize = if raw_wx < x2 - nav_w * 0.5 { -1 } else { 1 };
                             let next_pg = ((*current_page as isize + delta)
                                 .clamp(0, total.saturating_sub(1) as isize))
                                 as usize;
@@ -3606,6 +3753,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let eraser_rc = eraser_trail.clone();
         let last_erase_rc = last_erase_world.clone();
         let hover_rc = hover_cursor.clone();
+        let push = push_history;
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
         let draw_hover_now = draw_hover_cursor_now.clone();
@@ -3810,16 +3958,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
                         .flatten();
                     if let Some(cam) = cam_opt {
-                        // Excalidraw/perfect-freehand continuous EMA streamlining + min world-distance
-                        // filtering: eliminates polygonal tablet/touch digitizer jitter in O(1) while
-                        // preserving zero latency and 1:1 live/committed quadratic Bézier parity.
+                        // Excalidraw/perfect-freehand continuous EMA streamlining + screen-space
+                        // distance filtering (`world_dist * camera.zoom`): eliminates choppy/jagged
+                        // tablet & mobile strokes across all zoom levels while keeping 1:1 live parity.
                         let is_touch = ptype == "touch";
-                        let (min_dist, streamline_alpha) = if is_pen {
-                            ((1.35 / cam.zoom.max(0.25)).clamp(0.45, 2.2), 0.56)
+                        let (min_screen_px, streamline_alpha) = if is_pen {
+                            (2.2_f64, 0.42_f64)
                         } else if is_touch {
-                            ((1.75 / cam.zoom.max(0.25)).clamp(0.60, 2.8), 0.48)
+                            (2.6_f64, 0.38_f64)
                         } else {
-                            ((1.25 / cam.zoom.max(0.25)).clamp(0.45, 2.2), 0.54)
+                            (2.0_f64, 0.46_f64)
                         };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
@@ -3840,15 +3988,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                     active.ema_x += (rx - active.ema_x) * streamline_alpha;
                                     active.ema_y += (ry - active.ema_y) * streamline_alpha;
                                     if let Some(last) = points.last().copied() {
-                                        let d =
+                                        let world_dist =
                                             (active.ema_x - last[0]).hypot(active.ema_y - last[1]);
-                                        if d >= min_dist {
+                                        let screen_dist = world_dist * cam.zoom.max(0.05);
+                                        if screen_dist >= min_screen_px {
                                             let dt = (sample_ts - active.last_sample_ms).max(0.0);
                                             active.last_sample_ms = sample_ts;
                                             let p_val = if use_pressure {
                                                 let next_p = resolve_brush_pressure_damped(
                                                     raw_p,
-                                                    d,
+                                                    world_dist,
                                                     dt,
                                                     active.smooth_pressure,
                                                     is_pen,
@@ -4364,7 +4513,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     });
                 }
-                DragAction::Erase => {
+                DragAction::Erase { pushed_history } => {
                     let emode = eraser_mode.try_get_untracked().unwrap_or_default();
                     let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
@@ -4393,45 +4542,89 @@ pub fn WhiteboardView() -> impl IntoView {
                         *last_erase_rc.borrow_mut() = Some(last_pt);
                     }
 
-                    notebook.update_untracked(|nb| {
-                        if let Some(p) = nb.active_page_mut() {
-                            match emode {
-                                EraserMode::Stroke => {
-                                    for &(raw_wx, raw_wy) in &sweep {
-                                        if let Some(hid) = hit_test_page(p, raw_wx, raw_wy)
-                                            .filter(|e| !e.locked)
-                                            .map(|e| e.id.clone())
-                                        {
-                                            p.elements.retain(|e| e.id != hid);
-                                        }
+                    let will_hit = if pushed_history {
+                        true
+                    } else {
+                        notebook
+                            .try_with_untracked(|nb_cur| {
+                                nb_cur.active_page().is_some_and(|p| match emode {
+                                    EraserMode::Stroke => sweep
+                                        .iter()
+                                        .any(|&(rx, ry)| hit_test_erasable_page(p, rx, ry).is_some()),
+                                    EraserMode::Point => {
+                                        let r = eradius / p.camera.zoom.max(0.25);
+                                        p.elements.iter().any(|el| {
+                                            !el.locked
+                                                && !is_eraser_protected(el)
+                                                && erase_freehand_along_sweep(
+                                                    el,
+                                                    &sweep,
+                                                    r,
+                                                    &mut || String::new(),
+                                                )
+                                                .is_some()
+                                        })
                                     }
-                                }
-                                EraserMode::Point => {
-                                    let r = eradius / p.camera.zoom.max(0.25);
-                                    let mut any_changed = false;
-                                    let mut next_els = Vec::with_capacity(p.elements.len());
-                                    for el in &p.elements {
-                                        if !el.locked {
-                                            if let Some(pieces) = erase_freehand_along_sweep(
-                                                el,
-                                                &sweep,
-                                                r,
-                                                &mut || next_uid("fh"),
-                                            ) {
+                                })
+                            })
+                            .unwrap_or(false)
+                    };
+
+                    if will_hit && !pushed_history {
+                        push();
+                        if let DragAction::Erase {
+                            pushed_history: ref mut ph,
+                        } = *drag_rc.borrow_mut()
+                        {
+                            *ph = true;
+                        }
+                    }
+
+                    if will_hit {
+                        let mut any_changed = false;
+                        notebook.update_untracked(|nb| {
+                            if let Some(p) = nb.active_page_mut() {
+                                match emode {
+                                    EraserMode::Stroke => {
+                                        for &(raw_wx, raw_wy) in &sweep {
+                                            if let Some(hid) =
+                                                hit_test_erasable_page(p, raw_wx, raw_wy)
+                                                    .map(|e| e.id.clone())
+                                            {
+                                                p.elements.retain(|e| e.id != hid);
                                                 any_changed = true;
-                                                next_els.extend(pieces);
-                                                continue;
                                             }
                                         }
-                                        next_els.push(el.clone());
                                     }
-                                    if any_changed {
-                                        p.elements = next_els;
+                                    EraserMode::Point => {
+                                        let r = eradius / p.camera.zoom.max(0.25);
+                                        let mut next_els = Vec::with_capacity(p.elements.len());
+                                        for el in &p.elements {
+                                            if !el.locked && !is_eraser_protected(el) {
+                                                if let Some(pieces) = erase_freehand_along_sweep(
+                                                    el,
+                                                    &sweep,
+                                                    r,
+                                                    &mut || next_uid("fh"),
+                                                ) {
+                                                    any_changed = true;
+                                                    next_els.extend(pieces);
+                                                    continue;
+                                                }
+                                            }
+                                            next_els.push(el.clone());
+                                        }
+                                        if any_changed {
+                                            p.elements = next_els;
+                                        }
                                     }
                                 }
                             }
+                        });
+                        if any_changed {
+                            scene_cache_sig.set_value(None);
                         }
-                    });
+                    }
                     redraw();
                 }
                 DragAction::None => {}
@@ -4824,8 +5017,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 DragAction::EditLinearPoint { .. }
                 | DragAction::Resize { .. }
-                | DragAction::Rotate { .. }
-                | DragAction::Erase => {
+                | DragAction::Rotate { .. } => {
                     let mut did_update = false;
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
@@ -4836,6 +5028,21 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                     if did_update {
                         let _ = notebook.try_with_untracked(|nb| persist(nb));
+                    }
+                }
+                DragAction::Erase { pushed_history } => {
+                    if pushed_history {
+                        let mut did_update = false;
+                        let _ = notebook.try_update(|nb| {
+                            if let Some(p) = nb.active_page_mut() {
+                                p.updated_at = now_ms();
+                                nb.updated_at = p.updated_at;
+                                did_update = true;
+                            }
+                        });
+                        if did_update {
+                            let _ = notebook.try_with_untracked(|nb| persist(nb));
+                        }
                     }
                 }
                 DragAction::Lasso {

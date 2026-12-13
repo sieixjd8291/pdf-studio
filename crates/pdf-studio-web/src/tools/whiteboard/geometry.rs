@@ -454,6 +454,48 @@ pub fn reset_image_crop(el: &mut WhiteboardElement) {
     el.height = full_h;
 }
 
+/// Returns `true` for external media/document elements (`Image`, `PdfDocument`, `FileCard`)
+/// that must never be targeted, dimmed, or erased by dragging the Eraser tool.
+pub fn is_eraser_protected(el: &WhiteboardElement) -> bool {
+    matches!(
+        el.kind,
+        ElementKind::Image { .. }
+            | ElementKind::PdfDocument { .. }
+            | ElementKind::FileCard { .. }
+    )
+}
+
+pub fn hit_test_erasable_page<'a>(
+    page: &'a WhiteboardPage,
+    wx: f64,
+    wy: f64,
+) -> Option<&'a WhiteboardElement> {
+    let zoom = page.camera.zoom;
+    let pad = (14.0 / zoom.max(0.2)).max(14.0);
+    let mut best: Option<(i64, usize, &'a WhiteboardElement)> = None;
+    for (idx, el) in page.elements.iter().enumerate() {
+        if el.locked || is_eraser_protected(el) {
+            continue;
+        }
+        if let Some((best_z, best_idx, _)) = best {
+            if el.z_index < best_z || (el.z_index == best_z && idx < best_idx) {
+                continue;
+            }
+        }
+        if el.angle.abs() <= 1e-4 {
+            let (x1, y1, x2, y2) = el.bounds();
+            let extra = pad + el.style.stroke_width * 0.5;
+            if wx < x1 - extra || wx > x2 + extra || wy < y1 - extra || wy > y2 + extra {
+                continue;
+            }
+        }
+        if hit_test_element(el, wx, wy, zoom) {
+            best = Some((el.z_index, idx, el));
+        }
+    }
+    best.map(|(_, _, el)| el)
+}
+
 pub fn hit_test_page<'a>(
     page: &'a WhiteboardPage,
     wx: f64,
@@ -541,7 +583,7 @@ pub fn hit_test_handle(
     let cx = (x1 + x2) * 0.5;
     let cy = (y1 + y2) * 0.5;
     let (lx, ly) = unrotate_point(wx, wy, cx, cy, angle);
-    let r = 10.0 / zoom.max(0.2);
+    let r = 13.0 / zoom.max(0.2);
     for (handle, hx, hy) in handle_positions(bounds, zoom) {
         if (lx - hx).abs() <= r && (ly - hy).abs() <= r {
             return Some(handle);
@@ -1658,7 +1700,7 @@ pub fn erase_freehand_along_sweep<F>(
 where
     F: FnMut() -> String,
 {
-    if sweep_pts.is_empty() {
+    if sweep_pts.is_empty() || is_eraser_protected(el) {
         return None;
     }
     let ElementKind::Freehand { points, pressures } = &el.kind else {
