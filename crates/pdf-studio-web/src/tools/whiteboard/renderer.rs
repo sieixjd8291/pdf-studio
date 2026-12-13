@@ -13,6 +13,7 @@ use pdf_studio_core::whiteboard::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
@@ -55,6 +56,7 @@ fn freehand_cache_hash(
 
 thread_local! {
     static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
+    static IMAGE_LOAD_PENDING: RefCell<HashSet<(u64, usize)>> = RefCell::new(HashSet::new());
     static LIVE_PDF_HANDLES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
     static PDF_PAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
     static PDF_PAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(String, usize)>> =
@@ -259,21 +261,64 @@ fn image_cache_key(data_url: &str) -> (u64, usize) {
     (h, len)
 }
 
-fn get_or_load_cached_image(data_url: &str) -> Option<HtmlImageElement> {
+fn attach_image_load_listener(
+    img: &HtmlImageElement,
+    key: (u64, usize),
+    on_loaded: &Rc<dyn Fn()>,
+) {
+    let should_attach = IMAGE_LOAD_PENDING.with(|p| p.borrow_mut().insert(key));
+    if !should_attach {
+        return;
+    }
+    let cb_ref = Rc::clone(on_loaded);
+    let onload = Closure::once(move || {
+        IMAGE_LOAD_PENDING.with(|p| {
+            p.borrow_mut().remove(&key);
+        });
+        cb_ref();
+    });
+    let _ = img.add_event_listener_with_callback("load", onload.as_ref().unchecked_ref());
+    onload.forget();
+
+    let onerror = Closure::once(move || {
+        IMAGE_LOAD_PENDING.with(|p| {
+            p.borrow_mut().remove(&key);
+        });
+    });
+    let _ = img.add_event_listener_with_callback("error", onerror.as_ref().unchecked_ref());
+    onerror.forget();
+}
+
+fn get_or_load_cached_image_with_cb(
+    data_url: &str,
+    on_loaded: Option<&Rc<dyn Fn()>>,
+) -> Option<HtmlImageElement> {
+    if data_url.is_empty() {
+        return None;
+    }
     let key = image_cache_key(data_url);
+    let existing = IMAGE_CACHE.with(|cache| cache.borrow().get(&key).cloned());
+    if let Some(img) = existing {
+        if !(img.complete() && img.natural_width() > 0) {
+            if let Some(cb) = on_loaded {
+                attach_image_load_listener(&img, key, cb);
+            }
+        }
+        return Some(img);
+    }
+    let img = HtmlImageElement::new().ok()?;
+    if let Some(cb) = on_loaded {
+        attach_image_load_listener(&img, key, cb);
+    }
+    img.set_src(data_url);
     IMAGE_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        if let Some(img) = map.get(&key) {
-            return Some(img.clone());
-        }
-        if let Ok(img) = HtmlImageElement::new() {
-            img.set_src(data_url);
-            map.insert(key, img.clone());
-            Some(img)
-        } else {
-            None
-        }
-    })
+        cache.borrow_mut().insert(key, img.clone());
+    });
+    Some(img)
+}
+
+fn get_or_load_cached_image(data_url: &str) -> Option<HtmlImageElement> {
+    get_or_load_cached_image_with_cb(data_url, None)
 }
 
 struct Rng(u32);
@@ -344,7 +389,7 @@ pub struct RenderOverlay<'a> {
     pub cropping_image_id: Option<&'a str>,
     pub binding_highlight_id: Option<&'a str>,
     pub is_dark: bool,
-    pub on_image_loaded: Option<Box<dyn Fn() + 'static>>,
+    pub on_image_loaded: Option<Rc<dyn Fn()>>,
 }
 
 pub fn render_page_to_canvas(
@@ -442,7 +487,7 @@ pub fn render_page_to_canvas(
             &ctx,
             el,
             overlay.is_dark,
-            overlay.on_image_loaded.as_deref(),
+            overlay.on_image_loaded.as_ref(),
             is_editing,
         );
     }
@@ -1541,7 +1586,7 @@ fn draw_element(
     ctx: &CanvasRenderingContext2d,
     el: &WhiteboardElement,
     is_dark: bool,
-    on_image_loaded: Option<&(dyn Fn() + 'static)>,
+    on_image_loaded: Option<&Rc<dyn Fn()>>,
     hide_text: bool,
 ) {
     ctx.save();
@@ -1910,8 +1955,7 @@ fn draw_element(
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(1.0);
             let h = (y2 - y1).max(1.0);
-            let _ = on_image_loaded;
-            if let Some(img) = get_or_load_cached_image(data_url) {
+            if let Some(img) = get_or_load_cached_image_with_cb(data_url, on_image_loaded) {
                 if img.complete() && img.natural_width() > 0 {
                     if let Some(c) = crop {
                         let nw = img.natural_width() as f64;
@@ -2000,7 +2044,7 @@ fn draw_element(
                 }
             });
             if let Some(url) = active_url {
-                if let Some(img) = get_or_load_cached_image(&url) {
+                if let Some(img) = get_or_load_cached_image_with_cb(&url, on_image_loaded) {
                     if img.complete() && img.natural_width() > 0 {
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, x1, body_y, w, body_h,
@@ -2143,23 +2187,28 @@ fn draw_element(
 
 /// Preloads a data URL image into the thread-local cache and invokes `on_ready` when decoded.
 pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
+    if data_url.is_empty() {
+        return;
+    }
     let key = image_cache_key(data_url);
-    let already_ready = IMAGE_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .get(&key)
-            .map(|img| img.complete() && img.natural_width() > 0)
-            .unwrap_or(false)
-    });
-    if already_ready {
-        on_ready();
+    let existing = IMAGE_CACHE.with(|cache| cache.borrow().get(&key).cloned());
+    if let Some(img) = existing {
+        if img.complete() && img.natural_width() > 0 {
+            on_ready();
+            return;
+        }
+        let cb = Closure::once(move || {
+            on_ready();
+        });
+        let _ = img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
+        cb.forget();
         return;
     }
     if let Ok(img) = HtmlImageElement::new() {
-        let cb = Closure::<dyn FnMut()>::new(move || {
+        let cb = Closure::once(move || {
             on_ready();
         });
-        img.set_onload(Some(cb.as_ref().unchecked_ref()));
+        let _ = img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
         cb.forget();
         img.set_src(data_url);
         IMAGE_CACHE.with(|cache| {
@@ -2255,8 +2304,8 @@ fn build_pressure_ribbon_local(
             let mut cur_nx = -uy;
             let mut cur_ny = ux;
             if i > 0 {
-                let bx = prev_nx * 0.30 + cur_nx * 0.70;
-                let by = prev_ny * 0.30 + cur_ny * 0.70;
+                let bx = prev_nx * 0.42 + cur_nx * 0.58;
+                let by = prev_ny * 0.42 + cur_ny * 0.58;
                 let blen = bx.hypot(by);
                 if blen > 1e-4 {
                     cur_nx = bx / blen;
@@ -2293,7 +2342,7 @@ fn build_pressure_ribbon_local(
         let r = if i == 0 {
             target_r
         } else {
-            prev_r * 0.55 + target_r * 0.45
+            prev_r * 0.65 + target_r * 0.35
         };
         prev_r = r;
 

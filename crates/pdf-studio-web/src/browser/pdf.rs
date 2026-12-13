@@ -339,6 +339,85 @@ pub(in crate::pdf_interop) async fn extract_text(handle: u32, page_number: u32, 
     .map_err(message)
 }
 
+fn is_mobile_or_touch_device() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let touch_points = get(win.navigator().as_ref(), "maxTouchPoints")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let narrow = win
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .is_some_and(|w| w <= 1024.0);
+    touch_points > 0.0 && narrow
+}
+
+/// Bounds PDF.js viewport dimensions safely within mobile/tablet browser canvas memory limits
+/// (avoiding iOS Safari / Android Chrome blank-canvas / OOM failures) while preserving crispness.
+fn bounded_viewport(page: &JsValue, scale: f64, max_edge: u32) -> JsResult<JsValue> {
+    let mut eff_scale = scale.max(0.25);
+    let mut vp = viewport(page, eff_scale)?;
+    let w = number(&vp, "width")?.max(1.0);
+    let h = number(&vp, "height")?.max(1.0);
+    let edge = w.max(h);
+    if max_edge > 0 && edge > f64::from(max_edge) {
+        eff_scale *= f64::from(max_edge) / edge;
+        vp = viewport(page, eff_scale)?;
+    }
+    let w2 = number(&vp, "width")?.max(1.0);
+    let h2 = number(&vp, "height")?.max(1.0);
+    let max_area: f64 = if is_mobile_or_touch_device() {
+        2_400_000.0
+    } else {
+        6_500_000.0
+    };
+    let area = w2 * h2;
+    if area > max_area {
+        eff_scale *= (max_area / area).sqrt();
+        vp = viewport(page, eff_scale)?;
+    }
+    Ok(vp)
+}
+
+async fn canvas_to_encoded_bytes(
+    canvas: &HtmlCanvasElement,
+    mime: &str,
+    quality: Option<f64>,
+) -> JsResult<Vec<u8>> {
+    let blob_res = async {
+        let promise = Promise::new(&mut |resolve, reject| {
+            let res = if let Some(q) = quality {
+                canvas.to_blob_with_type_and_encoder_options(&resolve, mime, &JsValue::from_f64(q))
+            } else {
+                canvas.to_blob_with_type(&resolve, mime)
+            };
+            if let Err(error) = res {
+                let _ = reject.call1(&JsValue::UNDEFINED, &error);
+            }
+        });
+        let val = JsFuture::from(promise).await?;
+        let blob = val.dyn_into::<Blob>()?;
+        let data = JsFuture::from(blob.array_buffer()).await?;
+        Ok::<Vec<u8>, JsValue>(Uint8Array::new(&data).to_vec())
+    }
+    .await;
+    if let Ok(bytes) = blob_res {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    // Fallback for mobile Safari / Android WebView when `toBlob` returns null under memory pressure
+    let data_url = if let Some(q) = quality {
+        canvas.to_data_url_with_type_and_encoder_options(mime, &JsValue::from_f64(q))?
+    } else {
+        canvas.to_data_url_with_type(mime)?
+    };
+    crate::pdf_interop::decode_data_url_bytes(&data_url).map_err(|e| JsValue::from_str(&e))
+}
+
 async fn render(page: &JsValue, vp: &JsValue) -> JsResult<ScratchCanvas> {
     let canvas = ScratchCanvas::new((number(vp, "width")? as u32).max(1), (number(vp, "height")? as u32).max(1))?;
     let ctx = canvas_context(&canvas.0, "alpha", false)?;
@@ -362,7 +441,7 @@ pub(in crate::pdf_interop) async fn render_to_canvas(handle: u32, page_number: u
         let page = page(&document(handle)?, page_number).await?;
         let res = async {
             let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio()).min(2.0);
-            let vp = viewport(&page, scale * dpr)?;
+            let vp = bounded_viewport(&page, scale * dpr, 0)?;
             let w = (number(&vp, "width")? as u32).max(1);
             let h = (number(&vp, "height")? as u32).max(1);
             canvas.set_width(w);
@@ -408,21 +487,11 @@ pub(in crate::pdf_interop) async fn render_jpeg(handle: u32, page_number: u32, s
     let bytes = async {
         let page = page(&document(handle)?, page_number).await?;
         let result = async {
-            let mut vp = viewport(&page, scale)?;
-            let edge = number(&vp, "width")?.max(number(&vp, "height")?);
-            if max_edge > 0 && edge > f64::from(max_edge) {
-                vp = viewport(&page, scale * f64::from(max_edge) / edge)?;
-            }
+            let vp = bounded_viewport(&page, scale, max_edge)?;
             let canvas = render(&page, &vp).await?;
-            let promise = Promise::new(&mut |resolve, reject| {
-                if let Err(error) = canvas.0.to_blob_with_type_and_encoder_options(&resolve, "image/jpeg", &JsValue::from_f64(quality)) {
-                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
-                }
-            });
-            let blob = JsFuture::from(promise).await?.dyn_into::<Blob>()?;
+            let bytes = canvas_to_encoded_bytes(&canvas.0, "image/jpeg", Some(quality)).await?;
             drop(canvas);
-            let data = JsFuture::from(blob.array_buffer()).await?;
-            Ok(Uint8Array::new(&data).to_vec())
+            Ok(bytes)
         }
         .await;
         cleanup_page(&page);
@@ -454,21 +523,11 @@ pub(in crate::pdf_interop) async fn render_png(
     let bytes = async {
         let page = page(&document(handle)?, page_number).await?;
         let result = async {
-            let mut vp = viewport(&page, scale)?;
-            let edge = number(&vp, "width")?.max(number(&vp, "height")?);
-            if max_edge > 0 && edge > f64::from(max_edge) {
-                vp = viewport(&page, scale * f64::from(max_edge) / edge)?;
-            }
+            let vp = bounded_viewport(&page, scale, max_edge)?;
             let canvas = render(&page, &vp).await?;
-            let promise = Promise::new(&mut |resolve, reject| {
-                if let Err(error) = canvas.0.to_blob_with_type(&resolve, "image/png") {
-                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
-                }
-            });
-            let blob = JsFuture::from(promise).await?.dyn_into::<Blob>()?;
+            let bytes = canvas_to_encoded_bytes(&canvas.0, "image/png", None).await?;
             drop(canvas);
-            let data = JsFuture::from(blob.array_buffer()).await?;
-            Ok(Uint8Array::new(&data).to_vec())
+            Ok(bytes)
         }
         .await;
         cleanup_page(&page);
