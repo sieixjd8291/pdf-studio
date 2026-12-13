@@ -23,11 +23,13 @@ use export::{
 use geometry::{
     apply_resize_to_element, apply_resize_to_group, center_camera_on_element, elements_in_lasso,
     elements_in_marquee, erase_freehand_along_sweep, erase_freehand_points,
-    find_arrow_endpoint_for_element, find_bindable_target, fit_camera_to_bounds,
+    find_arrow_endpoint_for_element, find_bindable_target, find_scribble_erase_targets,
+    fit_camera_to_bounds,
     fit_camera_to_page, frame_contained_element_ids, group_should_lock_aspect,
     reset_camera_to_last_stroke,
     has_visible_elements_in_viewport, hit_test_erasable_page, hit_test_handle,
-    hit_test_linear_handle, hit_test_page, is_eraser_protected, is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
+    hit_test_linear_handle, hit_test_page, is_eraser_protected, is_scribble_erase_gesture,
+    is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
     rotated_aabb, screen_to_world, selection_bounds, snap_coord, try_recognize_drawn_shape,
     update_bound_arrows, world_to_screen, wrap_text_lines, LinearHandle, ResizeHandle,
     SnapBindingCandidate,
@@ -5236,7 +5238,66 @@ pub fn WhiteboardView() -> impl IntoView {
                         let ts = now_ms();
                         el.updated_at = ts;
 
-                        if !was_converted {
+                        // OneNote-style "Scribble to erase" with 2-step HistoryStack commit:
+                        // State 0 (already pushed above) = original drawings without scribble
+                        // State 1 (pushed below) = original drawings + scribble stroke
+                        // State 2 (current) = overlapped drawn elements & scribble removed
+                        // => 1st Undo restores scribble + erased drawings; 2nd Undo removes scribble.
+                        let scribble_targets: HashSet<String> = if !is_cancel
+                            && !was_converted
+                            && scribble_to_erase.try_get_untracked().unwrap_or(true)
+                        {
+                            let is_scribble = match &el.kind {
+                                ElementKind::Freehand { points, .. } => {
+                                    is_scribble_erase_gesture(points)
+                                }
+                                _ => false,
+                            };
+                            if is_scribble {
+                                notebook
+                                    .try_with_untracked(|nb| {
+                                        nb.active_page()
+                                            .map(|p| find_scribble_erase_targets(p, &el))
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                HashSet::new()
+                            }
+                        } else {
+                            HashSet::new()
+                        };
+
+                        if !scribble_targets.is_empty() {
+                            let scribble_id = el.id.clone();
+                            notebook.update_untracked(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    p.elements.push(el);
+                                    p.updated_at = ts;
+                                    nb.updated_at = ts;
+                                }
+                            });
+                            // Step 2 snapshot: State 1 (original drawings + scribble stroke)
+                            push();
+                            notebook.update_untracked(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    p.elements.retain(|e| {
+                                        e.id != scribble_id && !scribble_targets.contains(&e.id)
+                                    });
+                                    p.updated_at = ts;
+                                    nb.updated_at = ts;
+                                }
+                            });
+                            let _ = selected_ids.try_update(|sel| {
+                                sel.retain(|id| !scribble_targets.contains(id));
+                            });
+                            scene_cache_sig.set_value(None);
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
+                            let _ = notebook.try_with_untracked(|nb| persist(nb));
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        } else if !was_converted {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
                             // the main canvas and the valid scene_cache bitmap BEFORE clearing
                             // the overlay so pointerup never flickers or triggers a full redraw.
@@ -8175,6 +8236,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                             >
                                                 <Icon kind=IconKind::Shapes size=14 />
                                                 <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if scribble_to_erase.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = scribble_to_erase.try_update(|v| *v = !*v);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Eraser size=14 />
+                                                <span>{move || if scribble_to_erase.get() { "Scribble to erase: On" } else { "Scribble to erase: Off" }}</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />

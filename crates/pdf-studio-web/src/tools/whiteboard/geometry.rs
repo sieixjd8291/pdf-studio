@@ -1887,3 +1887,142 @@ where
 {
     erase_freehand_along_sweep(el, &[(cx, cy)], radius, next_id)
 }
+
+/// Strictly limits scribble-to-erase targets to drawn vector/freehand elements
+/// (never erasing Image, PdfDocument, FileCard, Text, StickyNote, or Frame).
+pub fn is_scribble_erasable_element(el: &WhiteboardElement) -> bool {
+    matches!(
+        el.kind,
+        ElementKind::Freehand { .. }
+            | ElementKind::Rectangle
+            | ElementKind::Diamond
+            | ElementKind::Ellipse
+            | ElementKind::Line { .. }
+            | ElementKind::Arrow { .. }
+    )
+}
+
+/// Detects a deliberate OneNote-style back-and-forth scratch/scribble gesture.
+/// Thresholds reject normal strokes, loops, and cursive handwriting while reliably
+/// catching tight repeated zig-zag passes over a drawing.
+pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
+    if points.len() < 14 {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut path_len = 0.0;
+    for i in 0..points.len() {
+        let p = points[i];
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+        if i > 0 {
+            let prev = points[i - 1];
+            path_len += (p[0] - prev[0]).hypot(p[1] - prev[1]);
+        }
+    }
+    let bw = (max_x - min_x).max(0.0);
+    let bh = (max_y - min_y).max(0.0);
+    let diag = bw.hypot(bh);
+    if path_len < 90.0 || bw.max(bh) < 18.0 || diag < 22.0 {
+        return false;
+    }
+    // Tight self-overlap density: straight strokes ~1.0, cursive words < 2.6, scratches >= 3.2
+    if path_len / diag < 3.2 {
+        return false;
+    }
+    // Reject progressive horizontal writing (start-to-end stays compact relative to total ink)
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let end_dist = (last[0] - first[0]).hypot(last[1] - first[1]);
+    if end_dist > path_len * 0.38 {
+        return false;
+    }
+    // Count sharp back-and-forth direction reversals over >= 6px resampled steps
+    let mut anchor = first;
+    let mut prev_dir: Option<(f64, f64)> = None;
+    let mut reversals = 0usize;
+    for p in points.iter().skip(1) {
+        let dx = p[0] - anchor[0];
+        let dy = p[1] - anchor[1];
+        let len = dx.hypot(dy);
+        if len < 6.0 {
+            continue;
+        }
+        let dir = (dx / len, dy / len);
+        if let Some((px, py)) = prev_dir {
+            let dot = px * dir.0 + py * dir.1;
+            if dot < -0.45 {
+                reversals += 1;
+                prev_dir = Some(dir);
+            } else if dot > 0.3 {
+                // Smoothly track current pass direction without resetting on minor wobble
+                prev_dir = Some(dir);
+            }
+        } else {
+            prev_dir = Some(dir);
+        }
+        anchor = *p;
+    }
+    reversals >= 4
+}
+
+/// Finds all unlocked drawn elements on `page` intersected by the scribble stroke.
+pub fn find_scribble_erase_targets(
+    page: &WhiteboardPage,
+    scribble: &WhiteboardElement,
+) -> HashSet<String> {
+    let mut targets = HashSet::new();
+    let ElementKind::Freehand { points, .. } = &scribble.kind else {
+        return targets;
+    };
+    if points.len() < 2 {
+        return targets;
+    }
+    let pad = (scribble.style.stroke_width * 0.5).max(8.0);
+    let (sx1, sy1, sx2, sy2) = rotated_aabb(scribble);
+    let ex1 = sx1 - pad;
+    let ey1 = sy1 - pad;
+    let ex2 = sx2 + pad;
+    let ey2 = sy2 + pad;
+
+    // Build compact world-space sample points along the scribble polyline (~6px spacing)
+    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        let wx = scribble.x + points[i][0];
+        let wy = scribble.y + points[i][1];
+        if i == 0 {
+            samples.push((wx, wy));
+            continue;
+        }
+        let px = scribble.x + points[i - 1][0];
+        let py = scribble.y + points[i - 1][1];
+        let seg = (wx - px).hypot(wy - py);
+        let steps = (seg / 6.0).ceil().max(1.0) as usize;
+        for s in 1..=steps {
+            let t = s as f64 / steps as f64;
+            samples.push((px + (wx - px) * t, py + (wy - py) * t));
+        }
+    }
+
+    for el in &page.elements {
+        if el.id == scribble.id || el.locked || !is_scribble_erasable_element(el) {
+            continue;
+        }
+        let (tx1, ty1, tx2, ty2) = rotated_aabb(el);
+        if tx2 < ex1 || tx1 > ex2 || ty2 < ey1 || ty1 > ey2 {
+            continue;
+        }
+        if samples
+            .iter()
+            .any(|&(wx, wy)| hit_test_element(el, wx, wy, 1.0))
+        {
+            targets.insert(el.id.clone());
+        }
+    }
+    targets
+}
