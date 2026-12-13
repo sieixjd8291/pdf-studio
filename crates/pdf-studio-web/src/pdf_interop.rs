@@ -130,6 +130,15 @@ pub async fn render_pdf_page_jpeg_bytes_capped(
     browser::pdf::render_jpeg(handle, page_number, scale, max_edge, quality).await
 }
 
+pub async fn render_pdf_page_png_bytes_capped(
+    handle: u32,
+    page_number: u32,
+    scale: f64,
+    max_edge: u32,
+) -> Result<Vec<u8>, String> {
+    browser::pdf::render_png(handle, page_number, scale, max_edge).await
+}
+
 pub(crate) async fn render_pdf_page_for_import(
     handle: u32,
     page_number: u32,
