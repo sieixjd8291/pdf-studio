@@ -416,7 +416,7 @@ fn extract_coalesced_samples(
     let ev_ts = ev.time_stamp();
 
     let mut out: Vec<(f64, f64, f64, f64)> = Vec::new();
-    let mut push_clean = |sx: f64, sy: f64, p: f64, ts: f64| {
+    let push_clean = |out: &mut Vec<(f64, f64, f64, f64)>, sx: f64, sy: f64, p: f64, ts: f64| {
         if !sx.is_finite() || !sy.is_finite() {
             return;
         }
@@ -453,6 +453,7 @@ fn extract_coalesced_samples(
                                 continue;
                             }
                             push_clean(
+                                &mut out,
                                 cx - rect_left,
                                 cy - rect_top,
                                 pe.pressure() as f64,
@@ -465,7 +466,7 @@ fn extract_coalesced_samples(
         }
     }
     if out.is_empty() {
-        push_clean(ev_sx, ev_sy, ev_p, ev_ts);
+        push_clean(&mut out, ev_sx, ev_sy, ev_p, ev_ts);
     }
     out
 }
