@@ -1749,7 +1749,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             })),
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                        let is_clean_scene = sel.is_empty()
+                        let is_clean_scene = !is_panning
+                            && wheel_sync_timer.get_value().is_none()
+                            && sel.is_empty()
                             && marquee.is_none()
                             && lasso_snap.is_none()
                             && laser_snap.is_empty()
@@ -4259,18 +4261,39 @@ pub fn WhiteboardView() -> impl IntoView {
                     clear_overlay_canvas(&ov);
                 }
                 let _ = is_panning_ui.try_set(true);
-                let _ = notebook.try_with_untracked(|nb| {
-                    if let Some(p) = nb.active_page() {
-                        *drag_rc.borrow_mut() = DragAction::Pan {
-                            start_sx: sx,
-                            start_sy: sy,
-                            orig_cx: p.camera.x,
-                            orig_cy: p.camera.y,
-                            is_right_button: false,
-                            moved: true,
-                        };
+                let pan_info = notebook
+                    .try_with_untracked(|nb| {
+                        let p = nb.active_page()?;
+                        Some((p.id.clone(), p.camera.x, p.camera.y, p.camera.zoom))
+                    })
+                    .flatten();
+                if let Some((page_id, cam_x, cam_y, cam_zoom)) = pan_info {
+                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                    let want_sig = (
+                        page_id,
+                        (cam_x * 100.0).round() as i64,
+                        (cam_y * 100.0).round() as i64,
+                        (cam_zoom * 1000.0).round() as i64,
+                        canvas.width(),
+                        canvas.height(),
+                        dark,
+                    );
+                    if scene_cache_sig.get_value().as_ref() != Some(&want_sig) {
+                        pan_cache_canvas.update_value(|cache| {
+                            snapshot_canvas_to_cache(&canvas, cache);
+                        });
+                        scene_cache_sig.set_value(Some(want_sig));
                     }
-                });
+                    pan_cache_origin.set_value(Some((cam_x, cam_y)));
+                    *drag_rc.borrow_mut() = DragAction::Pan {
+                        start_sx: sx,
+                        start_sy: sy,
+                        orig_cx: cam_x,
+                        orig_cy: cam_y,
+                        is_right_button: false,
+                        moved: true,
+                    };
+                }
             }
 
             let action = drag_rc.borrow().clone();
