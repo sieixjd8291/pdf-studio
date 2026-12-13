@@ -627,8 +627,7 @@ pub fn render_page_to_canvas(
 }
 
 /// Snapshots the current main canvas bitmap into a reusable offscreen `<canvas>`
-/// so active freehand drawing can blit existing elements in O(1) via `drawImage`.
-#[allow(dead_code)]
+/// so active panning can blit the scene in O(1) via `drawImage`.
 pub fn snapshot_canvas_to_cache(
     src: &HtmlCanvasElement,
     cache: &mut Option<HtmlCanvasElement>,
@@ -666,6 +665,49 @@ pub fn snapshot_canvas_to_cache(
             let _ = ctx.draw_image_with_html_canvas_element(src, 0.0, 0.0);
         }
     }
+}
+
+/// Ultra-fast O(1) GPU-blitted pan frame: shifts the cached scene bitmap by `(dx_css, dy_css)`
+/// with zero per-frame allocations, sorting, or element tessellation.
+pub fn render_pan_preview_from_cache(
+    canvas: &HtmlCanvasElement,
+    cache: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    dx_css: f64,
+    dy_css: f64,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    is_dark: bool,
+) -> bool {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if cache.width() != target_w || cache.height() != target_h {
+        return false;
+    }
+    let Ok(Some(raw_ctx)) = canvas.get_context("2d") else {
+        return false;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return false;
+    };
+    let bg = match (page.background_color.as_deref(), is_dark) {
+        (Some(c), false) if !c.is_empty() => c,
+        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+        (Some("#f5faff"), true) => "#0a1018",
+        (Some("#fffce8"), true) => "#14120a",
+        (Some("#fdf8f6"), true) => "#140d0d",
+        (Some(c), true) if !c.is_empty() => c,
+        (_, true) => "#000000",
+        (_, false) => "#ffffff",
+    };
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.set_fill_style_str(bg);
+    ctx.fill_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    let ox = (dx_css * dpr).round();
+    let oy = (dy_css * dpr).round();
+    let _ = ctx.draw_image_with_html_canvas_element(cache, ox, oy);
+    true
 }
 
 /// Fast-path O(1) frame renderer for active freehand strokes: blits the cached
@@ -789,6 +831,114 @@ pub fn render_active_stroke_to_overlay(
     if let Some(cur) = brush_cursor {
         draw_brush_cursor(&ctx, cur, is_dark);
     }
+}
+
+/// Low-latency incremental live freehand segment renderer for the transparent overlay `<canvas>`.
+/// Draws ONLY newly appended point segments (from `prev_count` to `points.len()`) directly onto
+/// the overlay without clearing or re-tessellating from index 0. Falls back to full overlay redraw
+/// for translucent, dashed/dotted, or variable-pressure strokes so live preview stays 1:1 with
+/// the committed stroke. Returns the new drawn point count.
+pub fn render_active_stroke_incremental(
+    overlay_canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    active_el: &WhiteboardElement,
+    prev_count: usize,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) -> usize {
+    let ElementKind::Freehand { points, .. } = &active_el.kind else {
+        render_active_stroke_to_overlay(
+            overlay_canvas,
+            page,
+            active_el,
+            css_w,
+            css_h,
+            dpr,
+            brush_cursor,
+            is_dark,
+        );
+        return 0;
+    };
+    let n = points.len();
+    let can_incremental = !active_el.style.simulate_pressure
+        && matches!(active_el.style.stroke_style, StrokeStyle::Solid)
+        && active_el.style.opacity >= 0.99
+        && active_el.angle.abs() <= 1e-5;
+
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    let resized = overlay_canvas.width() != target_w || overlay_canvas.height() != target_h;
+
+    if !can_incremental || resized || prev_count == 0 || prev_count > n {
+        render_active_stroke_to_overlay(
+            overlay_canvas,
+            page,
+            active_el,
+            css_w,
+            css_h,
+            dpr,
+            if can_incremental { None } else { brush_cursor },
+            is_dark,
+        );
+        return n;
+    }
+
+    if n <= prev_count {
+        return n;
+    }
+
+    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
+        return n;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return n;
+    };
+
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.save();
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+
+    let stroke = resolve_theme_stroke(&active_el.style.stroke_color, is_dark);
+    let base_w = active_el.style.stroke_width.max(1.0);
+    ctx.set_stroke_style_str(&stroke);
+    ctx.set_line_width(base_w);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+    set_stroke_dash(&ctx, StrokeStyle::Solid, base_w);
+
+    ctx.begin_path();
+    let start_i = prev_count.max(1);
+    for i in start_i..n {
+        if i == 1 {
+            let p0 = points[0];
+            let p1 = points[1];
+            let mid_x = active_el.x + (p0[0] + p1[0]) * 0.5;
+            let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
+            ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
+            ctx.line_to(mid_x, mid_y);
+        } else {
+            let p_prev2 = points[i - 2];
+            let p_prev1 = points[i - 1];
+            let p_cur = points[i];
+            let m0x = active_el.x + (p_prev2[0] + p_prev1[0]) * 0.5;
+            let m0y = active_el.y + (p_prev2[1] + p_prev1[1]) * 0.5;
+            let cx_p = active_el.x + p_prev1[0];
+            let cy_p = active_el.y + p_prev1[1];
+            let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
+            let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
+            ctx.move_to(m0x, m0y);
+            ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
+        }
+    }
+    ctx.stroke();
+    ctx.restore();
+    n
 }
 
 /// Renders ONLY the hover brush/eraser/laser cursor onto the dedicated transparent
@@ -1150,6 +1300,27 @@ pub fn render_minimap(
         }
     }
     (min_x - ox / scale.max(1e-6), min_y - oy / scale.max(1e-6), scale)
+}
+
+/// Returns the minimap-space `(x, y, width, height)` of the purplish viewport rectangle
+/// matching `render_minimap`'s transform `(origin_x, origin_y, scale)`.
+pub fn minimap_viewport_rect(
+    page: &WhiteboardPage,
+    viewport_w: f64,
+    viewport_h: f64,
+    tf: (f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    let (origin_x, origin_y, scale) = tf;
+    let z = page.camera.zoom.max(0.05);
+    let vx1 = -page.camera.x / z;
+    let vy1 = -page.camera.y / z;
+    let vx2 = (viewport_w - page.camera.x) / z;
+    let vy2 = (viewport_h - page.camera.y) / z;
+    let bx = (vx1 - origin_x) * scale;
+    let by = (vy1 - origin_y) * scale;
+    let bw = ((vx2 - vx1) * scale).max(8.0);
+    let bh = ((vy2 - vy1) * scale).max(6.0);
+    (bx, by, bw, bh)
 }
 
 /// Renders all elements of a page (or a selected subset when `selected_ids` is `Some`

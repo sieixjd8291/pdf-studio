@@ -1062,6 +1062,262 @@ pub fn apply_resize_to_element(
     el
 }
 
+/// Returns true when multi-selection corner resizing should lock aspect ratio (Excalidraw behavior:
+/// Shift held, or selection contains aspect-sensitive media/text items).
+pub fn group_should_lock_aspect(
+    originals: &[WhiteboardElement],
+    handle: ResizeHandle,
+    shift_key: bool,
+) -> bool {
+    let is_corner = matches!(
+        handle,
+        ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
+    );
+    if !is_corner {
+        return false;
+    }
+    if shift_key {
+        return true;
+    }
+    originals.iter().any(|el| {
+        matches!(
+            el.kind,
+            ElementKind::Image { .. }
+                | ElementKind::PdfDocument { .. }
+                | ElementKind::FileCard { .. }
+                | ElementKind::Text { .. }
+                | ElementKind::StickyNote { .. }
+        )
+    })
+}
+
+/// Excalidraw-accurate multi-selection resize from the opposite anchor corner/edge.
+/// Scales element positions, dimensions, inter-element gaps, linear/freehand points,
+/// and text/sticky font sizes proportionally without flipping, colliding, or distorting.
+pub fn apply_resize_to_group(
+    originals: &[(String, WhiteboardElement)],
+    orig_group_bounds: (f64, f64, f64, f64),
+    handle: ResizeHandle,
+    dx: f64,
+    dy: f64,
+    lock_aspect: bool,
+) -> Vec<(String, WhiteboardElement)> {
+    let (gx1, gy1, gx2, gy2) = orig_group_bounds;
+    let gw = (gx2 - gx1).max(1.0);
+    let gh = (gy2 - gy1).max(1.0);
+    let min_dim = 20.0;
+
+    let (mut nx1, mut ny1, mut nx2, mut ny2) = (gx1, gy1, gx2, gy2);
+    match handle {
+        ResizeHandle::Nw => {
+            nx1 = (gx1 + dx).min(gx2 - min_dim);
+            ny1 = (gy1 + dy).min(gy2 - min_dim);
+        }
+        ResizeHandle::N => {
+            ny1 = (gy1 + dy).min(gy2 - min_dim);
+        }
+        ResizeHandle::Ne => {
+            nx2 = (gx2 + dx).max(gx1 + min_dim);
+            ny1 = (gy1 + dy).min(gy2 - min_dim);
+        }
+        ResizeHandle::E => {
+            nx2 = (gx2 + dx).max(gx1 + min_dim);
+        }
+        ResizeHandle::Se => {
+            nx2 = (gx2 + dx).max(gx1 + min_dim);
+            ny2 = (gy2 + dy).max(gy1 + min_dim);
+        }
+        ResizeHandle::S => {
+            ny2 = (gy2 + dy).max(gy1 + min_dim);
+        }
+        ResizeHandle::Sw => {
+            nx1 = (gx1 + dx).min(gx2 - min_dim);
+            ny2 = (gy2 + dy).max(gy1 + min_dim);
+        }
+        ResizeHandle::W => {
+            nx1 = (gx1 + dx).min(gx2 - min_dim);
+        }
+        ResizeHandle::Rotate => return originals.to_vec(),
+    }
+
+    let is_corner = matches!(
+        handle,
+        ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
+    );
+    let mut sx = ((nx2 - nx1) / gw).max(0.05);
+    let mut sy = ((ny2 - ny1) / gh).max(0.05);
+    if is_corner && lock_aspect {
+        let uniform = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
+            sx
+        } else {
+            sy
+        }
+        .max(0.05);
+        sx = uniform;
+        sy = uniform;
+    }
+
+    let new_gx1 = if matches!(handle, ResizeHandle::Nw | ResizeHandle::Sw | ResizeHandle::W) {
+        gx2 - gw * sx
+    } else {
+        gx1
+    };
+    let new_gy1 = if matches!(handle, ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::N) {
+        gy2 - gh * sy
+    } else {
+        gy1
+    };
+
+    let font_scale = if is_corner {
+        sx.min(sy)
+    } else {
+        (sx * sy).sqrt()
+    };
+
+    originals
+        .iter()
+        .map(|(id, orig)| {
+            let mut el = orig.clone();
+            match &mut el.kind {
+                ElementKind::Line { points }
+                | ElementKind::Arrow { points, .. }
+                | ElementKind::Freehand { points, .. } => {
+                    let (ocx, ocy) = orig.center();
+                    let ncx = new_gx1 + (ocx - gx1) * sx;
+                    let ncy = new_gy1 + (ocy - gy1) * sy;
+                    let nw = (orig.width * sx).max(0.0);
+                    let nh = (orig.height * sy).max(0.0);
+                    if orig.angle.abs() > 1e-4 {
+                        el.x = ncx - nw * 0.5;
+                        el.y = ncy - nh * 0.5;
+                    } else {
+                        el.x = new_gx1 + (orig.x - gx1) * sx;
+                        el.y = new_gy1 + (orig.y - gy1) * sy;
+                    }
+                    el.width = nw;
+                    el.height = nh;
+                    for pt in points.iter_mut() {
+                        pt[0] *= sx;
+                        pt[1] *= sy;
+                    }
+                }
+                ElementKind::Text {
+                    font_size,
+                    wrap_width,
+                    ..
+                } => {
+                    let (ox1, oy1, ox2, oy2) = orig.bounds();
+                    let ow = (ox2 - ox1).max(1.0);
+                    let oh = (oy2 - oy1).max(1.0);
+                    let ocx = (ox1 + ox2) * 0.5;
+                    let ocy = (oy1 + oy2) * 0.5;
+                    let ncx = new_gx1 + (ocx - gx1) * sx;
+                    let ncy = new_gy1 + (ocy - gy1) * sy;
+                    let nw = (ow * sx).max(12.0);
+                    let nh = (oh * sy).max(12.0);
+                    *font_size = (*font_size * font_scale).clamp(8.0, 240.0);
+                    if let Some(w) = wrap_width.as_mut() {
+                        *w = (*w * sx).max(40.0);
+                    }
+                    el.x = ncx - nw * 0.5;
+                    el.y = ncy - nh * 0.5;
+                    el.width = nw;
+                    el.height = nh;
+                }
+                ElementKind::StickyNote { font_size, .. } => {
+                    let (ox1, oy1, ox2, oy2) = orig.bounds();
+                    let ow = (ox2 - ox1).max(1.0);
+                    let oh = (oy2 - oy1).max(1.0);
+                    let ocx = (ox1 + ox2) * 0.5;
+                    let ocy = (oy1 + oy2) * 0.5;
+                    let ncx = new_gx1 + (ocx - gx1) * sx;
+                    let ncy = new_gy1 + (ocy - gy1) * sy;
+                    let nw = (ow * sx).max(24.0);
+                    let nh = (oh * sy).max(24.0);
+                    *font_size = (*font_size * font_scale).clamp(10.0, 72.0);
+                    el.x = ncx - nw * 0.5;
+                    el.y = ncy - nh * 0.5;
+                    el.width = nw;
+                    el.height = nh;
+                }
+                _ => {
+                    let (ox1, oy1, ox2, oy2) = orig.bounds();
+                    let ow = (ox2 - ox1).max(1.0);
+                    let oh = (oy2 - oy1).max(1.0);
+                    let ocx = (ox1 + ox2) * 0.5;
+                    let ocy = (oy1 + oy2) * 0.5;
+                    let ncx = new_gx1 + (ocx - gx1) * sx;
+                    let ncy = new_gy1 + (ocy - gy1) * sy;
+                    let nw = (ow * sx).max(8.0);
+                    let nh = (oh * sy).max(8.0);
+                    el.x = ncx - nw * 0.5;
+                    el.y = ncy - nh * 0.5;
+                    el.width = nw;
+                    el.height = nh;
+                }
+            }
+            (id.clone(), el)
+        })
+        .collect()
+}
+
+/// Returns true when at least one page element intersects the current viewport (or page is empty).
+pub fn has_visible_elements_in_viewport(
+    page: &WhiteboardPage,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> bool {
+    if page.elements.is_empty() || viewport_w < 10.0 || viewport_h < 10.0 {
+        return true;
+    }
+    let (vx1, vy1) = screen_to_world(&page.camera, 0.0, 0.0);
+    let (vx2, vy2) = screen_to_world(&page.camera, viewport_w, viewport_h);
+    page.elements.iter().any(|el| {
+        let (x1, y1, x2, y2) = rotated_aabb(el);
+        x2 >= vx1 && x1 <= vx2 && y2 >= vy1 && y1 <= vy2
+    })
+}
+
+/// Centers the camera on a specific target element while keeping a comfortable zoom level.
+pub fn center_camera_on_element(
+    el: &WhiteboardElement,
+    current_zoom: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> CameraState {
+    if viewport_w < 10.0 || viewport_h < 10.0 {
+        return CameraState::default();
+    }
+    let (x1, y1, x2, y2) = rotated_aabb(el);
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+    let ew = (x2 - x1).max(40.0);
+    let eh = (y2 - y1).max(40.0);
+    let pad = 80.0;
+    let fit_z = ((viewport_w - pad * 2.0) / ew)
+        .min((viewport_h - pad * 2.0) / eh)
+        .clamp(0.2, 2.0);
+    let zoom = current_zoom.clamp(0.35, 2.0).min(fit_z.max(0.5));
+    CameraState {
+        x: viewport_w * 0.5 - cx * zoom,
+        y: viewport_h * 0.5 - cy * zoom,
+        zoom,
+    }
+}
+
+/// Returns the most recently written/edited element on the page, falling back to the last element.
+pub fn latest_written_element<'a>(
+    page: &'a WhiteboardPage,
+    last_edited_id: Option<&str>,
+) -> Option<&'a WhiteboardElement> {
+    if let Some(id) = last_edited_id {
+        if let Some(el) = page.elements.iter().find(|e| e.id == id) {
+            return Some(el);
+        }
+    }
+    page.elements.last()
+}
+
 /// Word-wraps text to fit inside `max_width` world pixels at `font_size`.
 pub fn wrap_text_lines(text: &str, max_width: f64, font_size: f64) -> Vec<String> {
     let char_w = (font_size * 0.56).max(4.0);
