@@ -754,41 +754,71 @@ pub fn merge_notebooks(
         if tombstones.get(&page.id).copied().unwrap_or(0) > page.updated_at {
             continue;
         }
+        let mut clean_page = page.clone();
+        clean_page.elements.retain(|el| match tombstones.get(&el.id) {
+            Some(&t) => el.updated_at > t,
+            None => true,
+        });
         order.push(page.id.clone());
-        merged_map.insert(page.id.clone(), page.clone());
+        merged_map.insert(page.id.clone(), clean_page);
     }
 
     for page in &cloud.pages {
         if tombstones.get(&page.id).copied().unwrap_or(0) > page.updated_at {
             continue;
         }
-        match merged_map.get(&page.id) {
-            Some(existing) if existing.updated_at >= page.updated_at => {}
+        match merged_map.get_mut(&page.id) {
             Some(existing) => {
-                // Preserve any unsynced local elements strictly newer than the incoming cloud page
-                // so a slightly newer remote snapshot never wipes out freshly drawn local strokes.
-                let mut merged_page = page.clone();
-                let mut max_ts = merged_page.updated_at;
-                for loc_el in &existing.elements {
-                    if loc_el.updated_at > page.updated_at {
-                        max_ts = max_ts.max(loc_el.updated_at);
-                        if let Some(slot) =
-                            merged_page.elements.iter_mut().find(|e| e.id == loc_el.id)
-                        {
-                            if loc_el.updated_at >= slot.updated_at {
-                                *slot = loc_el.clone();
-                            }
-                        } else {
-                            merged_page.elements.push(loc_el.clone());
+                // Element-level LWW merge so simultaneous multi-device edits on the same page
+                // never wipe each other out while still honoring element tombstones.
+                let cloud_newer = page.updated_at > existing.updated_at;
+                let mut merged_page = if cloud_newer {
+                    page.clone()
+                } else {
+                    existing.clone()
+                };
+                let other_elements = if cloud_newer {
+                    &existing.elements
+                } else {
+                    &page.elements
+                };
+                let mut max_ts = existing.updated_at.max(page.updated_at);
+                merged_page.elements.retain(|el| match tombstones.get(&el.id) {
+                    Some(&t) => el.updated_at > t,
+                    None => true,
+                });
+                let mut idx_by_id: HashMap<String, usize> =
+                    HashMap::with_capacity(merged_page.elements.len());
+                for (i, el) in merged_page.elements.iter().enumerate() {
+                    idx_by_id.insert(el.id.clone(), i);
+                }
+                for other_el in other_elements {
+                    if let Some(&t) = tombstones.get(&other_el.id) {
+                        if other_el.updated_at <= t {
+                            continue;
                         }
+                    }
+                    max_ts = max_ts.max(other_el.updated_at);
+                    if let Some(&idx) = idx_by_id.get(&other_el.id) {
+                        if other_el.updated_at > merged_page.elements[idx].updated_at {
+                            merged_page.elements[idx] = other_el.clone();
+                        }
+                    } else {
+                        idx_by_id.insert(other_el.id.clone(), merged_page.elements.len());
+                        merged_page.elements.push(other_el.clone());
                     }
                 }
                 merged_page.updated_at = max_ts;
-                merged_map.insert(page.id.clone(), merged_page);
+                *existing = merged_page;
             }
             None => {
+                let mut clean_page = page.clone();
+                clean_page.elements.retain(|el| match tombstones.get(&el.id) {
+                    Some(&t) => el.updated_at > t,
+                    None => true,
+                });
                 order.push(page.id.clone());
-                merged_map.insert(page.id.clone(), page.clone());
+                merged_map.insert(page.id.clone(), clean_page);
             }
         }
     }

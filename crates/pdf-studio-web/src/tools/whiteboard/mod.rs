@@ -13,7 +13,11 @@ use crate::components::toast::use_toast;
 use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{load_local_notebook, next_uid, now_ms, save_local_notebook};
-use crate::supabase::{enqueue_cloud_notebook_save, load_cloud_notebook, use_auth};
+use crate::supabase::{
+    connect_whiteboard_realtime, disconnect_whiteboard_realtime,
+    enqueue_cloud_notebook_save_with_callback, flush_cloud_notebook_keepalive,
+    load_cloud_notebook_conditional, use_auth, CloudNotebookFetch,
+};
 use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
 use export::{
     export_notebook_to_pdf_bytes, export_page_png_data_url, export_page_to_svg,
@@ -928,6 +932,18 @@ pub fn WhiteboardView() -> impl IntoView {
     let last_local_edit_ms = StoredValue::new(0u64);
     let wheel_sync_timer = StoredValue::new(Option::<i32>::None);
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
+    let last_cloud_etag = StoredValue::new(Option::<String>::None);
+    let last_known_element_ids = StoredValue::new({
+        let mut ids = HashSet::<String>::new();
+        let _ = notebook.try_with_untracked(|nb| {
+            for p in &nb.pages {
+                for el in &p.elements {
+                    ids.insert(el.id.clone());
+                }
+            }
+        });
+        ids
+    });
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let overlay_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
@@ -946,128 +962,207 @@ pub fn WhiteboardView() -> impl IntoView {
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
     let profile_open = RwSignal::new(false);
 
-    // Debounced, idle-scheduled local + cloud persistence so rapid pen strokes and erases
-    // never block pointerup or mid-stroke frames with synchronous JSON serialization.
-    let schedule_persist = move || {
-        local_dirty.set_value(true);
-        let my_rev = local_dirty_rev.get_value().wrapping_add(1);
-        local_dirty_rev.set_value(my_rev);
-        last_local_edit_ms.set_value(now_ms());
-        if auth.user.try_get_untracked().flatten().is_some() {
-            let _ = cloud_status.try_set("syncing");
-        } else {
-            let _ = cloud_status.try_set("local");
-        }
-        let flush_now = move |expected_rev: u64| {
-            let _ = notebook.try_with_untracked(|latest| {
-                save_local_notebook(latest);
-                if let Some(u) = auth.user.try_get_untracked().flatten() {
-                    let tombs = page_tombstones.get_value();
-                    enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
-                    let _ = cloud_status.try_set("synced");
-                } else {
-                    let _ = cloud_status.try_set("local");
-                }
-            });
-            if local_dirty_rev.get_value() == expected_rev {
-                local_dirty.set_value(false);
+    let sync_element_tombstones = move |nb: &NotebookWorkspace| {
+        let mut current_ids = HashSet::<String>::new();
+        for p in &nb.pages {
+            for el in &p.elements {
+                current_ids.insert(el.id.clone());
             }
-        };
+        }
+        let ts = now_ms();
+        let prev_ids = last_known_element_ids.get_value();
+        page_tombstones.update_value(|tombs| {
+            for old_id in &prev_ids {
+                if !current_ids.contains(old_id) {
+                    tombs.insert(old_id.clone(), ts);
+                }
+            }
+            for cur_id in &current_ids {
+                tombs.remove(cur_id);
+            }
+            if tombs.len() > 2000 {
+                let cutoff = ts.saturating_sub(7 * 24 * 60 * 60 * 1000);
+                tombs.retain(|_, v| *v >= cutoff);
+            }
+        });
+        last_known_element_ids.set_value(current_ids);
+    };
+
+    let refresh_known_element_ids = move |nb: &NotebookWorkspace| {
+        let mut ids = HashSet::<String>::new();
+        for p in &nb.pages {
+            for el in &p.elements {
+                ids.insert(el.id.clone());
+            }
+        }
+        last_known_element_ids.set_value(ids);
+    };
+
+    // Fast coalescing local + cloud persistence: short 250ms debounce so edits flush rapidly
+    // without stalling behind requestIdleCallback, and cloud_status only reports "synced"
+    // after a confirmed 2xx Supabase Storage upload.
+    let flush_persist_now = move |expected_rev: u64, show_error_toast: bool| {
+        let _ = notebook.try_with_untracked(|latest| {
+            sync_element_tombstones(latest);
+            save_local_notebook(latest);
+            if let Some(u) = auth.user.try_get_untracked().flatten() {
+                let uid = u.uid.clone();
+                let tombs = page_tombstones.get_value();
+                let _ = cloud_status.try_set("syncing");
+                enqueue_cloud_notebook_save_with_callback(
+                    uid.clone(),
+                    latest.clone(),
+                    tombs,
+                    move |res| {
+                        if !auth
+                            .user
+                            .try_get_untracked()
+                            .flatten()
+                            .is_some_and(|cur| cur.uid == uid)
+                        {
+                            return;
+                        }
+                        match res {
+                            Ok(outcome) => {
+                                if let Some(etag) = outcome.etag {
+                                    last_cloud_etag.set_value(Some(etag));
+                                }
+                                if let Some((merged_nb, merged_tombs)) = outcome.merged_remote {
+                                    if !is_drawing_freehand.get_value()
+                                        && editing_text.try_get_untracked().flatten().is_none()
+                                        && local_dirty_rev.get_value() == expected_rev
+                                    {
+                                        page_tombstones.set_value(merged_tombs);
+                                        refresh_known_element_ids(&merged_nb);
+                                        save_local_notebook(&merged_nb);
+                                        let _ = notebook.try_set(merged_nb);
+                                        scene_cache_sig.set_value(None);
+                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                    }
+                                }
+                                if local_dirty_rev.get_value() == expected_rev {
+                                    local_dirty.set_value(false);
+                                    let _ = cloud_status.try_set("synced");
+                                }
+                            }
+                            Err(err) => {
+                                local_dirty.set_value(true);
+                                let _ = cloud_status.try_set("error");
+                                if show_error_toast {
+                                    toast.error(err);
+                                }
+                            }
+                        }
+                    },
+                );
+            } else {
+                if local_dirty_rev.get_value() == expected_rev {
+                    local_dirty.set_value(false);
+                }
+                let _ = cloud_status.try_set("local");
+            }
+        });
+    };
+
+    let flush_before_unload = move || {
         if let Some(win) = web_sys::window() {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
-            }
-            let cb = Closure::once(move || {
                 persist_timer.set_value(None);
-                // If the user started another stroke, defer persistence until idle.
-                if is_drawing_freehand.get_value() {
-                    if let Some(w) = web_sys::window() {
-                        let retry_cb = Closure::once(move || {
-                            persist_timer.set_value(None);
-                            if is_drawing_freehand.get_value() {
-                                return;
-                            }
-                            flush_now(local_dirty_rev.get_value());
-                        });
-                        if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            retry_cb.as_ref().unchecked_ref(),
-                            800,
-                        ) {
-                            persist_timer.set_value(Some(h));
-                        }
-                        retry_cb.forget();
-                    }
-                    return;
+            }
+        }
+        if !local_dirty.get_value() {
+            return;
+        }
+        let _ = notebook.try_with_untracked(|latest| {
+            sync_element_tombstones(latest);
+            save_local_notebook(latest);
+            if let Some(u) = auth.user.try_get_untracked().flatten() {
+                let tombs = page_tombstones.get_value();
+                flush_cloud_notebook_keepalive(&u.uid, latest, &tombs);
+            }
+        });
+    };
+
+    let schedule_persist = {
+        let flush_persist_now = flush_persist_now.clone();
+        move || {
+            local_dirty.set_value(true);
+            let my_rev = local_dirty_rev.get_value().wrapping_add(1);
+            local_dirty_rev.set_value(my_rev);
+            last_local_edit_ms.set_value(now_ms());
+            if auth.user.try_get_untracked().flatten().is_some() {
+                let _ = cloud_status.try_set("syncing");
+            } else {
+                let _ = cloud_status.try_set("local");
+            }
+            let flush_now = flush_persist_now.clone();
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = persist_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
                 }
-                let rev_now = local_dirty_rev.get_value();
-                if let Some(w) = web_sys::window() {
-                    if let Ok(ric) =
-                        js_sys::Reflect::get(w.as_ref(), &JsValue::from_str("requestIdleCallback"))
-                    {
-                        if let Ok(ric_fn) = ric.dyn_into::<js_sys::Function>() {
-                            let idle_cb = Closure::once(move || {
+                let cb = Closure::once(move || {
+                    persist_timer.set_value(None);
+                    // If the user started another stroke, defer briefly until idle.
+                    if is_drawing_freehand.get_value() {
+                        if let Some(w) = web_sys::window() {
+                            let flush_retry = flush_now.clone();
+                            let retry_cb = Closure::once(move || {
+                                persist_timer.set_value(None);
                                 if is_drawing_freehand.get_value() {
                                     return;
                                 }
-                                flush_now(rev_now);
+                                flush_retry(local_dirty_rev.get_value(), false);
                             });
-                            let opts = js_sys::Object::new();
-                            let _ = js_sys::Reflect::set(
-                                &opts,
-                                &JsValue::from_str("timeout"),
-                                &JsValue::from_f64(1500.0),
-                            );
-                            if ric_fn
-                                .call2(w.as_ref(), idle_cb.as_ref().unchecked_ref(), &opts)
-                                .is_ok()
-                            {
-                                idle_cb.forget();
-                                return;
+                            if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                retry_cb.as_ref().unchecked_ref(),
+                                300,
+                            ) {
+                                persist_timer.set_value(Some(h));
                             }
+                            retry_cb.forget();
                         }
+                        return;
                     }
+                    flush_now(local_dirty_rev.get_value(), false);
+                });
+                if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    250,
+                ) {
+                    persist_timer.set_value(Some(handle));
                 }
-                flush_now(rev_now);
-            });
-            if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.as_ref().unchecked_ref(),
-                1200,
-            ) {
-                persist_timer.set_value(Some(handle));
+                cb.forget();
             }
-            cb.forget();
         }
     };
-    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> =
+    let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> = {
+        let schedule_persist = schedule_persist.clone();
         Arc::new(move |_nb: &NotebookWorkspace| {
             schedule_persist();
-        });
-    let sync_cloud_now: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let Some(u) = auth.user.try_get_untracked().flatten() else {
-            let _ = cloud_status.try_set("local");
-            return;
-        };
-        if let Some(win) = web_sys::window() {
-            if let Some(prev) = persist_timer.get_value() {
-                win.clear_timeout_with_handle(prev);
-                persist_timer.set_value(None);
+        })
+    };
+    let sync_cloud_now: Arc<dyn Fn() + Send + Sync> = {
+        let flush_persist_now = flush_persist_now.clone();
+        Arc::new(move || {
+            if auth.user.try_get_untracked().flatten().is_none() {
+                let _ = cloud_status.try_set("local");
+                return;
             }
-        }
-        let rev_now = local_dirty_rev.get_value();
-        let _ = cloud_status.try_set("syncing");
-        let _ = notebook.try_with_untracked(|latest| {
-            save_local_notebook(latest);
-            let tombs = page_tombstones.get_value();
-            enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
-        });
-        if local_dirty_rev.get_value() == rev_now {
-            local_dirty.set_value(false);
-        }
-        toast.info("Syncing Whiteboard to Cloud…");
-        let _ = cloud_status.try_set("synced");
-    });
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = persist_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                    persist_timer.set_value(None);
+                }
+            }
+            let rev_now = local_dirty_rev.get_value();
+            let _ = cloud_status.try_set("syncing");
+            toast.info("Syncing Whiteboard to Cloud…");
+            flush_persist_now(rev_now, true);
+        })
+    };
 
-    // Cloud notebook load + multi-device periodic/focus/visibility/online sync
+    // Cloud notebook load + multi-device Realtime/ETag/focus/visibility/online sync
     {
         let active_fh_sync = active_freehand.clone();
         let drag_sync = drag_state.clone();
@@ -1088,7 +1183,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         return;
                     }
                 }
-                // Never interrupt an active stroke, drag, inline text edit, or pending local save
+                // Never interrupt an active stroke, drag, or inline text edit
                 if active_fh_sync.borrow().is_some()
                     || is_drawing_freehand.get_value()
                     || !matches!(*drag_sync.borrow(), DragAction::None)
@@ -1099,7 +1194,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if !show_syncing
                     && (local_dirty.get_value()
                         || persist_timer.get_value().is_some()
-                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 4500)
+                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 1200)
                 {
                     return;
                 }
@@ -1109,59 +1204,101 @@ pub fn WhiteboardView() -> impl IntoView {
                     let _ = cloud_status.try_set("syncing");
                 }
                 let uid = u.uid.clone();
+                let known_etag = if show_syncing {
+                    None
+                } else {
+                    last_cloud_etag.get_value()
+                };
                 let pull_in_flight_inner = pull_in_flight.clone();
                 let active_fh_inner = active_fh_sync.clone();
                 let drag_inner = drag_sync.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Some((cloud_nb, mut cloud_tombs)) = load_cloud_notebook(&uid).await {
-                        let local_changed_during_pull = local_dirty_rev.get_value() != rev_before
-                            || persist_timer.get_value().is_some()
-                            || (!show_syncing && local_dirty.get_value());
-                        if !local_changed_during_pull
-                            && auth.user.try_get_untracked().flatten().is_some_and(|user| user.uid == uid)
-                            && active_fh_inner.borrow().is_none()
-                            && !is_drawing_freehand.get_value()
-                            && matches!(*drag_inner.borrow(), DragAction::None)
-                            && editing_text.try_get_untracked().flatten().is_none()
-                        {
-                            for (k, v) in page_tombstones.get_value() {
-                                cloud_tombs
-                                    .entry(k)
-                                    .and_modify(|e| {
-                                        if v > *e {
-                                            *e = v;
-                                        }
-                                    })
-                                    .or_insert(v);
+                    match load_cloud_notebook_conditional(&uid, known_etag.as_deref()).await {
+                        CloudNotebookFetch::Updated {
+                            notebook: cloud_nb,
+                            tombstones: mut cloud_tombs,
+                            etag,
+                        } => {
+                            if etag.is_some() {
+                                last_cloud_etag.set_value(etag);
                             }
-                            let mut changed = false;
-                            let _ = notebook.try_update(|local| {
-                                let prev_updated = local.updated_at;
-                                let prev_pages = local.pages.len();
-                                let prev_elems: usize =
-                                    local.pages.iter().map(|p| p.elements.len()).sum();
-                                let merged = merge_notebooks(local, &cloud_nb, &cloud_tombs);
-                                let next_elems: usize =
-                                    merged.pages.iter().map(|p| p.elements.len()).sum();
-                                if merged.updated_at != prev_updated
-                                    || merged.pages.len() != prev_pages
-                                    || next_elems != prev_elems
-                                    || show_syncing
-                                {
-                                    page_tombstones.set_value(cloud_tombs);
-                                    save_local_notebook(&merged);
-                                    *local = merged;
-                                    changed = true;
+                            let local_changed_during_pull = local_dirty_rev.get_value() != rev_before
+                                || persist_timer.get_value().is_some()
+                                || (!show_syncing && local_dirty.get_value());
+                            if !local_changed_during_pull
+                                && auth
+                                    .user
+                                    .try_get_untracked()
+                                    .flatten()
+                                    .is_some_and(|user| user.uid == uid)
+                                && active_fh_inner.borrow().is_none()
+                                && !is_drawing_freehand.get_value()
+                                && matches!(*drag_inner.borrow(), DragAction::None)
+                                && editing_text.try_get_untracked().flatten().is_none()
+                            {
+                                for (k, v) in page_tombstones.get_value() {
+                                    cloud_tombs
+                                        .entry(k)
+                                        .and_modify(|e| {
+                                            if v > *e {
+                                                *e = v;
+                                            }
+                                        })
+                                        .or_insert(v);
                                 }
-                            });
-                            if changed {
-                                scene_cache_sig.set_value(None);
-                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                let mut changed = false;
+                                let _ = notebook.try_update(|local| {
+                                    let prev_updated = local.updated_at;
+                                    let prev_pages = local.pages.len();
+                                    let prev_elems: usize =
+                                        local.pages.iter().map(|p| p.elements.len()).sum();
+                                    let merged = merge_notebooks(local, &cloud_nb, &cloud_tombs);
+                                    let next_elems: usize =
+                                        merged.pages.iter().map(|p| p.elements.len()).sum();
+                                    if merged.updated_at != prev_updated
+                                        || merged.pages.len() != prev_pages
+                                        || next_elems != prev_elems
+                                        || show_syncing
+                                    {
+                                        page_tombstones.set_value(cloud_tombs);
+                                        refresh_known_element_ids(&merged);
+                                        save_local_notebook(&merged);
+                                        *local = merged;
+                                        changed = true;
+                                    }
+                                });
+                                if changed {
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            }
+                            if auth
+                                .user
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|user| user.uid == uid)
+                                && !local_dirty.get_value()
+                            {
+                                let _ = cloud_status.try_set("synced");
                             }
                         }
-                    }
-                    if auth.user.try_get_untracked().flatten().is_some_and(|user| user.uid == uid) {
-                        let _ = cloud_status.try_set("synced");
+                        CloudNotebookFetch::NotModified | CloudNotebookFetch::NotFound => {
+                            if show_syncing
+                                && auth
+                                    .user
+                                    .try_get_untracked()
+                                    .flatten()
+                                    .is_some_and(|user| user.uid == uid)
+                                && !local_dirty.get_value()
+                            {
+                                let _ = cloud_status.try_set("synced");
+                            }
+                        }
+                        CloudNotebookFetch::Error(_) => {
+                            if show_syncing {
+                                let _ = cloud_status.try_set("error");
+                            }
+                        }
                     }
                     pull_in_flight_inner.set(false);
                 });
@@ -1170,13 +1307,20 @@ pub fn WhiteboardView() -> impl IntoView {
 
         let pull_on_auth = pull_cloud_now.clone();
         Effect::new(move |_| {
-            let Some(_u) = auth.user.get() else {
+            let Some(u) = auth.user.get() else {
+                disconnect_whiteboard_realtime();
+                last_cloud_etag.set_value(None);
                 let _ = cloud_status.try_set("local");
                 return;
             };
             let _ = auth_modal_open.try_set(false);
             pull_on_auth(true);
+            let pull_rt = pull_on_auth.clone();
+            connect_whiteboard_realtime(u.uid, move || {
+                pull_rt(false);
+            });
         });
+        on_cleanup(disconnect_whiteboard_realtime);
 
         if let Some(win) = web_sys::window() {
             let pull_interval = pull_cloud_now.clone();
@@ -1192,7 +1336,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let interval_id = win
                 .set_interval_with_callback_and_timeout_and_arguments_0(
                     interval_cb.as_ref().unchecked_ref(),
-                    12_000,
+                    4_000,
                 )
                 .ok();
 
@@ -1203,10 +1347,24 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = win.add_event_listener_with_callback("focus", focus_cb.as_ref().unchecked_ref());
 
             let pull_online = pull_cloud_now.clone();
+            let flush_online = flush_persist_now.clone();
             let online_cb = Closure::<dyn FnMut()>::new(move || {
-                pull_online(false);
+                if local_dirty.get_value() {
+                    flush_online(local_dirty_rev.get_value(), false);
+                } else {
+                    pull_online(false);
+                }
             });
             let _ = win.add_event_listener_with_callback("online", online_cb.as_ref().unchecked_ref());
+
+            let pagehide_cb = Closure::<dyn FnMut()>::new(move || {
+                flush_before_unload();
+            });
+            let _ = win.add_event_listener_with_callback(
+                "pagehide",
+                pagehide_cb.as_ref().unchecked_ref(),
+            );
+            pagehide_cb.forget();
 
             let doc_opt = win.document();
             let pull_vis = pull_cloud_now.clone();
@@ -1217,6 +1375,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     .unwrap_or(false);
                 if visible {
                     pull_vis(false);
+                } else {
+                    flush_before_unload();
                 }
             });
             if let Some(doc) = doc_opt.as_ref() {
@@ -1859,6 +2019,15 @@ pub fn WhiteboardView() -> impl IntoView {
             }
         });
     };
+    let record_added_history =
+        move |el: &WhiteboardElement, before_elements: &[WhiteboardElement], page_id: &str| {
+            history_map.update_value(|map| {
+                map.entry(page_id.to_string())
+                    .or_default()
+                    .record_added(el, before_elements);
+            });
+            let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
+        };
 
     // Universal file / PDF / image / JSON importer (used by file picker, drag-drop, & Ctrl+V paste)
     let import_file: Rc<dyn Fn(web_sys::File, Option<(f64, f64)>)> = {
@@ -5320,7 +5489,6 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let taken_active = active_fh_rc.borrow_mut().take();
                     if let Some(active) = taken_active {
-                        push();
                         let convert_shape =
                             !is_cancel && draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
@@ -5390,6 +5558,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
 
                         if !scribble_targets.is_empty() {
+                            push();
                             let scribble_id = el.id.clone();
                             notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
@@ -5450,6 +5619,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             });
                                         }
                                     }
+                                    record_added_history(&el, &p.elements, &p.id);
                                     let committed_id = el.id.clone();
                                     p.elements.push(el);
                                     p.updated_at = ts;
@@ -5466,6 +5636,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             draw_hover_up();
                         } else {
+                            push();
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
