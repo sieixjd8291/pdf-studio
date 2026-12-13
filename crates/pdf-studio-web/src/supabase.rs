@@ -794,60 +794,139 @@ fn decode_maybe_gzipped(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).to_string()
 }
 
-async fn upload_storage_file(uid: &str, file_id: &str, content: &str) -> Result<(), String> {
+fn gzip_compress_fast(content: &str) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    if encoder.write_all(content.as_bytes()).is_ok() {
+        if let Ok(bytes) = encoder.finish() {
+            return bytes;
+        }
+    }
+    content.as_bytes().to_vec()
+}
+
+async fn upload_storage_file_with_etag(
+    uid: &str,
+    file_id: &str,
+    content: &str,
+    fast_compress: bool,
+    keepalive: bool,
+) -> Result<Option<String>, String> {
     let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) {
+        return Err("Cloud sync is not configured.".into());
+    }
+    if !is_online() {
+        return Err("Offline — waiting for connection.".into());
+    }
+    if get_access_token().is_none() && get_refresh_token().is_some() {
+        let _ = refresh_supabase_session().await;
+    }
     let Some(win) = web_sys::window() else {
         return Err("Window unavailable".into());
     };
-    let compressed = gzip_compress_str(content);
-    let u8_arr = js_sys::Uint8Array::from(compressed.as_slice());
-
-    let opts = web_sys::RequestInit::new();
-    opts.set_method("POST");
-    opts.set_mode(web_sys::RequestMode::Cors);
-    let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
-    let _ = headers.set("apikey", &anon_key);
-    let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
-    let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
-    let _ = headers.set("Content-Type", "application/gzip");
-    let _ = headers.set("x-upsert", "true");
-    opts.set_headers(&headers);
-    opts.set_body(&u8_arr.into());
-
+    let compressed = if fast_compress {
+        gzip_compress_fast(content)
+    } else {
+        gzip_compress_str(content)
+    };
     let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{file_id}");
-    let req =
-        web_sys::Request::new_with_str_and_init(&url, &opts).map_err(|_| "Request init failed")?;
-    let resp_val = JsFuture::from(win.fetch_with_request(&req))
-        .await
-        .map_err(|_| "Storage upload network error")?;
-    let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "Invalid response")?;
-    if !resp.ok() {
-        return Err(format!("Could not save workspace file (HTTP {}).", resp.status()));
+
+    for attempt in 0..2 {
+        let u8_arr = js_sys::Uint8Array::from(compressed.as_slice());
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("POST");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        if keepalive && compressed.len() <= 60_000 {
+            let _ = js_sys::Reflect::set(
+                opts.as_ref(),
+                &wasm_bindgen::JsValue::from_str("keepalive"),
+                &wasm_bindgen::JsValue::TRUE,
+            );
+        }
+        let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
+        let _ = headers.set("apikey", &anon_key);
+        let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
+        let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+        let _ = headers.set("Content-Type", "application/gzip");
+        let _ = headers.set("x-upsert", "true");
+        let _ = headers.set("cache-control", "no-cache, no-store, max-age=0");
+        opts.set_headers(&headers);
+        opts.set_body(&u8_arr.into());
+
+        let req = web_sys::Request::new_with_str_and_init(&url, &opts)
+            .map_err(|_| "Request init failed")?;
+        let resp_val = JsFuture::from(win.fetch_with_request(&req))
+            .await
+            .map_err(|_| "Storage upload network error")?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "Invalid response")?;
+        let status = resp.status();
+        if resp.ok() {
+            let etag = resp.headers().get("etag").ok().flatten();
+            return Ok(etag);
+        }
+        if attempt == 0
+            && (status == 401 || status == 403 || status == 400)
+            && get_refresh_token().is_some()
+            && matches!(refresh_supabase_session().await, Ok(Some(_)))
+        {
+            continue;
+        }
+        return Err(format!("Could not save workspace file (HTTP {status})."));
     }
-    Ok(())
+    Err("Could not save workspace file.".into())
+}
+
+async fn upload_storage_file(uid: &str, file_id: &str, content: &str) -> Result<(), String> {
+    upload_storage_file_with_etag(uid, file_id, content, false, false)
+        .await
+        .map(|_| ())
 }
 
 async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
     let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) || !is_online() {
+        return None;
+    }
+    if get_access_token().is_none() && get_refresh_token().is_some() {
+        let _ = refresh_supabase_session().await;
+    }
     let win = web_sys::window()?;
-    let opts = web_sys::RequestInit::new();
-    opts.set_method("GET");
-    opts.set_mode(web_sys::RequestMode::Cors);
-    let headers = web_sys::Headers::new().ok()?;
-    let _ = headers.set("apikey", &anon_key);
-    let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
-    let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
-    opts.set_headers(&headers);
-
     let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{file_id}");
-    let req = web_sys::Request::new_with_str_and_init(&url, &opts).ok()?;
-    let resp_val = JsFuture::from(win.fetch_with_request(&req)).await.ok()?;
-    let resp: web_sys::Response = resp_val.dyn_into().ok()?;
-    if resp.ok() {
-        let buf_promise = resp.array_buffer().ok()?;
-        let buf_val = JsFuture::from(buf_promise).await.ok()?;
-        let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
-        return Some(decode_maybe_gzipped(&bytes));
+
+    for attempt in 0..2 {
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("GET");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        let _ = js_sys::Reflect::set(
+            opts.as_ref(),
+            &wasm_bindgen::JsValue::from_str("cache"),
+            &wasm_bindgen::JsValue::from_str("no-store"),
+        );
+        let headers = web_sys::Headers::new().ok()?;
+        let _ = headers.set("apikey", &anon_key);
+        let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
+        let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+        let _ = headers.set("Cache-Control", "no-cache");
+        opts.set_headers(&headers);
+
+        let req = web_sys::Request::new_with_str_and_init(&url, &opts).ok()?;
+        let resp_val = JsFuture::from(win.fetch_with_request(&req)).await.ok()?;
+        let resp: web_sys::Response = resp_val.dyn_into().ok()?;
+        let status = resp.status();
+        if resp.ok() {
+            let buf_promise = resp.array_buffer().ok()?;
+            let buf_val = JsFuture::from(buf_promise).await.ok()?;
+            let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
+            return Some(decode_maybe_gzipped(&bytes));
+        }
+        if attempt == 0
+            && (status == 401 || status == 403 || status == 400)
+            && get_refresh_token().is_some()
+            && matches!(refresh_supabase_session().await, Ok(Some(_)))
+        {
+            continue;
+        }
+        break;
     }
 
     // Legacy fallback: `workspace_files` table
@@ -1015,41 +1094,239 @@ struct CloudNotebookPayload {
     tombstones: HashMap<String, u64>,
 }
 
+pub enum CloudNotebookFetch {
+    Updated {
+        notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
+        tombstones: HashMap<String, u64>,
+        etag: Option<String>,
+    },
+    NotModified,
+    NotFound,
+    Error(String),
+}
+
+pub struct CloudNotebookSaveOutcome {
+    pub merged_remote: Option<(
+        pdf_studio_core::whiteboard::NotebookWorkspace,
+        HashMap<String, u64>,
+    )>,
+    pub etag: Option<String>,
+}
+
+thread_local! {
+    static LAST_NOTEBOOK_ETAG: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static WHITEBOARD_RT_STATE: RefCell<Option<(String, wasm_bindgen::JsValue, Option<i32>)>> =
+        RefCell::new(None);
+}
+
+pub async fn load_cloud_notebook_conditional(
+    uid: &str,
+    known_etag: Option<&str>,
+) -> CloudNotebookFetch {
+    let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) {
+        return CloudNotebookFetch::Error("Cloud sync is not configured.".into());
+    }
+    if !is_online() {
+        return CloudNotebookFetch::Error("Offline".into());
+    }
+    if get_access_token().is_none() && get_refresh_token().is_some() {
+        let _ = refresh_supabase_session().await;
+    }
+    if get_access_token().is_none() {
+        return CloudNotebookFetch::Error("Not signed in.".into());
+    }
+    let Some(win) = web_sys::window() else {
+        return CloudNotebookFetch::Error("Window unavailable".into());
+    };
+    let url =
+        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{CLOUD_NOTEBOOK_FILE_ID}");
+
+    for attempt in 0..2 {
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("GET");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        let _ = js_sys::Reflect::set(
+            opts.as_ref(),
+            &wasm_bindgen::JsValue::from_str("cache"),
+            &wasm_bindgen::JsValue::from_str("no-store"),
+        );
+        let Ok(headers) = web_sys::Headers::new() else {
+            return CloudNotebookFetch::Error("Headers error".into());
+        };
+        let _ = headers.set("apikey", &anon_key);
+        let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
+        let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+        let _ = headers.set("Cache-Control", "no-cache");
+        if let Some(etag) = known_etag {
+            if !etag.is_empty() {
+                let _ = headers.set("If-None-Match", etag);
+            }
+        }
+        opts.set_headers(&headers);
+
+        let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) else {
+            return CloudNotebookFetch::Error("Request init failed".into());
+        };
+        let Ok(resp_val) = JsFuture::from(win.fetch_with_request(&req)).await else {
+            return CloudNotebookFetch::Error("Network error".into());
+        };
+        let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
+            return CloudNotebookFetch::Error("Invalid response".into());
+        };
+        let status = resp.status();
+        if status == 304 {
+            return CloudNotebookFetch::NotModified;
+        }
+        if status == 404 {
+            return CloudNotebookFetch::NotFound;
+        }
+        if resp.ok() {
+            let etag = resp.headers().get("etag").ok().flatten();
+            let Ok(buf_promise) = resp.array_buffer() else {
+                return CloudNotebookFetch::Error("Failed to read body".into());
+            };
+            let Ok(buf_val) = JsFuture::from(buf_promise).await else {
+                return CloudNotebookFetch::Error("Failed to decode body".into());
+            };
+            let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
+            let raw = decode_maybe_gzipped(&bytes);
+            if let Ok(payload) = serde_json::from_str::<CloudNotebookPayload>(&raw) {
+                if let Some(ref e) = etag {
+                    LAST_NOTEBOOK_ETAG.with(|m| {
+                        m.borrow_mut().insert(uid.to_string(), e.clone());
+                    });
+                }
+                return CloudNotebookFetch::Updated {
+                    notebook: payload.notebook,
+                    tombstones: payload.tombstones,
+                    etag,
+                };
+            }
+            return CloudNotebookFetch::Error("Invalid cloud notebook JSON".into());
+        }
+        if attempt == 0
+            && (status == 401 || status == 403 || status == 400)
+            && get_refresh_token().is_some()
+            && matches!(refresh_supabase_session().await, Ok(Some(_)))
+        {
+            continue;
+        }
+        return CloudNotebookFetch::Error(format!("Cloud fetch failed (HTTP {status})."));
+    }
+    CloudNotebookFetch::Error("Cloud fetch failed.".into())
+}
+
 pub async fn load_cloud_notebook(
     uid: &str,
 ) -> Option<(pdf_studio_core::whiteboard::NotebookWorkspace, HashMap<String, u64>)> {
-    if !is_online() || get_access_token().is_none() {
-        return None;
+    match load_cloud_notebook_conditional(uid, None).await {
+        CloudNotebookFetch::Updated {
+            notebook,
+            tombstones,
+            ..
+        } => Some((notebook, tombstones)),
+        _ => None,
     }
-    let raw = download_storage_file(uid, CLOUD_NOTEBOOK_FILE_ID).await?;
-    let payload = serde_json::from_str::<CloudNotebookPayload>(&raw).ok()?;
-    Some((payload.notebook, payload.tombstones))
 }
 
-pub fn enqueue_cloud_notebook_save(
+/// Fire-and-forget flush using `keepalive: true` (when <= 60 KB compressed) for
+/// `visibilitychange` (`hidden`) and `pagehide` so edits survive immediate page refresh.
+pub fn flush_cloud_notebook_keepalive(
+    uid: &str,
+    notebook: &pdf_studio_core::whiteboard::NotebookWorkspace,
+    tombstones: &HashMap<String, u64>,
+) {
+    let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) || !is_online() {
+        return;
+    }
+    let Some(bearer) = get_access_token() else {
+        return;
+    };
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let payload = CloudNotebookPayload {
+        notebook: notebook.clone(),
+        tombstones: tombstones.clone(),
+    };
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let compressed = gzip_compress_fast(&json);
+    let u8_arr = js_sys::Uint8Array::from(compressed.as_slice());
+    let opts = web_sys::RequestInit::new();
+    opts.set_method("POST");
+    opts.set_mode(web_sys::RequestMode::Cors);
+    if compressed.len() <= 60_000 {
+        let _ = js_sys::Reflect::set(
+            opts.as_ref(),
+            &wasm_bindgen::JsValue::from_str("keepalive"),
+            &wasm_bindgen::JsValue::TRUE,
+        );
+    }
+    let Ok(headers) = web_sys::Headers::new() else {
+        return;
+    };
+    let _ = headers.set("apikey", &anon_key);
+    let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+    let _ = headers.set("Content-Type", "application/gzip");
+    let _ = headers.set("x-upsert", "true");
+    let _ = headers.set("cache-control", "no-cache, no-store, max-age=0");
+    opts.set_headers(&headers);
+    opts.set_body(&u8_arr.into());
+
+    let url =
+        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{CLOUD_NOTEBOOK_FILE_ID}");
+    if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
+        let _ = win.fetch_with_request(&req);
+    }
+    notify_whiteboard_realtime(uid, notebook.updated_at);
+}
+
+pub fn enqueue_cloud_notebook_save_with_callback<F>(
     uid: String,
     notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
     tombstones: HashMap<String, u64>,
-) {
-    if !is_online() || get_access_token().is_none() {
+    on_complete: F,
+) where
+    F: Fn(Result<CloudNotebookSaveOutcome, String>) + 'static,
+{
+    if !is_online() {
+        on_complete(Err("Offline — saved locally.".into()));
         return;
     }
-    // One writer per account. While an upload runs, keep only the latest full snapshot.
+    if get_access_token().is_none() && get_refresh_token().is_none() {
+        on_complete(Err("Not signed in.".into()));
+        return;
+    }
+    type SaveCallback = Box<dyn Fn(Result<CloudNotebookSaveOutcome, String>)>;
+    // One writer per account. While an upload runs, coalesce into the latest snapshot + callback.
     thread_local! {
-        static PENDING: std::cell::RefCell<HashMap<String, Option<CloudNotebookPayload>>> =
-            std::cell::RefCell::new(HashMap::new());
+        static PENDING: RefCell<HashMap<String, Option<(CloudNotebookPayload, SaveCallback)>>> =
+            RefCell::new(HashMap::new());
     }
     let running = PENDING.with(|queue| {
-        queue.borrow_mut().insert(uid.clone(), Some(CloudNotebookPayload {
-            notebook,
-            tombstones,
-        })).is_some()
+        queue
+            .borrow_mut()
+            .insert(
+                uid.clone(),
+                Some((
+                    CloudNotebookPayload {
+                        notebook,
+                        tombstones,
+                    },
+                    Box::new(on_complete),
+                )),
+            )
+            .is_some()
     });
     if running {
         return;
     }
     wasm_bindgen_futures::spawn_local(async move {
-        while let Some(payload) = PENDING.with(|queue| {
+        while let Some((payload, cb)) = PENDING.with(|queue| {
             let mut pending = queue.borrow_mut();
             let next = pending.get_mut(&uid).and_then(Option::take);
             if next.is_none() {
@@ -1057,38 +1334,244 @@ pub fn enqueue_cloud_notebook_save(
             }
             next
         }) {
-            if !is_online() || get_access_token().is_none() {
-                PENDING.with(|queue| { queue.borrow_mut().remove(&uid); });
+            if !is_online() {
+                PENDING.with(|queue| {
+                    queue.borrow_mut().remove(&uid);
+                });
+                cb(Err("Offline — saved locally.".into()));
                 break;
             }
-            let to_upload = if let Some((remote_nb, remote_tombs)) = load_cloud_notebook(&uid).await {
-                let mut merged_tombs = payload.tombstones;
-                for (k, v) in remote_tombs {
-                    merged_tombs
-                        .entry(k)
-                        .and_modify(|e| {
-                            if v > *e {
-                                *e = v;
-                            }
-                        })
-                        .or_insert(v);
+            let known_etag = LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(&uid).cloned());
+            let (to_upload, merged_remote) = match load_cloud_notebook_conditional(
+                &uid,
+                known_etag.as_deref(),
+            )
+            .await
+            {
+                CloudNotebookFetch::Updated {
+                    notebook: remote_nb,
+                    tombstones: remote_tombs,
+                    ..
+                } => {
+                    let mut merged_tombs = payload.tombstones;
+                    for (k, v) in remote_tombs {
+                        merged_tombs
+                            .entry(k)
+                            .and_modify(|e| {
+                                if v > *e {
+                                    *e = v;
+                                }
+                            })
+                            .or_insert(v);
+                    }
+                    let merged_nb = pdf_studio_core::whiteboard::merge_notebooks(
+                        &payload.notebook,
+                        &remote_nb,
+                        &merged_tombs,
+                    );
+                    let remote_snapshot = Some((merged_nb.clone(), merged_tombs.clone()));
+                    (
+                        CloudNotebookPayload {
+                            notebook: merged_nb,
+                            tombstones: merged_tombs,
+                        },
+                        remote_snapshot,
+                    )
                 }
-                let merged_nb = pdf_studio_core::whiteboard::merge_notebooks(
-                    &payload.notebook,
-                    &remote_nb,
-                    &merged_tombs,
-                );
-                CloudNotebookPayload {
-                    notebook: merged_nb,
-                    tombstones: merged_tombs,
-                }
-            } else {
-                payload
+                CloudNotebookFetch::NotModified | CloudNotebookFetch::NotFound => (payload, None),
+                CloudNotebookFetch::Error(_) => (payload, None),
             };
-            if let Ok(json) = serde_json::to_string(&to_upload) {
-                let _ = upload_storage_file(&uid, CLOUD_NOTEBOOK_FILE_ID, &json).await;
+            let uploaded_ts = to_upload.notebook.updated_at;
+            match serde_json::to_string(&to_upload) {
+                Ok(json) => {
+                    match upload_storage_file_with_etag(
+                        &uid,
+                        CLOUD_NOTEBOOK_FILE_ID,
+                        &json,
+                        true,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(etag) => {
+                            if let Some(ref e) = etag {
+                                LAST_NOTEBOOK_ETAG.with(|m| {
+                                    m.borrow_mut().insert(uid.clone(), e.clone());
+                                });
+                            }
+                            notify_whiteboard_realtime(&uid, uploaded_ts);
+                            cb(Ok(CloudNotebookSaveOutcome {
+                                merged_remote,
+                                etag,
+                            }));
+                        }
+                        Err(err) => {
+                            cb(Err(err));
+                        }
+                    }
+                }
+                Err(_) => {
+                    cb(Err("Failed to serialize notebook.".into()));
+                }
             }
         }
+    });
+}
+
+#[allow(dead_code)]
+pub fn enqueue_cloud_notebook_save(
+    uid: String,
+    notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
+    tombstones: HashMap<String, u64>,
+) {
+    enqueue_cloud_notebook_save_with_callback(uid, notebook, tombstones, |_| {});
+}
+
+fn ws_send_json(ws: &wasm_bindgen::JsValue, msg: &str) {
+    let ready = js_sys::Reflect::get(ws, &wasm_bindgen::JsValue::from_str("readyState"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if (ready - 1.0).abs() < 0.1 {
+        if let Ok(send_fn) = js_sys::Reflect::get(ws, &wasm_bindgen::JsValue::from_str("send")) {
+            if let Ok(f) = send_fn.dyn_into::<js_sys::Function>() {
+                let _ = f.call1(ws, &wasm_bindgen::JsValue::from_str(msg));
+            }
+        }
+    }
+}
+
+pub fn disconnect_whiteboard_realtime() {
+    WHITEBOARD_RT_STATE.with(|slot| {
+        if let Some((_, ws, hb_id)) = slot.borrow_mut().take() {
+            if let Some(id) = hb_id {
+                if let Some(win) = web_sys::window() {
+                    win.clear_interval_with_handle(id);
+                }
+            }
+            if let Ok(close_fn) =
+                js_sys::Reflect::get(&ws, &wasm_bindgen::JsValue::from_str("close"))
+            {
+                if let Ok(f) = close_fn.dyn_into::<js_sys::Function>() {
+                    let _ = f.call0(&ws);
+                }
+            }
+        }
+    });
+}
+
+pub fn notify_whiteboard_realtime(uid: &str, updated_at: u64) {
+    WHITEBOARD_RT_STATE.with(|slot| {
+        if let Some((active_uid, ws, _)) = slot.borrow().as_ref() {
+            if active_uid == uid {
+                let msg = serde_json::json!({
+                    "topic": format!("realtime:whiteboard:{uid}"),
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "notebook_updated",
+                        "payload": { "updated_at": updated_at }
+                    },
+                    "ref": format!("b-{updated_at}")
+                })
+                .to_string();
+                ws_send_json(ws, &msg);
+            }
+        }
+    });
+}
+
+/// Lightweight Supabase Realtime Broadcast listener over native browser `WebSocket`
+/// (zero extra `web-sys` features or DB tables) for near-instant multi-device sync.
+pub fn connect_whiteboard_realtime<F>(uid: String, on_remote_update: F)
+where
+    F: Fn() + 'static,
+{
+    disconnect_whiteboard_realtime();
+    let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) || !is_online() {
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return;
+    };
+    let ws_url = format!("{ws_base}/realtime/v1/websocket?apikey={anon_key}&vsn=1.0.0");
+    let Ok(ws_ctor_val) =
+        js_sys::Reflect::get(win.as_ref(), &wasm_bindgen::JsValue::from_str("WebSocket"))
+    else {
+        return;
+    };
+    let Ok(ws_ctor) = ws_ctor_val.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from_str(&ws_url));
+    let Ok(ws) = js_sys::Reflect::construct(&ws_ctor, &args) else {
+        return;
+    };
+
+    let topic = format!("realtime:whiteboard:{uid}");
+    let ws_open = ws.clone();
+    let topic_open = topic.clone();
+    let onopen = Closure::<dyn FnMut()>::new(move || {
+        let token = get_access_token().unwrap_or_default();
+        let join = serde_json::json!({
+            "topic": topic_open,
+            "event": "phx_join",
+            "payload": {
+                "config": {
+                    "broadcast": { "self": false, "ack": false }
+                },
+                "access_token": token
+            },
+            "ref": "1"
+        })
+        .to_string();
+        ws_send_json(&ws_open, &join);
+    });
+    let _ = js_sys::Reflect::set(
+        &ws,
+        &wasm_bindgen::JsValue::from_str("onopen"),
+        onopen.as_ref().unchecked_ref(),
+    );
+    onopen.forget();
+
+    let onmsg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+        if let Some(txt) = ev.data().as_string() {
+            if txt.contains("\"notebook_updated\"") && txt.contains("\"broadcast\"") {
+                on_remote_update();
+            }
+        }
+    });
+    let _ = js_sys::Reflect::set(
+        &ws,
+        &wasm_bindgen::JsValue::from_str("onmessage"),
+        onmsg.as_ref().unchecked_ref(),
+    );
+    onmsg.forget();
+
+    let ws_hb = ws.clone();
+    let hb_cb = Closure::<dyn FnMut()>::new(move || {
+        let hb = r#"{"topic":"phoenix","event":"heartbeat","payload":{},"ref":"hb"}"#;
+        ws_send_json(&ws_hb, hb);
+    });
+    let hb_id = win
+        .set_interval_with_callback_and_timeout_and_arguments_0(
+            hb_cb.as_ref().unchecked_ref(),
+            25_000,
+        )
+        .ok();
+    hb_cb.forget();
+
+    WHITEBOARD_RT_STATE.with(|slot| {
+        *slot.borrow_mut() = Some((uid, ws, hb_id));
     });
 }
 
