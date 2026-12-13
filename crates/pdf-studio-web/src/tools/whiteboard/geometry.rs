@@ -1902,12 +1902,13 @@ pub fn is_scribble_erasable_element(el: &WhiteboardElement) -> bool {
     )
 }
 
-/// Detects a deliberate OneNote-style back-and-forth scratch/scribble gesture.
-/// Requires strict multi-reversal zig-zag geometry along a dominant oscillation axis
-/// so normal cursive writing, loops, and curved strokes (like semi-circles) never
-/// falsely trigger an erase, while real scratch gestures trigger reliably.
+/// Detects a deliberate OneNote-style back-and-forth scratch/scribble gesture
+/// across any handwriting style (cursive or print) without false positives.
+/// Requires compact high-density ink, >= 3 back-and-forth passes along a dominant
+/// oscillation axis that repeatedly overlap the same band, and self-crossings
+/// between non-adjacent passes.
 pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
-    if points.len() < 16 {
+    if points.len() < 10 {
         return false;
     }
     let mut min_x = f64::INFINITY;
@@ -1940,38 +1941,40 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let bw = (max_x - min_x).max(0.0);
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
-    if path_len < 100.0 || bw.max(bh) < 18.0 || diag < 22.0 {
+    if path_len < 65.0 || bw.max(bh) < 14.0 || diag < 16.0 {
         return false;
     }
-    // Tight self-overlap density: straight strokes ~1.0, semi-circles ~1.6, cursive words < 2.8, scratches >= 3.5
-    if path_len / diag < 3.5 {
-        return false;
-    }
-    // Reject progressive horizontal writing (start-to-end stays compact relative to total ink)
-    let first = points[0];
-    let last = points[points.len() - 1];
-    let end_dist = (last[0] - first[0]).hypot(last[1] - first[1]);
-    if end_dist > path_len * 0.34 {
+    // Tight ink density: straight strokes ~1.0, letters/loops ~1.3..2.3, 3+ pass scratches >= 2.55
+    let density = path_len / diag;
+    if density < 2.55 {
         return false;
     }
 
-    // Dominant oscillation axis via 2x2 structure tensor of weighted segment directions
+    // Dominant oscillation axis via 2x2 structure tensor of length-weighted segments
     let theta = 0.5 * (2.0 * s_xy).atan2(s_xx - s_yy);
     let (ux, uy) = (theta.cos(), theta.sin());
+    let (vx, vy) = (-uy, ux);
 
     let mut u_min = f64::INFINITY;
     let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
     for p in points {
         let u = p[0] * ux + p[1] * uy;
+        let v = p[0] * vx + p[1] * vy;
         u_min = u_min.min(u);
         u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
     }
     let u_span = (u_max - u_min).max(1.0);
+    let v_span = (v_max - v_min).max(1.0);
 
-    // Count back-and-forth oscillation reversals along the dominant axis with hysteresis
-    let min_swing = (u_span * 0.28).max(12.0);
-    let mut axis_reversals = 0usize;
-    let mut swing_sum = 0.0;
+    // Count back-and-forth oscillation passes along the dominant axis with hysteresis,
+    // recording each pass's [u_lo, u_hi] interval so progressive cursive writing is rejected.
+    let first = points[0];
+    let min_swing = (u_span * 0.24).max(8.0);
+    let mut passes: Vec<(f64, f64)> = Vec::new();
     let mut dir_sign: i8 = 0;
     let mut extreme_u = first[0] * ux + first[1] * uy;
     let mut pass_start_u = extreme_u;
@@ -1991,81 +1994,113 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
                 if u > extreme_u {
                     extreme_u = u;
                 } else if extreme_u - u >= min_swing {
-                    swing_sum += (extreme_u - pass_start_u).abs();
+                    passes.push((pass_start_u.min(extreme_u), pass_start_u.max(extreme_u)));
                     pass_start_u = extreme_u;
                     extreme_u = u;
                     dir_sign = -1;
-                    axis_reversals += 1;
                 }
             }
             _ => {
                 if u < extreme_u {
                     extreme_u = u;
                 } else if u - extreme_u >= min_swing {
-                    swing_sum += (extreme_u - pass_start_u).abs();
+                    passes.push((pass_start_u.min(extreme_u), pass_start_u.max(extreme_u)));
                     pass_start_u = extreme_u;
                     extreme_u = u;
                     dir_sign = 1;
-                    axis_reversals += 1;
                 }
             }
         }
     }
-    if axis_reversals < 4 {
+    if dir_sign != 0 && (extreme_u - pass_start_u).abs() >= min_swing {
+        passes.push((pass_start_u.min(extreme_u), pass_start_u.max(extreme_u)));
+    }
+    // Need at least 4 passes (3 reversals) back-and-forth over the same band
+    if passes.len() < 4 {
         return false;
     }
-    // Reject progressive cursive writing where each letter only spans a tiny slice of total width
-    let avg_swing = swing_sum / (axis_reversals as f64);
+    let avg_swing =
+        passes.iter().map(|&(a, b)| b - a).sum::<f64>() / (passes.len() as f64);
     if avg_swing < u_span * 0.42 {
         return false;
     }
 
-    // Resample to clean chord vectors (>= 7px) and require >= 4 sharp reversals (>= ~125 deg, dot <= -0.57)
-    // Allows a 1-chord rounded U-turn between opposing passes while rejecting smooth curves/loops.
-    let min_step = (diag * 0.06).clamp(7.0, 14.0);
-    let mut dirs: Vec<(f64, f64)> = Vec::new();
-    let mut anchor = first;
-    for p in points.iter().skip(1) {
-        let dx = p[0] - anchor[0];
-        let dy = p[1] - anchor[1];
-        let len = dx.hypot(dy);
-        if len >= min_step {
-            dirs.push((dx / len, dy / len));
-            anchor = *p;
-        }
+    // Measure consecutive-pass overlap along the dominant axis:
+    // cursive writing ("mmmm", "eeee") progresses forward (low overlap), while
+    // deliberate scratch-outs repeatedly retrace the same band (high overlap).
+    let mut overlap_sum = 0.0;
+    let mut overlap_pairs = 0usize;
+    for w in passes.windows(2) {
+        let (a0, a1) = w[0];
+        let (b0, b1) = w[1];
+        let inter = (a1.min(b1) - a0.max(b0)).max(0.0);
+        let denom = (a1 - a0).min(b1 - b0).max(1.0);
+        overlap_sum += inter / denom;
+        overlap_pairs += 1;
     }
-    if dirs.len() < 5 {
+    let avg_overlap = if overlap_pairs > 0 {
+        overlap_sum / (overlap_pairs as f64)
+    } else {
+        0.0
+    };
+    if avg_overlap < 0.55 {
         return false;
     }
-    let mut sharp_reversals = 0usize;
-    let mut ref_dir = dirs[0];
-    let mut i = 1;
-    while i < dirs.len() {
-        let d = dirs[i];
-        let dot = ref_dir.0 * d.0 + ref_dir.1 * d.1;
-        if dot <= -0.57 {
-            sharp_reversals += 1;
-            ref_dir = d;
-            i += 1;
-            continue;
+
+    // Resample to compact chords and count non-adjacent self-intersections / tight pass crossings
+    let step = (diag * 0.08).clamp(5.0, 14.0);
+    let mut chords: Vec<[f64; 2]> = Vec::with_capacity(48);
+    chords.push(first);
+    let mut anchor = first;
+    for &p in points.iter().skip(1) {
+        if (p[0] - anchor[0]).hypot(p[1] - anchor[1]) >= step {
+            chords.push(p);
+            anchor = p;
         }
-        // Check 1-step rounded U-turn (sharp reversal across a single short turn chord)
-        if dot < 0.25 && i + 1 < dirs.len() {
-            let next_d = dirs[i + 1];
-            let dot2 = ref_dir.0 * next_d.0 + ref_dir.1 * next_d.1;
-            if dot2 <= -0.57 {
-                sharp_reversals += 1;
-                ref_dir = next_d;
-                i += 2;
-                continue;
+    }
+    if let Some(&last) = points.last() {
+        if (last[0] - anchor[0]).hypot(last[1] - anchor[1]) > 2.0 {
+            chords.push(last);
+        }
+    }
+    if chords.len() < 5 {
+        return false;
+    }
+    // Cap chord count so O(n^2) intersection check stays instant even on huge strokes
+    let max_chords = chords.len().min(64);
+    let strict_cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| -> bool {
+        let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+            (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        };
+        let o1 = orient(a, b, c);
+        let o2 = orient(a, b, d);
+        let o3 = orient(c, d, a);
+        let o4 = orient(c, d, b);
+        o1 * o2 < 0.0 && o3 * o4 < 0.0
+    };
+    let close_band = (v_span * 0.25).clamp(4.0, 12.0);
+    let mut self_crossings = 0usize;
+    let mut close_retraces = 0usize;
+    for i in 0..max_chords.saturating_sub(1) {
+        let a = chords[i];
+        let b = chords[i + 1];
+        for j in (i + 2)..max_chords.saturating_sub(1) {
+            let c = chords[j];
+            let d = chords[j + 1];
+            if strict_cross(a, b, c, d) {
+                self_crossings += 1;
+                if self_crossings >= 2 {
+                    return true;
+                }
+            } else if dist_to_segment(c[0], c[1], a[0], a[1], b[0], b[1]) <= close_band {
+                close_retraces += 1;
             }
         }
-        if dot > 0.55 {
-            ref_dir = d;
-        }
-        i += 1;
     }
-    sharp_reversals >= 4
+    // Allow tight parallel zig-zag scratches (e.g. clean sawtooth with >= 5 passes) even if
+    // chords don't strictly cross, provided ink density and close retracing are high.
+    (self_crossings >= 1 && passes.len() >= 4 && density >= 2.8)
+        || (passes.len() >= 5 && density >= 3.1 && close_retraces >= 3)
 }
 
 fn segments_intersect_2d(
