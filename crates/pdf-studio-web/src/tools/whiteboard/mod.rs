@@ -4458,9 +4458,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let anchor_drift = (sx - active.hold_anchor_sx)
                                     .hypot(sy - active.hold_anchor_sy);
                                 if hold_enabled
-                                    && points.len() >= 6
+                                    && points.len() >= 2
                                     && (hold_shape_timer.get_value().is_none()
-                                        || anchor_drift > 7.5)
+                                        || anchor_drift > 12.0)
                                 {
                                     active.hold_anchor_sx = sx;
                                     active.hold_anchor_sy = sy;
