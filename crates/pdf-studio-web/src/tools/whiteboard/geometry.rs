@@ -1903,10 +1903,11 @@ pub fn is_scribble_erasable_element(el: &WhiteboardElement) -> bool {
 }
 
 /// Detects a deliberate OneNote-style back-and-forth scratch/scribble gesture.
-/// Thresholds reject normal strokes, loops, and cursive handwriting while reliably
-/// catching tight repeated zig-zag passes over a drawing.
+/// Requires strict multi-reversal zig-zag geometry along a dominant oscillation axis
+/// so normal cursive writing, loops, and curved strokes (like semi-circles) never
+/// falsely trigger an erase, while real scratch gestures trigger reliably.
 pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
-    if points.len() < 14 {
+    if points.len() < 16 {
         return false;
     }
     let mut min_x = f64::INFINITY;
@@ -1914,6 +1915,9 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut path_len = 0.0;
+    let mut s_xx = 0.0;
+    let mut s_xy = 0.0;
+    let mut s_yy = 0.0;
     for i in 0..points.len() {
         let p = points[i];
         min_x = min_x.min(p[0]);
@@ -1922,56 +1926,266 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
         max_y = max_y.max(p[1]);
         if i > 0 {
             let prev = points[i - 1];
-            path_len += (p[0] - prev[0]).hypot(p[1] - prev[1]);
+            let dx = p[0] - prev[0];
+            let dy = p[1] - prev[1];
+            let seg = dx.hypot(dy);
+            path_len += seg;
+            if seg > 1e-3 {
+                s_xx += dx * dx / seg;
+                s_xy += dx * dy / seg;
+                s_yy += dy * dy / seg;
+            }
         }
     }
     let bw = (max_x - min_x).max(0.0);
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
-    if path_len < 90.0 || bw.max(bh) < 18.0 || diag < 22.0 {
+    if path_len < 100.0 || bw.max(bh) < 18.0 || diag < 22.0 {
         return false;
     }
-    // Tight self-overlap density: straight strokes ~1.0, cursive words < 2.6, scratches >= 3.2
-    if path_len / diag < 3.2 {
+    // Tight self-overlap density: straight strokes ~1.0, semi-circles ~1.6, cursive words < 2.8, scratches >= 3.5
+    if path_len / diag < 3.5 {
         return false;
     }
     // Reject progressive horizontal writing (start-to-end stays compact relative to total ink)
     let first = points[0];
     let last = points[points.len() - 1];
     let end_dist = (last[0] - first[0]).hypot(last[1] - first[1]);
-    if end_dist > path_len * 0.38 {
+    if end_dist > path_len * 0.34 {
         return false;
     }
-    // Count sharp back-and-forth direction reversals over >= 6px resampled steps
+
+    // Dominant oscillation axis via 2x2 structure tensor of weighted segment directions
+    let theta = 0.5 * (2.0 * s_xy).atan2(s_xx - s_yy);
+    let (ux, uy) = (theta.cos(), theta.sin());
+
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    for p in points {
+        let u = p[0] * ux + p[1] * uy;
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+    }
+    let u_span = (u_max - u_min).max(1.0);
+
+    // Count back-and-forth oscillation reversals along the dominant axis with hysteresis
+    let min_swing = (u_span * 0.28).max(12.0);
+    let mut axis_reversals = 0usize;
+    let mut swing_sum = 0.0;
+    let mut dir_sign: i8 = 0;
+    let mut extreme_u = first[0] * ux + first[1] * uy;
+    let mut pass_start_u = extreme_u;
+    for p in points.iter().skip(1) {
+        let u = p[0] * ux + p[1] * uy;
+        match dir_sign {
+            0 => {
+                if u - extreme_u >= min_swing {
+                    dir_sign = 1;
+                    extreme_u = u;
+                } else if extreme_u - u >= min_swing {
+                    dir_sign = -1;
+                    extreme_u = u;
+                }
+            }
+            1 => {
+                if u > extreme_u {
+                    extreme_u = u;
+                } else if extreme_u - u >= min_swing {
+                    swing_sum += (extreme_u - pass_start_u).abs();
+                    pass_start_u = extreme_u;
+                    extreme_u = u;
+                    dir_sign = -1;
+                    axis_reversals += 1;
+                }
+            }
+            _ => {
+                if u < extreme_u {
+                    extreme_u = u;
+                } else if u - extreme_u >= min_swing {
+                    swing_sum += (extreme_u - pass_start_u).abs();
+                    pass_start_u = extreme_u;
+                    extreme_u = u;
+                    dir_sign = 1;
+                    axis_reversals += 1;
+                }
+            }
+        }
+    }
+    if axis_reversals < 4 {
+        return false;
+    }
+    // Reject progressive cursive writing where each letter only spans a tiny slice of total width
+    let avg_swing = swing_sum / (axis_reversals as f64);
+    if avg_swing < u_span * 0.42 {
+        return false;
+    }
+
+    // Resample to clean chord vectors (>= 7px) and require >= 4 sharp reversals (>= ~125 deg, dot <= -0.57)
+    // Allows a 1-chord rounded U-turn between opposing passes while rejecting smooth curves/loops.
+    let min_step = (diag * 0.06).clamp(7.0, 14.0);
+    let mut dirs: Vec<(f64, f64)> = Vec::new();
     let mut anchor = first;
-    let mut prev_dir: Option<(f64, f64)> = None;
-    let mut reversals = 0usize;
     for p in points.iter().skip(1) {
         let dx = p[0] - anchor[0];
         let dy = p[1] - anchor[1];
         let len = dx.hypot(dy);
-        if len < 6.0 {
+        if len >= min_step {
+            dirs.push((dx / len, dy / len));
+            anchor = *p;
+        }
+    }
+    if dirs.len() < 5 {
+        return false;
+    }
+    let mut sharp_reversals = 0usize;
+    let mut ref_dir = dirs[0];
+    let mut i = 1;
+    while i < dirs.len() {
+        let d = dirs[i];
+        let dot = ref_dir.0 * d.0 + ref_dir.1 * d.1;
+        if dot <= -0.57 {
+            sharp_reversals += 1;
+            ref_dir = d;
+            i += 1;
             continue;
         }
-        let dir = (dx / len, dy / len);
-        if let Some((px, py)) = prev_dir {
-            let dot = px * dir.0 + py * dir.1;
-            if dot < -0.45 {
-                reversals += 1;
-                prev_dir = Some(dir);
-            } else if dot > 0.3 {
-                // Smoothly track current pass direction without resetting on minor wobble
-                prev_dir = Some(dir);
+        // Check 1-step rounded U-turn (sharp reversal across a single short turn chord)
+        if dot < 0.25 && i + 1 < dirs.len() {
+            let next_d = dirs[i + 1];
+            let dot2 = ref_dir.0 * next_d.0 + ref_dir.1 * next_d.1;
+            if dot2 <= -0.57 {
+                sharp_reversals += 1;
+                ref_dir = next_d;
+                i += 2;
+                continue;
             }
-        } else {
-            prev_dir = Some(dir);
         }
-        anchor = *p;
+        if dot > 0.55 {
+            ref_dir = d;
+        }
+        i += 1;
     }
-    reversals >= 4
+    sharp_reversals >= 4
 }
 
-/// Finds all unlocked drawn elements on `page` intersected by the scribble stroke.
+fn segments_intersect_2d(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+    dx: f64,
+    dy: f64,
+) -> bool {
+    let orient = |px: f64, py: f64, qx: f64, qy: f64, rx: f64, ry: f64| -> f64 {
+        (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    };
+    let o1 = orient(ax, ay, bx, by, cx, cy);
+    let o2 = orient(ax, ay, bx, by, dx, dy);
+    let o3 = orient(cx, cy, dx, dy, ax, ay);
+    let o4 = orient(cx, cy, dx, dy, bx, by);
+    (o1 * o2 < 0.0 && o3 * o4 < 0.0)
+        || dist_to_segment(cx, cy, ax, ay, bx, by) <= 4.0
+        || dist_to_segment(dx, dy, ax, ay, bx, by) <= 4.0
+        || dist_to_segment(ax, ay, cx, cy, dx, dy) <= 4.0
+        || dist_to_segment(bx, by, cx, cy, dx, dy) <= 4.0
+}
+
+fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardElement) -> bool {
+    let (cx, cy) = el.center();
+    let local: Vec<(f64, f64)> = if el.angle.abs() > 1e-4 {
+        scribble_pts
+            .iter()
+            .map(|&(wx, wy)| unrotate_point(wx, wy, cx, cy, el.angle))
+            .collect()
+    } else {
+        scribble_pts.to_vec()
+    };
+    let tol = (el.style.stroke_width * 0.5 + 4.0).max(5.0);
+    let seg_hits_poly = |poly: &[(f64, f64)]| -> bool {
+        if poly.len() < 2 {
+            return poly.first().is_some_and(|&(px, py)| {
+                local
+                    .windows(2)
+                    .any(|w| dist_to_segment(px, py, w[0].0, w[0].1, w[1].0, w[1].1) <= tol)
+            });
+        }
+        for s in local.windows(2) {
+            for t in poly.windows(2) {
+                if segments_intersect_2d(
+                    s[0].0, s[0].1, s[1].0, s[1].1, t[0].0, t[0].1, t[1].0, t[1].1,
+                ) || dist_to_segment(s[0].0, s[0].1, t[0].0, t[0].1, t[1].0, t[1].1) <= tol
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    match &el.kind {
+        ElementKind::Freehand { points, .. }
+        | ElementKind::Line { points }
+        | ElementKind::Arrow { points, .. } => {
+            let poly: Vec<(f64, f64)> = points.iter().map(|p| (el.x + p[0], el.y + p[1])).collect();
+            seg_hits_poly(&poly)
+        }
+        ElementKind::Rectangle => {
+            let (x1, y1, x2, y2) = el.bounds();
+            if el.style.fill_color != "transparent"
+                && local
+                    .iter()
+                    .any(|&(lx, ly)| lx >= x1 && lx <= x2 && ly >= y1 && ly <= y2)
+            {
+                return true;
+            }
+            let edges = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)];
+            seg_hits_poly(&edges)
+        }
+        ElementKind::Diamond => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let mx = (x1 + x2) * 0.5;
+            let my = (y1 + y2) * 0.5;
+            if el.style.fill_color != "transparent" {
+                let rx = ((x2 - x1) * 0.5).max(1.0);
+                let ry = ((y2 - y1) * 0.5).max(1.0);
+                if local
+                    .iter()
+                    .any(|&(lx, ly)| (lx - mx).abs() / rx + (ly - my).abs() / ry <= 1.0)
+                {
+                    return true;
+                }
+            }
+            let edges = [(mx, y1), (x2, my), (mx, y2), (x1, my), (mx, y1)];
+            seg_hits_poly(&edges)
+        }
+        ElementKind::Ellipse => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let mx = (x1 + x2) * 0.5;
+            let my = (y1 + y2) * 0.5;
+            let rx = ((x2 - x1) * 0.5).max(1.0);
+            let ry = ((y2 - y1) * 0.5).max(1.0);
+            if el.style.fill_color != "transparent"
+                && local.iter().any(|&(lx, ly)| {
+                    let nx = (lx - mx) / rx;
+                    let ny = (ly - my) / ry;
+                    nx * nx + ny * ny <= 1.0
+                })
+            {
+                return true;
+            }
+            let mut ring = Vec::with_capacity(25);
+            for i in 0..=24 {
+                let a = (i as f64) * std::f64::consts::TAU / 24.0;
+                ring.push((mx + rx * a.cos(), my + ry * a.sin()));
+            }
+            seg_hits_poly(&ring)
+        }
+        _ => false,
+    }
+}
+
+/// Finds all unlocked drawn elements on `page` directly intersected by the scribble stroke.
 pub fn find_scribble_erase_targets(
     page: &WhiteboardPage,
     scribble: &WhiteboardElement,
@@ -1983,31 +2197,17 @@ pub fn find_scribble_erase_targets(
     if points.len() < 2 {
         return targets;
     }
-    let pad = (scribble.style.stroke_width * 0.5).max(8.0);
+    let pad = (scribble.style.stroke_width * 0.5).max(6.0);
     let (sx1, sy1, sx2, sy2) = rotated_aabb(scribble);
     let ex1 = sx1 - pad;
     let ey1 = sy1 - pad;
     let ex2 = sx2 + pad;
     let ey2 = sy2 + pad;
 
-    // Build compact world-space sample points along the scribble polyline (~6px spacing)
-    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(points.len());
-    for i in 0..points.len() {
-        let wx = scribble.x + points[i][0];
-        let wy = scribble.y + points[i][1];
-        if i == 0 {
-            samples.push((wx, wy));
-            continue;
-        }
-        let px = scribble.x + points[i - 1][0];
-        let py = scribble.y + points[i - 1][1];
-        let seg = (wx - px).hypot(wy - py);
-        let steps = (seg / 6.0).ceil().max(1.0) as usize;
-        for s in 1..=steps {
-            let t = s as f64 / steps as f64;
-            samples.push((px + (wx - px) * t, py + (wy - py) * t));
-        }
-    }
+    let world_pts: Vec<(f64, f64)> = points
+        .iter()
+        .map(|p| (scribble.x + p[0], scribble.y + p[1]))
+        .collect();
 
     for el in &page.elements {
         if el.id == scribble.id || el.locked || !is_scribble_erasable_element(el) {
@@ -2017,10 +2217,7 @@ pub fn find_scribble_erase_targets(
         if tx2 < ex1 || tx1 > ex2 || ty2 < ey1 || ty1 > ey2 {
             continue;
         }
-        if samples
-            .iter()
-            .any(|&(wx, wy)| hit_test_element(el, wx, wy, 1.0))
-        {
+        if polyline_intersects_element(&world_pts, el) {
             targets.insert(el.id.clone());
         }
     }

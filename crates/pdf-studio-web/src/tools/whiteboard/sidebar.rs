@@ -12,7 +12,7 @@ use crate::supabase::use_auth;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{
     export_page_to_excalidraw_json, DeletedPageRecord, NotebookFolder, NotebookWorkspace,
-    QuickNoteRecord, WhiteboardNotebook, WhiteboardPage,
+    WhiteboardNotebook, WhiteboardPage,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
+pub enum SidebarTab {
     Explorer,
     Notes,
     Bin,
@@ -179,14 +179,14 @@ enum Action {
     RestoreDeleted(String),
     PermanentDelete(String),
     EmptyBin,
-    AddQuickNote,
-    UpdateQuickNote {
-        id: String,
-        title: String,
-        body: String,
+    AddQuickNotePage,
+    MoveQuickNoteToBook {
+        page_id: String,
+        notebook_id: String,
     },
-    TogglePinQuickNote(String),
-    DeleteQuickNote(String),
+    MoveQuickNoteToNewBook {
+        page_id: String,
+    },
 }
 
 fn expand_folder(nb: &mut NotebookWorkspace, parent: Option<&String>, ts: u64) {
@@ -221,6 +221,7 @@ fn place_page(nb: &mut NotebookWorkspace, pid: String, target: String, ts: u64) 
     if let Some(p) = nb.pages.iter_mut().find(|p| p.id == pid) {
         p.folder_id = folder;
         p.notebook_id = Some(target);
+        p.is_quick_note = false;
         p.is_draft = false;
         p.order = order;
         p.updated_at = ts;
@@ -239,9 +240,12 @@ fn build_deleted_record(nb: &NotebookWorkspace, page: WhiteboardPage, ts: u64) -
         .as_ref()
         .and_then(|fid| nb.folders.iter().find(|f| &f.id == fid))
         .map(|f| f.name.clone());
+    let orig_book_name = orig_book
+        .map(|b| b.name.clone())
+        .or_else(|| page.is_quick_note.then(|| "Quick Notes".to_string()));
     DeletedPageRecord {
         original_notebook_id: page.notebook_id.clone(),
-        original_notebook_name: orig_book.map(|b| b.name.clone()),
+        original_notebook_name: orig_book_name,
         original_folder_id: orig_folder_id,
         original_folder_name: orig_folder_name,
         deleted_at: ts,
@@ -314,6 +318,7 @@ pub fn NotebookSidebar(
     notebook: RwSignal<NotebookWorkspace>,
     selected_ids: RwSignal<HashSet<String>>,
     sidebar_open: RwSignal<bool>,
+    active_tab: RwSignal<SidebarTab>,
     page_tombstones: StoredValue<HashMap<String, u64>>,
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
     cloud_status: RwSignal<&'static str>,
@@ -321,10 +326,10 @@ pub fn NotebookSidebar(
     on_open_auth: Callback<AuthMode>,
 ) -> impl IntoView {
     let auth = use_auth();
-    let active_tab = RwSignal::new(SidebarTab::Explorer);
     let search = RwSignal::new(String::new());
     let editing = RwSignal::new(None::<String>);
     let draft = RwSignal::new(String::new());
+    let moving_note = RwSignal::new(None::<String>);
     let drag_item = RwSignal::new(None::<(Kind, String)>);
     let drop_target = RwSignal::new(None::<(Kind, String, &'static str)>);
     let io_menu_open = RwSignal::new(false);
@@ -789,43 +794,52 @@ pub fn NotebookSidebar(
                         }
                     });
                 }
-                Action::AddQuickNote => {
-                    let id = next_uid("qnote");
-                    nb.quick_notes.insert(
-                        0,
-                        QuickNoteRecord {
-                            id,
-                            title: String::new(),
-                            body: String::new(),
-                            pinned: false,
-                            created_at: ts,
-                            updated_at: ts,
-                        },
-                    );
+                Action::AddQuickNotePage => {
+                    let id = next_uid("qpage");
+                    let num = nb
+                        .pages
+                        .iter()
+                        .filter(|p| p.is_quick_note && p.notebook_id.is_none())
+                        .count()
+                        + 1;
+                    let page =
+                        WhiteboardPage::new_quick_note(id.clone(), format!("Quick Note {num}"), ts);
+                    nb.pages.push(page);
+                    nb.active_page_id = Some(id);
+                    moving_note.set(None);
                 }
-                Action::UpdateQuickNote { id, title, body } => {
-                    if let Some(n) = nb.quick_notes.iter_mut().find(|n| n.id == id) {
-                        n.title = title;
-                        n.body = body;
-                        n.updated_at = ts;
-                    }
+                Action::MoveQuickNoteToBook {
+                    page_id,
+                    notebook_id,
+                } => {
+                    place_page(nb, page_id.clone(), notebook_id, ts);
+                    nb.active_page_id = Some(page_id);
+                    moving_note.set(None);
+                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
                 }
-                Action::TogglePinQuickNote(id) => {
-                    if let Some(n) = nb.quick_notes.iter_mut().find(|n| n.id == id) {
-                        n.pinned = !n.pinned;
-                        n.updated_at = ts;
-                    }
-                    nb.quick_notes.sort_by(|a, b| {
-                        b.pinned
-                            .cmp(&a.pinned)
-                            .then(b.updated_at.cmp(&a.updated_at))
+                Action::MoveQuickNoteToNewBook { page_id } => {
+                    let book_id = next_uid("book");
+                    let name = format!("Notebook {}", nb.notebooks.len() + 1);
+                    let order = nb
+                        .notebooks
+                        .iter()
+                        .filter(|b| b.folder_id.is_none())
+                        .map(|b| b.order)
+                        .max()
+                        .unwrap_or(-1)
+                        .saturating_add(1);
+                    nb.notebooks.push(WhiteboardNotebook {
+                        id: book_id.clone(),
+                        name,
+                        folder_id: None,
+                        order,
+                        collapsed: false,
+                        updated_at: ts,
                     });
-                }
-                Action::DeleteQuickNote(id) => {
-                    nb.quick_notes.retain(|n| n.id != id);
-                    page_tombstones.update_value(|t| {
-                        t.insert(id, ts);
-                    });
+                    place_page(nb, page_id.clone(), book_id, ts);
+                    nb.active_page_id = Some(page_id);
+                    moving_note.set(None);
+                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
                 }
             }
             if previous != nb.active_page_id {
@@ -1070,7 +1084,12 @@ pub fn NotebookSidebar(
                     <Icon kind=IconKind::StickyNote size=12 />
                     <span>"Notes"</span>
                     {move || {
-                        let count = notebook.with(|nb| nb.quick_notes.len());
+                        let count = notebook.with(|nb| {
+                            nb.pages
+                                .iter()
+                                .filter(|p| p.is_quick_note && p.notebook_id.is_none())
+                                .count()
+                        });
                         (count > 0).then(|| view! { <span class="wb-tree-count">{count}</span> })
                     }}
                 </button>
@@ -1495,16 +1514,39 @@ pub fn NotebookSidebar(
 
                     SidebarTab::Notes => notebook.with(|nb| {
                         let q = search.get().trim().to_lowercase();
-                        let notes: Vec<QuickNoteRecord> = nb
-                            .quick_notes
+                        let mut quick_pages: Vec<WhiteboardPage> = nb
+                            .pages
                             .iter()
-                            .filter(|n| {
-                                q.is_empty()
-                                    || n.title.to_lowercase().contains(&q)
-                                    || n.body.to_lowercase().contains(&q)
-                            })
+                            .filter(|p| p.is_quick_note && p.notebook_id.is_none())
+                            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
                             .cloned()
                             .collect();
+                        quick_pages.sort_by(|a, b| {
+                            b.updated_at.cmp(&a.updated_at).then(a.name.cmp(&b.name))
+                        });
+                        let folder_names: HashMap<String, String> = nb
+                            .folders
+                            .iter()
+                            .map(|f| (f.id.clone(), f.name.clone()))
+                            .collect();
+                        let mut book_targets: Vec<(String, String)> = nb
+                            .notebooks
+                            .iter()
+                            .map(|b| {
+                                let label = match b
+                                    .folder_id
+                                    .as_ref()
+                                    .and_then(|fid| folder_names.get(fid))
+                                {
+                                    Some(fname) => format!("{fname} / {}", b.name),
+                                    None => b.name.clone(),
+                                };
+                                (b.id.clone(), label)
+                            })
+                            .collect();
+                        book_targets.sort_by(|a, b| a.1.cmp(&b.1));
+                        let active_page_id = nb.active_page_id.clone();
+
                         view! {
                             <div class="wb-notes-panel">
                                 <div class="wb-section-bar">
@@ -1512,21 +1554,22 @@ pub fn NotebookSidebar(
                                     <button
                                         type="button"
                                         class="wb-section-btn"
-                                        on:click=move |_| dispatch.run(Action::AddQuickNote)
+                                        title="Create a new unorganized quick-write board"
+                                        on:click=move |_| dispatch.run(Action::AddQuickNotePage)
                                     >
                                         <Icon kind=IconKind::Plus size=11 />
                                         <span>"New"</span>
                                     </button>
                                 </div>
-                                {if notes.is_empty() {
+                                {if quick_pages.is_empty() {
                                     view! {
                                         <div class="wb-tree-empty">
-                                            <span>{if q.is_empty() { "Capture fast notes alongside your boards." } else { "No matching quick notes." }}</span>
+                                            <span>{if q.is_empty() { "Start a quick-write board and organize it later." } else { "No matching quick notes." }}</span>
                                             {q.is_empty().then(|| view! {
                                                 <button
                                                     type="button"
                                                     class="wb-sidebar-cta"
-                                                    on:click=move |_| dispatch.run(Action::AddQuickNote)
+                                                    on:click=move |_| dispatch.run(Action::AddQuickNotePage)
                                                 >
                                                     <Icon kind=IconKind::Plus size=12 />
                                                     <span>"New Quick Note"</span>
@@ -1535,64 +1578,170 @@ pub fn NotebookSidebar(
                                         </div>
                                     }.into_any()
                                 } else {
-                                    notes.into_iter().map(|note| {
-                                        let id_title = note.id.clone();
-                                        let id_body = note.id.clone();
-                                        let id_pin = note.id.clone();
-                                        let id_del = note.id.clone();
-                                        let body_for_title = note.body.clone();
-                                        let title_for_body = note.title.clone();
-                                        let pinned = note.pinned;
+                                    quick_pages.into_iter().map(|page| {
+                                        let pid = page.id.clone();
+                                        let pname = page.name.clone();
+                                        let elem_count = page.elements.len();
+                                        let active = active_page_id.as_ref() == Some(&pid);
+                                        let renaming = editing.get().as_ref() == Some(&pid);
+                                        let is_moving = moving_note.get().as_ref() == Some(&pid);
+                                        let open_id = pid.clone();
+                                        let rename_id = pid.clone();
+                                        let rename_name = pname.clone();
+                                        let dbl_id = pid.clone();
+                                        let dbl_name = pname.clone();
+                                        let move_toggle_id = pid.clone();
+                                        let del_id = pid.clone();
+                                        let new_book_pid = pid.clone();
+                                        let targets = book_targets.clone();
+                                        let commit = move || {
+                                            let Some(key) = editing.get_untracked() else { return };
+                                            editing.set(None);
+                                            let value = draft.get_untracked().trim().to_owned();
+                                            if !value.is_empty() {
+                                                dispatch.run(Action::Rename(Kind::Page, key, value));
+                                            }
+                                        };
+                                        let commit_save = commit;
+                                        let commit_key = commit;
                                         view! {
-                                            <div class=if pinned { "wb-qnote-card pinned" } else { "wb-qnote-card" }>
-                                                <div class="wb-qnote-head">
-                                                    <input
-                                                        type="text"
-                                                        class="wb-qnote-title"
-                                                        placeholder="Note title..."
-                                                        aria-label="Quick note title"
-                                                        prop:value=note.title.clone()
-                                                        on:change=move |ev| {
-                                                            dispatch.run(Action::UpdateQuickNote {
-                                                                id: id_title.clone(),
-                                                                title: event_target_value(&ev),
-                                                                body: body_for_title.clone(),
-                                                            });
-                                                        }
-                                                    />
-                                                    <button
-                                                        type="button"
-                                                        class=if pinned { "wb-tree-mini-btn active" } else { "wb-tree-mini-btn" }
-                                                        title=if pinned { "Unpin note" } else { "Pin note" }
-                                                        aria-label=if pinned { "Unpin note" } else { "Pin note" }
-                                                        on:click=move |_| dispatch.run(Action::TogglePinQuickNote(id_pin.clone()))
-                                                    >
-                                                        <Icon kind=IconKind::Sparkles size=11 />
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="wb-tree-mini-btn danger"
-                                                        title="Delete note"
-                                                        aria-label="Delete quick note"
-                                                        on:click=move |_| dispatch.run(Action::DeleteQuickNote(id_del.clone()))
-                                                    >
-                                                        <Icon kind=IconKind::Trash2 size=11 />
-                                                    </button>
+                                            <div class="wb-qnote-item">
+                                                <div class=if active { "wb-tree-row active" } else { "wb-tree-row" }>
+                                                    <span class="wb-tree-icon">
+                                                        <Icon kind=IconKind::StickyNote size=13 />
+                                                    </span>
+                                                    {if renaming {
+                                                        view! {
+                                                            <div class="wb-tree-rename-wrap">
+                                                                <input
+                                                                    type="text"
+                                                                    class="wb-tree-rename"
+                                                                    aria-label="Rename quick note"
+                                                                    prop:value=move || draft.get()
+                                                                    on:input=move |ev| draft.set(event_target_value(&ev))
+                                                                    on:blur=move |_| commit_save()
+                                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                                        if ev.is_composing() || ev.key_code() == 229 {
+                                                                            return;
+                                                                        }
+                                                                        match ev.key().as_str() {
+                                                                            "Enter" => {
+                                                                                ev.prevent_default();
+                                                                                commit_key();
+                                                                            }
+                                                                            "Escape" => editing.set(None),
+                                                                            _ => {}
+                                                                        }
+                                                                    }
+                                                                />
+                                                            </div>
+                                                        }.into_any()
+                                                    } else {
+                                                        let pname_title = pname.clone();
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="wb-tree-label"
+                                                                title=pname_title
+                                                                on:click=move |_| dispatch.run(Action::Open(Kind::Page, open_id.clone()))
+                                                                on:dblclick=move |_| start_rename(dbl_id.clone(), dbl_name.clone())
+                                                            >
+                                                                {pname}
+                                                            </button>
+                                                            {(elem_count > 0).then(|| view! {
+                                                                <span class="wb-tree-count">{elem_count}</span>
+                                                            })}
+                                                            <div class="wb-tree-actions">
+                                                                <button
+                                                                    type="button"
+                                                                    class=if is_moving { "wb-tree-mini-btn active" } else { "wb-tree-mini-btn" }
+                                                                    title="Move to notebook"
+                                                                    aria-label="Move quick note to notebook"
+                                                                    on:click=move |_| {
+                                                                        moving_note.update(|cur| {
+                                                                            if cur.as_ref() == Some(&move_toggle_id) {
+                                                                                *cur = None;
+                                                                            } else {
+                                                                                *cur = Some(move_toggle_id.clone());
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    <Icon kind=IconKind::FolderOpen size=11 />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="wb-tree-mini-btn"
+                                                                    title="Rename"
+                                                                    aria-label="Rename quick note"
+                                                                    on:click=move |_| start_rename(rename_id.clone(), rename_name.clone())
+                                                                >
+                                                                    <Icon kind=IconKind::Pencil size=11 />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="wb-tree-mini-btn danger"
+                                                                    title="Move to Bin"
+                                                                    aria-label="Move quick note to Bin"
+                                                                    on:click=move |_| dispatch.run(Action::Delete(Kind::Page, del_id.clone()))
+                                                                >
+                                                                    <Icon kind=IconKind::Trash2 size=11 />
+                                                                </button>
+                                                            </div>
+                                                        }.into_any()
+                                                    }}
                                                 </div>
-                                                <textarea
-                                                    class="wb-qnote-body"
-                                                    rows="3"
-                                                    placeholder="Write a quick note..."
-                                                    aria-label="Quick note content"
-                                                    prop:value=note.body.clone()
-                                                    on:change=move |ev| {
-                                                        dispatch.run(Action::UpdateQuickNote {
-                                                            id: id_body.clone(),
-                                                            title: title_for_body.clone(),
-                                                            body: event_target_value(&ev),
-                                                        });
+                                                {is_moving.then(|| {
+                                                    let move_pid = pid.clone();
+                                                    view! {
+                                                        <div class="wb-qnote-move-box">
+                                                            <div class="wb-qnote-move-head">
+                                                                <span>"Move to notebook"</span>
+                                                                <button
+                                                                    type="button"
+                                                                    class="wb-tree-mini-btn"
+                                                                    title="Cancel"
+                                                                    aria-label="Cancel move"
+                                                                    on:click=move |_| moving_note.set(None)
+                                                                >
+                                                                    <Icon kind=IconKind::X size=11 />
+                                                                </button>
+                                                            </div>
+                                                            {targets.into_iter().map(|(bid, label)| {
+                                                                let p_target = move_pid.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class="wb-qnote-move-item"
+                                                                        on:click=move |_| {
+                                                                            dispatch.run(Action::MoveQuickNoteToBook {
+                                                                                page_id: p_target.clone(),
+                                                                                notebook_id: bid.clone(),
+                                                                            });
+                                                                            show_status("Moved to notebook".to_string());
+                                                                        }
+                                                                    >
+                                                                        <Icon kind=IconKind::BookOpen size=11 />
+                                                                        <span>{label}</span>
+                                                                    </button>
+                                                                }
+                                                            }).collect_view()}
+                                                            <button
+                                                                type="button"
+                                                                class="wb-qnote-move-item create"
+                                                                on:click=move |_| {
+                                                                    dispatch.run(Action::MoveQuickNoteToNewBook {
+                                                                        page_id: new_book_pid.clone(),
+                                                                    });
+                                                                    show_status("Moved into new notebook".to_string());
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::Plus size=11 />
+                                                                <span>"New Notebook"</span>
+                                                            </button>
+                                                        </div>
                                                     }
-                                                />
+                                                })}
                                             </div>
                                         }
                                     }).collect_view().into_any()
