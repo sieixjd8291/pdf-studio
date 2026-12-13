@@ -276,15 +276,19 @@ pub enum ElementKind {
         align: TextAlign,
     },
     Image {
+        #[serde(default)]
         data_url: String,
         natural_width: u32,
         natural_height: u32,
         #[serde(default)]
         crop: Option<ImageCrop>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
     },
     PdfDocument {
         filename: String,
         /// Rendered page image data URLs (0-indexed; may contain only cover/cached pages).
+        #[serde(default)]
         pages: Vec<String>,
         #[serde(default)]
         current_page: usize,
@@ -294,6 +298,10 @@ pub enum ElementKind {
         natural_width: u32,
         #[serde(default = "default_pdf_natural_h")]
         natural_height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cover_asset_id: Option<String>,
     },
     Frame {
         #[serde(default)]
@@ -801,7 +809,58 @@ pub fn merge_notebooks(
                     max_ts = max_ts.max(other_el.updated_at);
                     if let Some(&idx) = idx_by_id.get(&other_el.id) {
                         if other_el.updated_at > merged_page.elements[idx].updated_at {
-                            merged_page.elements[idx] = other_el.clone();
+                            let prev_el = merged_page.elements[idx].clone();
+                            let mut next_el = other_el.clone();
+                            match (&prev_el.kind, &mut next_el.kind) {
+                                (
+                                    ElementKind::Image {
+                                        data_url: prev_url,
+                                        asset_id: prev_aid,
+                                        ..
+                                    },
+                                    ElementKind::Image {
+                                        data_url: next_url,
+                                        asset_id: next_aid,
+                                        ..
+                                    },
+                                ) => {
+                                    if next_aid.is_none() {
+                                        *next_aid = prev_aid.clone();
+                                    }
+                                    if next_url.is_empty()
+                                        && !prev_url.is_empty()
+                                        && (next_aid == prev_aid || prev_aid.is_none())
+                                    {
+                                        *next_url = prev_url.clone();
+                                    }
+                                }
+                                (
+                                    ElementKind::PdfDocument {
+                                        pages: prev_pages,
+                                        asset_id: prev_aid,
+                                        cover_asset_id: prev_cov,
+                                        ..
+                                    },
+                                    ElementKind::PdfDocument {
+                                        pages: next_pages,
+                                        asset_id: next_aid,
+                                        cover_asset_id: next_cov,
+                                        ..
+                                    },
+                                ) => {
+                                    if next_aid.is_none() {
+                                        *next_aid = prev_aid.clone();
+                                    }
+                                    if next_cov.is_none() {
+                                        *next_cov = prev_cov.clone();
+                                    }
+                                    if next_pages.is_empty() && !prev_pages.is_empty() {
+                                        *next_pages = prev_pages.clone();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            merged_page.elements[idx] = next_el;
                         }
                     } else {
                         idx_by_id.insert(other_el.id.clone(), merged_page.elements.len());
@@ -1147,6 +1206,7 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         natural_width,
                         natural_height,
                         crop,
+                        asset_id,
                     } => {
                         map.insert("type".into(), "image".into());
                         map.insert("status".into(), "saved".into());
@@ -1176,7 +1236,8 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                                     "dataUrl": data_url,
                                     "naturalWidth": natural_width,
                                     "naturalHeight": natural_height,
-                                    "crop": crop
+                                    "crop": crop,
+                                    "assetId": asset_id
                                 }
                             }),
                         );
@@ -1188,6 +1249,8 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         total_pages,
                         natural_width,
                         natural_height,
+                        asset_id,
+                        cover_asset_id,
                     } => {
                         map.insert("type".into(), "image".into());
                         map.insert("status".into(), "saved".into());
@@ -1219,7 +1282,9 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                                     "currentPage": current_page,
                                     "totalPages": (*total_pages).max(pages.len()).max(1),
                                     "naturalWidth": natural_width,
-                                    "naturalHeight": natural_height
+                                    "naturalHeight": natural_height,
+                                    "assetId": asset_id,
+                                    "coverAssetId": cover_asset_id
                                 }
                             }),
                         );
@@ -1606,6 +1671,16 @@ pub fn import_notebook_or_excalidraw_json(
                                     .get("naturalHeight")
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(792) as u32;
+                                let asset_id = pdf_doc
+                                    .get("assetId")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string());
+                                let cover_asset_id = pdf_doc
+                                    .get("coverAssetId")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string());
                                 ElementKind::PdfDocument {
                                     filename,
                                     pages,
@@ -1613,6 +1688,8 @@ pub fn import_notebook_or_excalidraw_json(
                                     total_pages,
                                     natural_width: nw,
                                     natural_height: nh,
+                                    asset_id,
+                                    cover_asset_id,
                                 }
                             } else {
                                 let ps = cd.and_then(|c| c.get("pdfStudio"));
@@ -1650,11 +1727,18 @@ pub fn import_notebook_or_excalidraw_json(
                                     .and_then(|p| p.get("crop"))
                                     .or_else(|| cd.and_then(|c| c.get("crop")))
                                     .and_then(|v| serde_json::from_value::<ImageCrop>(v.clone()).ok());
+                                let asset_id = ps
+                                    .and_then(|p| p.get("assetId"))
+                                    .or_else(|| cd.and_then(|c| c.get("assetId")))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string());
                                 ElementKind::Image {
                                     data_url,
                                     natural_width: nw,
                                     natural_height: nh,
                                     crop,
+                                    asset_id,
                                 }
                             }
                         }

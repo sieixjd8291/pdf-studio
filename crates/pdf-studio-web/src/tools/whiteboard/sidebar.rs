@@ -1030,7 +1030,8 @@ pub fn NotebookSidebar(
                                         io_menu_open.set(false);
                                         notebook.with_untracked(|nb| {
                                             if let Some(page) = nb.active_page() {
-                                                let json = export_page_to_excalidraw_json(page);
+                                                let hydrated = hydrate_page_for_excalidraw(page);
+                                                let json = export_page_to_excalidraw_json(&hydrated);
                                                 let fname = format!(
                                                     "{}.excalidraw",
                                                     safe_filename(&page.name, "page")
@@ -1457,7 +1458,8 @@ pub fn NotebookSidebar(
                                                             }
                                                             Kind::Page => {
                                                                 if let Some(p) = nb.pages.iter().find(|p| p.id == export_id) {
-                                                                    let json = export_page_to_excalidraw_json(p);
+                                                                    let hydrated = hydrate_page_for_excalidraw(p);
+                                                                    let json = export_page_to_excalidraw_json(&hydrated);
                                                                     trigger_download_bytes(json.as_bytes(), "application/json", &format!("{stem}.excalidraw"));
                                                                     show_status(format!("Exported {stem}.excalidraw"));
                                                                 }
@@ -1874,4 +1876,44 @@ pub fn NotebookSidebar(
             </div>
         </aside>
     }
+}
+
+fn hydrate_page_for_excalidraw(page: &WhiteboardPage) -> WhiteboardPage {
+    let mut out = page.clone();
+    for el in &mut out.elements {
+        match &mut el.kind {
+            pdf_studio_core::whiteboard::ElementKind::Image { data_url, asset_id, .. } => {
+                if data_url.is_empty() {
+                    if let Some(url) = asset_id
+                        .as_deref()
+                        .and_then(crate::storage::get_wb_asset_data_url_sync)
+                    {
+                        *data_url = url;
+                    }
+                }
+            }
+            pdf_studio_core::whiteboard::ElementKind::PdfDocument {
+                pages,
+                cover_asset_id,
+                ..
+            } => {
+                let first_missing = pages.first().is_none_or(|s| s.is_empty());
+                if first_missing {
+                    if let Some(url) = super::renderer::get_cached_pdf_page_url(&el.id, 0).or_else(|| {
+                        cover_asset_id
+                            .as_deref()
+                            .and_then(crate::storage::get_wb_asset_data_url_sync)
+                    }) {
+                        if pages.is_empty() {
+                            pages.push(url);
+                        } else {
+                            pages[0] = url;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }

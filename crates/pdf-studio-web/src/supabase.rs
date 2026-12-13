@@ -1184,6 +1184,225 @@ thread_local! {
     static LAST_NOTEBOOK_ETAG: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static WHITEBOARD_RT_STATE: RefCell<Option<(String, wasm_bindgen::JsValue, Option<i32>)>> =
         RefCell::new(None);
+    static UPLOADED_WB_ASSETS: RefCell<HashMap<String, HashSet<String>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn detect_wb_mime(asset_id: &str, header_ct: Option<&str>, bytes: &[u8]) -> String {
+    if bytes.starts_with(b"%PDF-") || asset_id.starts_with("pdf_") {
+        return "application/pdf".to_string();
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif".to_string();
+    }
+    if let Some(ct) = header_ct
+        .map(|s| s.split(';').next().unwrap_or("").trim())
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+    {
+        return ct.to_string();
+    }
+    "image/png".to_string()
+}
+
+pub async fn upload_wb_asset_bytes(
+    uid: &str,
+    asset_id: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if uid.is_empty() || asset_id.is_empty() || bytes.is_empty() {
+        return Ok(());
+    }
+    let already_uploaded = UPLOADED_WB_ASSETS.with(|m| {
+        m.borrow()
+            .get(uid)
+            .map_or(false, |set| set.contains(asset_id))
+    });
+    if already_uploaded {
+        return Ok(());
+    }
+    let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) {
+        return Err("Cloud sync is not configured.".into());
+    }
+    if !is_online() {
+        return Err("Offline — waiting for connection.".into());
+    }
+    if get_access_token().is_none() && get_refresh_token().is_some() {
+        let _ = refresh_supabase_session().await;
+    }
+    if get_access_token().is_none() {
+        return Err("Not signed in.".into());
+    }
+    let Some(win) = web_sys::window() else {
+        return Err("Window unavailable".into());
+    };
+    let clean_mime = mime.trim();
+    let content_type = if clean_mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        clean_mime
+    };
+    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+
+    for attempt in 0..2 {
+        let u8_arr = js_sys::Uint8Array::from(bytes);
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("POST");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
+        let _ = headers.set("apikey", &anon_key);
+        let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
+        let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+        let _ = headers.set("Content-Type", content_type);
+        let _ = headers.set("x-upsert", "true");
+        let _ = headers.set("cache-control", "31536000");
+        opts.set_headers(&headers);
+        opts.set_body(&u8_arr.into());
+
+        let resp = fetch_with_timeout(&win, &url, &opts, 60_000)
+            .await
+            .map_err(|e| format!("Media upload timed out or failed: {e}"))?;
+        let status = resp.status();
+        if resp.ok() {
+            UPLOADED_WB_ASSETS.with(|m| {
+                m.borrow_mut()
+                    .entry(uid.to_string())
+                    .or_default()
+                    .insert(asset_id.to_string());
+            });
+            return Ok(());
+        }
+        if attempt == 0
+            && (status == 401 || status == 403 || status == 400)
+            && get_refresh_token().is_some()
+        {
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
+        }
+        return Err(format!("Media upload failed (HTTP {status})."));
+    }
+    Err("Media upload failed.".into())
+}
+
+pub async fn download_wb_asset_bytes(
+    uid: &str,
+    asset_id: &str,
+) -> Result<(String, Vec<u8>), String> {
+    if asset_id.is_empty() {
+        return Err("Missing asset ID.".into());
+    }
+    if let Some(hit) = crate::storage::get_wb_asset_bytes(asset_id).await {
+        return Ok(hit);
+    }
+    let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) {
+        return Err("Cloud sync is not configured.".into());
+    }
+    if !is_online() {
+        return Err("Offline — reconnect to load media.".into());
+    }
+    if get_access_token().is_none() && get_refresh_token().is_some() {
+        let _ = refresh_supabase_session().await;
+    }
+    if get_access_token().is_none() {
+        return Err("Sign in to load synced media.".into());
+    }
+    let Some(win) = web_sys::window() else {
+        return Err("Window unavailable".into());
+    };
+    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+
+    for attempt in 0..2 {
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("GET");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        let _ = js_sys::Reflect::set(
+            opts.as_ref(),
+            &wasm_bindgen::JsValue::from_str("cache"),
+            &wasm_bindgen::JsValue::from_str("force-cache"),
+        );
+        let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
+        let _ = headers.set("apikey", &anon_key);
+        let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
+        let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+        opts.set_headers(&headers);
+
+        let resp = fetch_with_timeout(&win, &url, &opts, 45_000)
+            .await
+            .map_err(|e| format!("Media fetch timed out or failed: {e}"))?;
+        let status = resp.status();
+        if status == 404 {
+            return Err("Synced media asset not found in cloud storage.".into());
+        }
+        if resp.ok() {
+            let header_ct = resp.headers().get("content-type").ok().flatten();
+            let buf_promise = resp
+                .array_buffer()
+                .map_err(|_| "Failed to read media body.".to_string())?;
+            let buf_val = JsFuture::from(buf_promise)
+                .await
+                .map_err(|_| "Failed to decode media body.".to_string())?;
+            let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
+            if bytes.is_empty() {
+                return Err("Downloaded media asset is empty.".into());
+            }
+            let mime = detect_wb_mime(asset_id, header_ct.as_deref(), &bytes);
+            crate::storage::cache_wb_asset_bytes(asset_id, &mime, bytes.clone());
+            UPLOADED_WB_ASSETS.with(|m| {
+                m.borrow_mut()
+                    .entry(uid.to_string())
+                    .or_default()
+                    .insert(asset_id.to_string());
+            });
+            return Ok((mime, bytes));
+        }
+        if attempt == 0
+            && (status == 401 || status == 403 || status == 400)
+            && get_refresh_token().is_some()
+        {
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
+        }
+        return Err(format!("Media fetch failed (HTTP {status})."));
+    }
+    Err("Media fetch failed.".into())
+}
+
+pub async fn sync_wb_assets_for_notebook(
+    uid: &str,
+    notebook: &pdf_studio_core::whiteboard::NotebookWorkspace,
+) -> Result<(), String> {
+    let asset_ids = crate::storage::collect_notebook_asset_ids(notebook);
+    for aid in asset_ids {
+        let already = UPLOADED_WB_ASSETS.with(|m| {
+            m.borrow()
+                .get(uid)
+                .map_or(false, |set| set.contains(&aid))
+        });
+        if already {
+            continue;
+        }
+        if let Some((mime, bytes)) = crate::storage::get_wb_asset_bytes(&aid).await {
+            upload_wb_asset_bytes(uid, &aid, &mime, &bytes).await?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn load_cloud_notebook_conditional(
@@ -1257,7 +1476,8 @@ pub async fn load_cloud_notebook_conditional(
             };
             let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
             let raw = decode_maybe_gzipped(&bytes);
-            if let Ok(payload) = serde_json::from_str::<CloudNotebookPayload>(&raw) {
+            if let Ok(mut payload) = serde_json::from_str::<CloudNotebookPayload>(&raw) {
+                crate::storage::offload_notebook_media_in_place(&mut payload.notebook);
                 if let Some(ref e) = etag {
                     LAST_NOTEBOOK_ETAG.with(|m| {
                         m.borrow_mut().insert(uid.to_string(), e.clone());
@@ -1316,8 +1536,9 @@ pub fn flush_cloud_notebook_keepalive(
     let Some(win) = web_sys::window() else {
         return;
     };
+    let compact_notebook = crate::storage::compact_notebook_for_storage(notebook);
     let payload = CloudNotebookPayload {
-        notebook: notebook.clone(),
+        notebook: compact_notebook,
         tombstones: tombstones.clone(),
     };
     let Ok(json) = serde_json::to_string(&payload) else {
@@ -1356,7 +1577,7 @@ pub fn flush_cloud_notebook_keepalive(
 
 pub fn enqueue_cloud_notebook_save_with_callback<F>(
     uid: String,
-    notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
+    mut notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
     tombstones: HashMap<String, u64>,
     on_complete: F,
 ) where
@@ -1370,6 +1591,8 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
         on_complete(Err("Not signed in.".into()));
         return;
     }
+    crate::storage::offload_notebook_media_in_place(&mut notebook);
+    let compact_notebook = crate::storage::compact_notebook_for_storage(&notebook);
     type SaveCallback = Box<dyn Fn(Result<CloudNotebookSaveOutcome, String>)>;
     // One writer per account. While an upload runs, coalesce into the latest snapshot + callback.
     thread_local! {
@@ -1383,7 +1606,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 uid.clone(),
                 Some((
                     CloudNotebookPayload {
-                        notebook,
+                        notebook: compact_notebook,
                         tombstones,
                     },
                     Box::new(on_complete),
@@ -1410,8 +1633,12 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 cb(Err("Offline — saved locally.".into()));
                 break;
             }
+            if let Err(err) = sync_wb_assets_for_notebook(&uid, &payload.notebook).await {
+                cb(Err(err));
+                continue;
+            }
             let known_etag = LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(&uid).cloned());
-            let (to_upload, merged_remote) = match load_cloud_notebook_conditional(
+            let (mut to_upload, merged_remote) = match load_cloud_notebook_conditional(
                 &uid,
                 known_etag.as_deref(),
             )
@@ -1433,15 +1660,17 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                             })
                             .or_insert(v);
                     }
-                    let merged_nb = pdf_studio_core::whiteboard::merge_notebooks(
+                    let mut merged_nb = pdf_studio_core::whiteboard::merge_notebooks(
                         &payload.notebook,
                         &remote_nb,
                         &merged_tombs,
                     );
-                    let remote_snapshot = Some((merged_nb.clone(), merged_tombs.clone()));
+                    crate::storage::offload_notebook_media_in_place(&mut merged_nb);
+                    let merged_compact = crate::storage::compact_notebook_for_storage(&merged_nb);
+                    let remote_snapshot = Some((merged_compact.clone(), merged_tombs.clone()));
                     (
                         CloudNotebookPayload {
-                            notebook: merged_nb,
+                            notebook: merged_compact,
                             tombstones: merged_tombs,
                         },
                         remote_snapshot,
@@ -1453,6 +1682,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                     continue;
                 }
             };
+            to_upload.notebook = crate::storage::compact_notebook_for_storage(&to_upload.notebook);
             let uploaded_ts = to_upload.notebook.updated_at;
             match serde_json::to_string(&to_upload) {
                 Ok(json) => {

@@ -23,4 +23,8 @@ elif command -v rustup >/dev/null 2>&1 && ! rustup show active-toolchain >/dev/n
     rustup default stable
 fi
 
-exec cargo run --locked -p pdf-studio-xtask -- build-web
+if [ -f "$PWD/Cargo.lock" ]; then
+    exec cargo run --locked -p pdf-studio-xtask -- build-web
+else
+    exec cargo run -p pdf-studio-xtask -- build-web
+fi

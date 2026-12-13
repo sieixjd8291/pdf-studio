@@ -1,0 +1,451 @@
+23:20:45.664 Running build in Washington, D.C., USA (East) – iad1
+23:20:45.664 Build machine configuration: 2 cores, 8 GB
+23:20:45.673 Retrieving list of deployment files...
+23:20:46.205 Downloading 255 deployment files...
+23:20:47.755 Restored build cache from previous deployment (6XkGb4irwm4751QNnHWkaxCiWRhk)
+23:20:48.318 Running "vercel build"
+23:20:48.327 Vercel CLI 68.9.0
+23:20:49.165 Skipping "install" command...
+23:20:49.308     Updating crates.io index
+23:20:50.143      Locking 322 packages to highest compatible versions
+23:20:50.159       Adding base64 v0.22.1 (available: v0.23.1)
+23:20:50.175       Adding generic-array v0.14.7 (available: v0.14.9)
+23:20:50.205       Adding leptos v0.7.8 (available: v0.8.23)
+23:20:50.219       Adding matchit v0.8.4 (available: v0.8.6)
+23:20:50.246       Adding reqwest v0.12.28 (available: v0.13.5)
+23:20:50.276       Adding sha2 v0.10.9 (available: v0.11.3)
+23:20:50.294       Adding tower-http v0.6.11 (available: v0.7.1)
+23:20:50.324  Downloading crates ...
+23:20:50.364   Downloaded serde_core v1.0.230
+23:20:50.369   Downloaded serde_json v1.0.157
+23:20:50.377   Downloaded memchr v2.8.4
+23:20:50.387    Compiling serde_core v1.0.230
+23:20:50.392    Compiling serde_json v1.0.157
+23:20:51.053    Compiling memchr v2.8.4
+23:20:54.131    Compiling pdf-studio-xtask v0.1.0 (/vercel/build/crates/pdf-studio-xtask)
+23:20:54.683     Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.39s
+23:20:54.773      Running `node_modules/.cache/rust-build/target-v2/debug/pdf-studio-xtask build-web`
+23:20:54.903 [xtask] Building pure-Rust Leptos WASM bundle into dist/ via Trunk...
+23:20:54.915 2026-12-13T17:50:54.915028Z  INFO 🚀 Starting trunk 0.21.14
+23:20:54.915 2026-12-13T17:50:54.915360Z  INFO 📦 starting build
+23:20:54.973 2026-12-13T17:50:54.972916Z  INFO ⏫ Found an update of trunk: 0.21.14 -> 0.22.2
+23:20:55.846    Compiling memchr v2.8.4
+23:20:55.849    Compiling serde_core v1.0.230
+23:20:56.000    Compiling serde_derive v1.0.230
+23:20:56.608    Compiling pin-project-lite v0.2.19
+23:20:59.196    Compiling serde v1.0.230
+23:20:59.265    Compiling futures-util v0.3.34
+23:21:00.040    Compiling smallvec v1.16.6
+23:21:00.396    Compiling unicode-segmentation v1.14.0
+23:21:00.813    Compiling serde_json v1.0.157
+23:21:00.944    Compiling parking_lot_core v0.9.12
+23:21:01.179    Compiling proc-macro-utils v0.10.0
+23:21:01.651    Compiling event-listener v5.4.2
+23:21:01.925    Compiling throw_error v0.2.0
+23:21:02.057    Compiling crc32fast v1.5.6
+23:21:02.185    Compiling anyhow v1.0.105
+23:21:02.353    Compiling js-sys v0.3.107
+23:21:02.473    Compiling futures-executor v0.3.34
+23:21:03.269    Compiling futures v0.3.34
+23:21:03.323    Compiling event-listener-strategy v0.5.4
+23:21:05.322    Compiling convert_case v0.7.1
+23:21:05.559    Compiling hydration_context v0.2.1
+23:21:06.272    Compiling icu_normalizer v2.4.0
+23:21:07.213    Compiling async-lock v3.5.0
+23:21:07.857    Compiling convert_case v0.6.0
+23:21:08.241    Compiling hashbrown v0.17.2
+23:21:08.718    Compiling rustc-hash v2.1.4
+23:21:08.761    Compiling indexmap v2.15.0
+23:21:09.440    Compiling server_fn_macro v0.7.8
+23:21:10.025    Compiling flate2 v1.1.11
+23:21:10.640    Compiling wasm-bindgen-futures v0.4.80
+23:21:10.671    Compiling web-sys v0.3.107
+23:21:12.076    Compiling any_spawner v0.2.0
+23:21:12.290    Compiling idna_adapter v1.2.2
+23:21:12.355    Compiling reactive_stores_macro v0.1.8
+23:21:12.976    Compiling manyhow-macros v0.11.4
+23:21:13.307    Compiling quote-use-macros v0.8.4
+23:21:13.618    Compiling parking_lot v0.12.5
+23:21:14.191    Compiling aho-corasick v1.1.5
+23:21:16.803    Compiling pin-project-internal v1.2.0
+23:21:17.447    Compiling regex-syntax v0.8.12
+23:21:20.677    Compiling getrandom v0.4.4
+23:21:20.770    Compiling bytes v1.12.2
+23:21:21.663    Compiling http v1.6.0
+23:21:22.820    Compiling toml_parser v1.1.7+spec-1.1.0
+23:21:23.805    Compiling regex-automata v0.4.19
+23:21:26.448    Compiling reactive_graph v0.1.8
+23:21:28.641    Compiling reactive_stores v0.1.8
+23:21:29.185    Compiling gloo-utils v0.2.0
+23:21:29.310    Compiling pin-project v1.2.0
+23:21:29.397    Compiling quote-use v0.8.4
+23:21:29.424    Compiling manyhow v0.11.4
+23:21:29.494    Compiling idna v1.1.0
+23:21:30.636    Compiling form_urlencoded v1.2.3
+23:21:30.745    Compiling either_of v0.1.9
+23:21:31.763    Compiling oco_ref v0.2.1
+23:21:32.304    Compiling zune-core v0.5.4
+23:21:32.448    Compiling pxfm v0.2.1
+23:21:33.604    Compiling moxcms v0.8.2
+23:21:37.885    Compiling attribute-derive-macro v0.10.5
+23:21:38.820    Compiling tachys v0.1.9
+23:21:40.561    Compiling png v0.18.1
+23:21:42.533    Compiling walkdir v2.5.1
+23:21:42.726    Compiling dashmap v6.2.1
+23:21:43.043    Compiling toml v1.2.3+spec-1.1.0
+23:21:43.820    Compiling image-webp v0.2.5
+23:21:45.750    Compiling zune-jpeg v0.5.15
+23:21:47.211    Compiling url v2.5.9
+23:21:48.482    Compiling gloo-net v0.6.0
+23:21:48.644    Compiling wasm-streams v0.4.2
+23:21:49.000    Compiling regex v1.13.2
+23:21:49.740    Compiling serde_qs v0.13.0
+23:21:50.275    Compiling server_fn_macro_default v0.7.8
+23:21:50.457    Compiling server_fn v0.7.8
+23:21:50.754    Compiling image v0.25.10
+23:21:51.171    Compiling config v0.15.27
+23:21:53.766    Compiling uuid v1.29.3
+23:21:54.052    Compiling leptos_hot_reload v0.7.8
+23:21:54.793    Compiling attribute-derive v0.10.5
+23:21:55.525    Compiling codee v0.3.5
+23:21:55.716    Compiling leptos_macro v0.7.9
+23:21:57.651    Compiling leptos_server v0.7.8
+23:21:59.840    Compiling leptos_config v0.7.8
+23:22:01.016    Compiling leptos_dom v0.7.8
+23:22:01.266    Compiling leptos v0.7.8
+23:22:02.425    Compiling pdf-studio-export v0.1.0 (/vercel/build/crates/pdf-studio-export)
+23:22:03.038    Compiling pdf-studio-orient v0.1.0 (/vercel/build/crates/pdf-studio-orient)
+23:22:03.399    Compiling pdf-studio-core v0.1.0 (/vercel/build/crates/pdf-studio-core)
+23:22:04.931    Compiling pdf-studio-cv v0.1.0 (/vercel/build/crates/pdf-studio-cv)
+23:22:07.431    Compiling handwriting-engine v0.1.0 (/vercel/build/rust/handwriting-engine)
+23:22:12.073    Compiling pdf-studio-web v0.1.0 (/vercel/build/crates/pdf-studio-web)
+23:22:15.198 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.198     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8219:53
+23:22:15.198      |
+23:22:15.198 8219 | ...                   decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+23:22:15.198      |                       ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.198      |
+23:22:15.198 help: consider importing this function
+23:22:15.198      |
+23:22:15.198   10 + use crate::storage::decode_base64_data_url;
+23:22:15.199      |
+23:22:15.199 
+23:22:15.207 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.207     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8247:75
+23:22:15.207      |
+23:22:15.207 8247 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.207      |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.207      |
+23:22:15.207 help: consider importing this function
+23:22:15.207      |
+23:22:15.209   10 + use crate::storage::decode_base64_data_url;
+23:22:15.209      |
+23:22:15.209 
+23:22:15.216 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.216     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8252:71
+23:22:15.216      |
+23:22:15.217 8252 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.217      |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.217      |
+23:22:15.217 help: consider importing this function
+23:22:15.217      |
+23:22:15.217   10 + use crate::storage::decode_base64_data_url;
+23:22:15.217      |
+23:22:15.217 
+23:22:15.225 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.225     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8389:53
+23:22:15.225      |
+23:22:15.225 8389 | ...                   decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+23:22:15.225      |                       ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.225      |
+23:22:15.225 help: consider importing this function
+23:22:15.225      |
+23:22:15.225   10 + use crate::storage::decode_base64_data_url;
+23:22:15.225      |
+23:22:15.225 
+23:22:15.233 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.234     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8417:75
+23:22:15.234      |
+23:22:15.234 8417 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.234      |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.234      |
+23:22:15.234 help: consider importing this function
+23:22:15.234      |
+23:22:15.234   10 + use crate::storage::decode_base64_data_url;
+23:22:15.234      |
+23:22:15.234 
+23:22:15.242 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.242     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8422:71
+23:22:15.242      |
+23:22:15.242 8422 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.242      |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.242      |
+23:22:15.242 help: consider importing this function
+23:22:15.242      |
+23:22:15.242   10 + use crate::storage::decode_base64_data_url;
+23:22:15.242      |
+23:22:15.242 
+23:22:15.250 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.251      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10541:73
+23:22:15.251       |
+23:22:15.251 10541 | ...                   decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+23:22:15.251       |                       ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.251       |
+23:22:15.251 help: consider importing this function
+23:22:15.251       |
+23:22:15.252    10 + use crate::storage::decode_base64_data_url;
+23:22:15.252       |
+23:22:15.252 
+23:22:15.259 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.260      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10569:95
+23:22:15.260       |
+23:22:15.260 10569 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.260       |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.260       |
+23:22:15.260 help: consider importing this function
+23:22:15.260       |
+23:22:15.260    10 + use crate::storage::decode_base64_data_url;
+23:22:15.261       |
+23:22:15.261 
+23:22:15.268 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.268      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10574:91
+23:22:15.268       |
+23:22:15.268 10574 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.268       |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.268       |
+23:22:15.268 help: consider importing this function
+23:22:15.268       |
+23:22:15.268    10 + use crate::storage::decode_base64_data_url;
+23:22:15.268       |
+23:22:15.268 
+23:22:15.276 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.276      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10706:73
+23:22:15.277       |
+23:22:15.277 10706 | ...                   decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+23:22:15.277       |                       ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.277       |
+23:22:15.278 help: consider importing this function
+23:22:15.278       |
+23:22:15.279    10 + use crate::storage::decode_base64_data_url;
+23:22:15.279       |
+23:22:15.279 
+23:22:15.284 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.284      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10734:95
+23:22:15.284       |
+23:22:15.285 10734 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.285       |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.285       |
+23:22:15.285 help: consider importing this function
+23:22:15.285       |
+23:22:15.285    10 + use crate::storage::decode_base64_data_url;
+23:22:15.285       |
+23:22:15.285 
+23:22:15.291 error[E0425]: cannot find function `decode_base64_data_url` in this scope
+23:22:15.291      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10739:91
+23:22:15.291       |
+23:22:15.291 10739 | ...                   .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+23:22:15.291       |                                     ^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+23:22:15.291       |
+23:22:15.291 help: consider importing this function
+23:22:15.291       |
+23:22:15.291    10 + use crate::storage::decode_base64_data_url;
+23:22:15.291       |
+23:22:15.291 
+23:22:56.180 error[E0308]: mismatched types
+23:22:56.180     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8256:87
+23:22:56.180      |
+23:22:56.180 8256 | ...                   cache_wb_asset_bytes(&img_aid, &mime, bytes);
+23:22:56.180      |                       --------------------                  ^^^^^ expected `Vec<u8>`, found `[u8]`
+23:22:56.180      |                       |
+23:22:56.180      |                       arguments to this function are incorrect
+23:22:56.180      |
+23:22:56.180      = note: expected struct `Vec<u8>`
+23:22:56.180                  found slice `[u8]`
+23:22:56.180 note: function defined here
+23:22:56.180     --> crates/pdf-studio-web/src/storage.rs:754:8
+23:22:56.181      |
+23:22:56.181  754 | pub fn cache_wb_asset_bytes(asset_id: &str, mime: &str, bytes: Vec<u8>) {
+23:22:56.181      |        ^^^^^^^^^^^^^^^^^^^^                             --------------
+23:22:56.181 help: try using a conversion method
+23:22:56.181      |
+23:22:56.181 8256 |                                                 cache_wb_asset_bytes(&img_aid, &mime, bytes.to_vec());
+23:22:56.181      |                                                                                            +++++++++
+23:22:56.181 
+23:22:56.267 error[E0308]: mismatched types
+23:22:56.267     --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8426:87
+23:22:56.267      |
+23:22:56.267 8426 | ...                   cache_wb_asset_bytes(&img_aid, &mime, bytes);
+23:22:56.267      |                       --------------------                  ^^^^^ expected `Vec<u8>`, found `[u8]`
+23:22:56.267      |                       |
+23:22:56.267      |                       arguments to this function are incorrect
+23:22:56.267      |
+23:22:56.267      = note: expected struct `Vec<u8>`
+23:22:56.267                  found slice `[u8]`
+23:22:56.267 note: function defined here
+23:22:56.267     --> crates/pdf-studio-web/src/storage.rs:754:8
+23:22:56.267      |
+23:22:56.267  754 | pub fn cache_wb_asset_bytes(asset_id: &str, mime: &str, bytes: Vec<u8>) {
+23:22:56.267      |        ^^^^^^^^^^^^^^^^^^^^                             --------------
+23:22:56.267 help: try using a conversion method
+23:22:56.267      |
+23:22:56.268 8426 |                                                 cache_wb_asset_bytes(&img_aid, &mime, bytes.to_vec());
+23:22:56.268      |                                                                                            +++++++++
+23:22:56.268 
+23:22:58.460 error[E0308]: mismatched types
+23:22:58.460      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10578:107
+23:22:58.460       |
+23:22:58.460 10578 | ...                   cache_wb_asset_bytes(&img_aid, &mime, bytes);
+23:22:58.460       |                       --------------------                  ^^^^^ expected `Vec<u8>`, found `[u8]`
+23:22:58.460       |                       |
+23:22:58.460       |                       arguments to this function are incorrect
+23:22:58.460       |
+23:22:58.460       = note: expected struct `Vec<u8>`
+23:22:58.460                   found slice `[u8]`
+23:22:58.460 note: function defined here
+23:22:58.460      --> crates/pdf-studio-web/src/storage.rs:754:8
+23:22:58.460       |
+23:22:58.460   754 | pub fn cache_wb_asset_bytes(asset_id: &str, mime: &str, bytes: Vec<u8>) {
+23:22:58.460       |        ^^^^^^^^^^^^^^^^^^^^                             --------------
+23:22:58.460 help: try using a conversion method
+23:22:58.460       |
+23:22:58.460 10578 |                                                                     cache_wb_asset_bytes(&img_aid, &mime, bytes.to_vec());
+23:22:58.460       |                                                                                                                +++++++++
+23:22:58.460 
+23:22:58.492 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.493      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10581:80
+23:22:58.493       |
+23:22:58.493 10581 | ...                   batch_urls.push(u);
+23:22:58.493       |                                  ^^^^ - `_` doesn't satisfy the trait bound
+23:22:58.493       |                                  |
+23:22:58.493       |                                  doesn't have a size known at compile-time
+23:22:58.493       |
+23:22:58.493       = help: the trait `Sized` is not implemented for `str`
+23:22:58.493 note: required by a bound in `Vec::<T, A>::push`
+23:22:58.493      --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:962:4
+23:22:58.493 help: consider borrowing this argument
+23:22:58.493       |
+23:22:58.493 10581 |                                                                     batch_urls.push(&u);
+23:22:58.493       |                                                                                     +
+23:22:58.493 help: consider mutably borrowing this argument
+23:22:58.493       |
+23:22:58.493 10581 |                                                                     batch_urls.push(&mut u);
+23:22:58.493       |                                                                                     ++++
+23:22:58.493 
+23:22:58.493 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.493      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10528:82
+23:22:58.493       |
+23:22:58.493 10528 | ...                   let mut batch_urls = Vec::new();
+23:22:58.493       |                                            ^^^ doesn't have a size known at compile-time
+23:22:58.493       |
+23:22:58.493       = help: the trait `Sized` is not implemented for `str`
+23:22:58.493 note: required by an implicit `Sized` bound in `Vec`
+23:22:58.493      --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:442:0
+23:22:58.493 
+23:22:58.493 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.493      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10528:82
+23:22:58.493       |
+23:22:58.493 10528 | ...                   let mut batch_urls = Vec::new();
+23:22:58.495       |                                            ^^^^^^^^^^ doesn't have a size known at compile-time
+23:22:58.495       |
+23:22:58.495       = help: the trait `Sized` is not implemented for `str`
+23:22:58.495 note: required by a bound in `Vec::<T>::new`
+23:22:58.496      --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:470:4
+23:22:58.496 
+23:22:58.496 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.496      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10626:70
+23:22:58.496       |
+23:22:58.496 10626 | ...                   for u in &batch_urls {
+23:22:58.496       |                                ^^^^^^^^^^^ doesn't have a size known at compile-time
+23:22:58.496       |
+23:22:58.496       = help: the trait `Sized` is not implemented for `str`
+23:22:58.498       = note: required for `std::slice::Iter<'_, str>` to implement `std::iter::Iterator`
+23:22:58.498 
+23:22:58.621 error[E0308]: mismatched types
+23:22:58.621      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10743:107
+23:22:58.621       |
+23:22:58.621 10743 | ...                   cache_wb_asset_bytes(&img_aid, &mime, bytes);
+23:22:58.622       |                       --------------------                  ^^^^^ expected `Vec<u8>`, found `[u8]`
+23:22:58.622       |                       |
+23:22:58.622       |                       arguments to this function are incorrect
+23:22:58.622       |
+23:22:58.622       = note: expected struct `Vec<u8>`
+23:22:58.622                   found slice `[u8]`
+23:22:58.622 note: function defined here
+23:22:58.623      --> crates/pdf-studio-web/src/storage.rs:754:8
+23:22:58.623       |
+23:22:58.623   754 | pub fn cache_wb_asset_bytes(asset_id: &str, mime: &str, bytes: Vec<u8>) {
+23:22:58.623       |        ^^^^^^^^^^^^^^^^^^^^                             --------------
+23:22:58.623 help: try using a conversion method
+23:22:58.623       |
+23:22:58.623 10743 |                                                                     cache_wb_asset_bytes(&img_aid, &mime, bytes.to_vec());
+23:22:58.623       |                                                                                                                +++++++++
+23:22:58.623 
+23:22:58.648 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.648      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10746:80
+23:22:58.648       |
+23:22:58.648 10746 | ...                   batch_urls.push(u);
+23:22:58.648       |                                  ^^^^ - `_` doesn't satisfy the trait bound
+23:22:58.648       |                                  |
+23:22:58.648       |                                  doesn't have a size known at compile-time
+23:22:58.648       |
+23:22:58.648       = help: the trait `Sized` is not implemented for `str`
+23:22:58.648 note: required by a bound in `Vec::<T, A>::push`
+23:22:58.648      --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:962:4
+23:22:58.648 help: consider borrowing this argument
+23:22:58.648       |
+23:22:58.648 10746 |                                                                     batch_urls.push(&u);
+23:22:58.648       |                                                                                     +
+23:22:58.648 help: consider mutably borrowing this argument
+23:22:58.648       |
+23:22:58.648 10746 |                                                                     batch_urls.push(&mut u);
+23:22:58.648       |                                                                                     ++++
+23:22:58.648 
+23:22:58.652 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.653      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10693:82
+23:22:58.653       |
+23:22:58.653 10693 | ...                   let mut batch_urls = Vec::new();
+23:22:58.653       |                                            ^^^ doesn't have a size known at compile-time
+23:22:58.653       |
+23:22:58.653       = help: the trait `Sized` is not implemented for `str`
+23:22:58.653 note: required by an implicit `Sized` bound in `Vec`
+23:22:58.653      --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:442:0
+23:22:58.653 
+23:22:58.653 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.653      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10693:82
+23:22:58.653       |
+23:22:58.653 10693 | ...                   let mut batch_urls = Vec::new();
+23:22:58.654       |                                            ^^^^^^^^^^ doesn't have a size known at compile-time
+23:22:58.654       |
+23:22:58.654       = help: the trait `Sized` is not implemented for `str`
+23:22:58.654 note: required by a bound in `Vec::<T>::new`
+23:22:58.654      --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:470:4
+23:22:58.654 
+23:22:58.654 error[E0277]: the size for values of type `str` cannot be known at compilation time
+23:22:58.654      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10786:82
+23:22:58.654       |
+23:22:58.654 10786 | ...                   for u in &urls {
+23:22:58.654       |                                ^^^^^ doesn't have a size known at compile-time
+23:22:58.654       |
+23:22:58.654       = help: the trait `Sized` is not implemented for `str`
+23:22:58.654       = note: required for `std::slice::Iter<'_, str>` to implement `std::iter::Iterator`
+23:22:58.654 
+23:23:12.784 Some errors have detailed explanations: E0277, E0308, E0425.
+23:23:12.784 For more information about an error, try `rustc --explain E0277`.
+23:23:12.832 error: could not compile `pdf-studio-web` (lib) due to 24 previous errors
+23:23:12.858 2026-12-13T17:53:12.857810Z ERROR ❌ error
+23:23:12.858 error from build pipeline
+23:23:12.858 
+23:23:12.858 Caused by:
+23:23:12.858     0: HTML build pipeline failed (1 errors), showing first
+23:23:12.858     1: error from asset pipeline
+23:23:12.858     2: running cargo build
+23:23:12.858     3: error during cargo build execution
+23:23:12.858     4: cargo call to executable 'cargo' with args: '["build", "--target=wasm32-unknown-unknown", "--manifest-path", "/vercel/build/crates/pdf-studio-web/Cargo.toml", "--release", "--locked", "--bin", "pdf-studio-web"]' returned a bad status: exit status: 101
+23:23:12.858 2026-12-13T17:53:12.857857Z ERROR error from build pipeline
+23:23:12.858 2026-12-13T17:53:12.857862Z  INFO   1: HTML build pipeline failed (1 errors), showing first
+23:23:12.858 2026-12-13T17:53:12.857866Z  INFO   2: error from asset pipeline
+23:23:12.858 2026-12-13T17:53:12.857869Z  INFO   3: running cargo build
+23:23:12.858 2026-12-13T17:53:12.857872Z  INFO   4: error during cargo build execution
+23:23:12.858 2026-12-13T17:53:12.857875Z  INFO   5: cargo call to executable 'cargo' with args: '["build", "--target=wasm32-unknown-unknown", "--manifest-path", "/vercel/build/crates/pdf-studio-web/Cargo.toml", "--release", "--locked", "--bin", "pdf-studio-web"]' returned a bad status: exit status: 101
+23:23:12.860 [xtask] Command `trunk build --release --locked` exited with exit status: 1
+23:23:12.864 Error: [BUILD_UTILS_SPAWN_1] Command "sh vercel-build.sh" exited with 1

@@ -12,9 +12,13 @@ use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::toast::use_toast;
 use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
-use crate::storage::{load_local_notebook, next_uid, now_ms, save_local_notebook};
+use crate::storage::{
+    cache_wb_asset_bytes, compute_wb_asset_id, decode_base64_data_url, encode_bytes_to_data_url,
+    get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync, load_local_notebook,
+    next_uid, now_ms, offload_notebook_media_in_place, save_local_notebook,
+};
 use crate::supabase::{
-    connect_whiteboard_realtime, disconnect_whiteboard_realtime,
+    connect_whiteboard_realtime, disconnect_whiteboard_realtime, download_wb_asset_bytes,
     enqueue_cloud_notebook_save_with_callback, flush_cloud_notebook_keepalive,
     load_cloud_notebook_conditional, use_auth, CloudNotebookFetch,
 };
@@ -48,17 +52,16 @@ use pdf_studio_core::whiteboard::{
 };
 use renderer::{
     clear_overlay_canvas, minimap_viewport_rect, preload_whiteboard_image,
-    render_active_stroke_to_overlay, render_cursor_to_overlay,
-    render_eraser_overlay,
+    render_active_stroke_to_overlay, render_cursor_to_overlay, render_eraser_overlay,
     render_minimap, render_page_to_canvas, render_pan_preview_from_cache,
     render_single_element_overlay, snapshot_canvas_to_cache, sync_text_element_bounds,
-    BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
+    AssetLoadStatus, BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
 };
 use sidebar::{NotebookSidebar, SidebarTab};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlInputElement};
@@ -177,6 +180,58 @@ async fn measure_image_data_url(data_url: &str) -> Option<(u32, u32)> {
     } else {
         None
     }
+}
+
+thread_local! {
+    static PDF_HANDLE_OPENING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+async fn ensure_pdf_live_handle(
+    el_id: &str,
+    pdf_asset_id: Option<&str>,
+    uid_opt: Option<&str>,
+) -> Result<u32, String> {
+    if let Some(h) = renderer::get_live_pdf_handle(el_id) {
+        return Ok(h);
+    }
+    let Some(aid) = pdf_asset_id.filter(|s| !s.is_empty()) else {
+        return Err("Re-import PDF to view or extract pages".to_string());
+    };
+    while PDF_HANDLE_OPENING.with(|s| s.borrow().contains(el_id)) {
+        crate::pdf_interop::yield_to_ui().await;
+        if let Some(h) = renderer::get_live_pdf_handle(el_id) {
+            return Ok(h);
+        }
+    }
+    if let Some(h) = renderer::get_live_pdf_handle(el_id) {
+        return Ok(h);
+    }
+    struct OpenGuard(String);
+    impl Drop for OpenGuard {
+        fn drop(&mut self) {
+            PDF_HANDLE_OPENING.with(|s| {
+                s.borrow_mut().remove(&self.0);
+            });
+        }
+    }
+    PDF_HANDLE_OPENING.with(|s| {
+        s.borrow_mut().insert(el_id.to_string());
+    });
+    let _guard = OpenGuard(el_id.to_string());
+
+    let bytes = if let Some((_, b)) = get_wb_asset_bytes(aid).await {
+        b
+    } else if let Some(uid) = uid_opt {
+        let (_, b) = download_wb_asset_bytes(uid, aid).await?;
+        b
+    } else {
+        return Err("Sign in to load synced PDF".to_string());
+    };
+
+    let arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let (handle, _) = crate::pdf_interop::open_raster_pdf_document(arr).await?;
+    renderer::register_live_pdf_handle(el_id, handle);
+    Ok(handle)
 }
 
 #[derive(Clone)]
@@ -434,7 +489,7 @@ fn extract_coalesced_samples(
         }
         let clean_p = if p.is_finite() { p } else { 0.5 };
         if let Some(&(px, py, _, prev_ts)) = out.last() {
-            if (sx - px).hypot(sy - py) < 0.05 {
+            if (sx - px).hypot(sy - py) < 0.45 {
                 return;
             }
             let mono_ts = if ts.is_finite() && ts >= prev_ts {
@@ -483,8 +538,9 @@ fn extract_coalesced_samples(
     out
 }
 
-/// Synthesizes smooth, dt-safe EMA-damped pressure from velocity when hardware
-/// reports constant mouse pressure, or spike-filtered EMA pressure for tablet/stylus input.
+/// Synthesizes smooth, dt-safe EMA-damped pressure from velocity for mouse/touch input,
+/// or strong spike-filtered EMA pressure for true stylus (`is_pen`) hardware.
+/// Touch input deliberately ignores noisy Android hardware touch pressure values.
 fn resolve_brush_pressure_damped(
     raw_pressure: f64,
     dist_world: f64,
@@ -495,28 +551,23 @@ fn resolve_brush_pressure_damped(
     let prev = if prev_pressure.is_finite() {
         prev_pressure.clamp(0.15, 1.0)
     } else {
-        0.5
+        0.52
     };
     if is_pen {
         // Filter out noisy zero/spiking Android tablet stylus pressure glitches by holding EMA
         if !raw_pressure.is_finite() || raw_pressure <= 0.01 || raw_pressure > 1.0 {
             return prev;
         }
-        let target = raw_pressure.clamp(0.15, 1.0);
-        let damped = prev * 0.72 + target * 0.28;
-        let max_delta = 0.12;
-        return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.15, 1.0);
+        let target = raw_pressure.clamp(0.18, 1.0);
+        let damped = prev * 0.78 + target * 0.22;
+        let max_delta = 0.08;
+        return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.18, 1.0);
     }
-    if raw_pressure.is_finite() && raw_pressure > 0.01 && (raw_pressure - 0.5).abs() > 0.02 {
-        let target = raw_pressure.clamp(0.15, 1.0);
-        let damped = prev * 0.62 + target * 0.38;
-        return (prev + (damped - prev).clamp(-0.16, 0.16)).clamp(0.15, 1.0);
-    }
-    // Clamp dt so coalesced event bursts (dt ~ 0ms) never cause velocity/width spikes
+    // Clamp dt so coalesced event bursts (dt ~ 0ms) or Android frame stalls never cause width spikes
     let safe_dt = dt_ms.clamp(4.0, 64.0);
     let velocity = (dist_world / safe_dt).clamp(0.0, 2.8);
     let target = (0.72 - velocity * 0.22).clamp(0.28, 0.76);
-    (prev * 0.72 + target * 0.28).clamp(0.26, 0.78)
+    (prev * 0.74 + target * 0.26).clamp(0.26, 0.78)
 }
 
 #[derive(Clone, Debug)]
@@ -998,6 +1049,185 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let upload_in_flight = StoredValue::new(false);
+    let inflight_image_assets: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let inflight_pdf_pages: Arc<Mutex<HashSet<(String, usize)>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+
+    let ensure_image_asset_hydrated: Arc<dyn Fn(String) + Send + Sync> = {
+        let inflight = Arc::clone(&inflight_image_assets);
+        Arc::new(move |aid: String| {
+            if aid.is_empty()
+                || matches!(
+                    renderer::get_wb_asset_load_state(&aid),
+                    Some(AssetLoadStatus::Failed(_))
+                )
+            {
+                return;
+            }
+            let already = inflight
+                .lock()
+                .map(|s| s.contains(&aid))
+                .unwrap_or(false);
+            if already {
+                return;
+            }
+            if let Ok(mut s) = inflight.lock() {
+                s.insert(aid.clone());
+            }
+            let inflight_inner = Arc::clone(&inflight);
+            let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
+            wasm_bindgen_futures::spawn_local(async move {
+                let res_url = if let Some(url) = get_wb_asset_data_url(&aid).await {
+                    Ok(url)
+                } else if let Some(uid) = uid_opt {
+                    download_wb_asset_bytes(&uid, &aid)
+                        .await
+                        .map(|(mime, bytes)| encode_bytes_to_data_url(&mime, &bytes))
+                } else {
+                    Err("Sign in to load synced image".to_string())
+                };
+                match res_url {
+                    Ok(url) => {
+                        renderer::set_wb_asset_load_state(&aid, None);
+                        preload_whiteboard_image(&url, move || {
+                            scene_cache_sig.set_value(None);
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        });
+                        scene_cache_sig.set_value(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    }
+                    Err(msg) => {
+                        renderer::set_wb_asset_load_state(&aid, Some(AssetLoadStatus::Failed(msg)));
+                        scene_cache_sig.set_value(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    }
+                }
+                if let Ok(mut s) = inflight_inner.lock() {
+                    s.remove(&aid);
+                }
+            });
+        })
+    };
+
+    let request_pdf_page_render: Arc<dyn Fn(String, usize, Option<String>, Option<String>) + Send + Sync> = {
+        let inflight = Arc::clone(&inflight_pdf_pages);
+        Arc::new(move |el_id: String, page_idx: usize, pdf_asset_id: Option<String>, cover_asset_id: Option<String>| {
+            if matches!(
+                renderer::get_pdf_page_load_state(&el_id, page_idx),
+                Some(AssetLoadStatus::Failed(_))
+            ) {
+                return;
+            }
+            let key = (el_id.clone(), page_idx);
+            let already = inflight
+                .lock()
+                .map(|s| s.contains(&key))
+                .unwrap_or(false);
+            if already {
+                return;
+            }
+            if let Ok(mut s) = inflight.lock() {
+                s.insert(key.clone());
+            }
+            let inflight_inner = Arc::clone(&inflight);
+            let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
+            wasm_bindgen_futures::spawn_local(async move {
+                if page_idx == 0 {
+                    if let Some(cov_id) = cover_asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        let cov_url = if let Some(u) = get_wb_asset_data_url(cov_id).await {
+                            Some(u)
+                        } else if let Some(ref uid) = uid_opt {
+                            download_wb_asset_bytes(uid, cov_id)
+                                .await
+                                .ok()
+                                .map(|(mime, bytes)| encode_bytes_to_data_url(&mime, &bytes))
+                        } else {
+                            None
+                        };
+                        if let Some(url) = cov_url {
+                            renderer::cache_pdf_page_url(&el_id, 0, url.clone());
+                            preload_whiteboard_image(&url, move || {
+                                scene_cache_sig.set_value(None);
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            });
+                            scene_cache_sig.set_value(None);
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            if let Ok(mut s) = inflight_inner.lock() {
+                                s.remove(&key);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                match ensure_pdf_live_handle(&el_id, pdf_asset_id.as_deref(), uid_opt.as_deref()).await {
+                    Ok(handle) => {
+                        match crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                            handle,
+                            (page_idx + 1) as u32,
+                            2.0,
+                            1800,
+                            0.88,
+                        )
+                        .await
+                        {
+                            Ok(jpg) => {
+                                let url = encode_bytes_to_data_url("image/jpeg", &jpg);
+                                renderer::cache_pdf_page_url(&el_id, page_idx, url.clone());
+                                preload_whiteboard_image(&url, move || {
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                });
+                                scene_cache_sig.set_value(None);
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+
+                                // Soft background prefetch for the next page
+                                let next_pg = page_idx + 1;
+                                if renderer::get_cached_pdf_page_url(&el_id, next_pg).is_none() {
+                                    crate::pdf_interop::yield_to_ui().await;
+                                    if let Ok(next_jpg) =
+                                        crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                            handle,
+                                            (next_pg + 1) as u32,
+                                            1.15,
+                                            960,
+                                            0.76,
+                                        )
+                                        .await
+                                    {
+                                        let next_url =
+                                            encode_bytes_to_data_url("image/jpeg", &next_jpg);
+                                        renderer::cache_pdf_page_url(&el_id, next_pg, next_url);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                renderer::set_pdf_page_load_state(
+                                    &el_id,
+                                    page_idx,
+                                    Some(AssetLoadStatus::Failed(err)),
+                                );
+                                scene_cache_sig.set_value(None);
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        renderer::set_pdf_page_load_state(
+                            &el_id,
+                            page_idx,
+                            Some(AssetLoadStatus::Failed(msg)),
+                        );
+                        scene_cache_sig.set_value(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    }
+                }
+                if let Ok(mut s) = inflight_inner.lock() {
+                    s.remove(&key);
+                }
+            });
+        })
+    };
 
     // Fast coalescing local + cloud persistence: short 250ms debounce so edits flush rapidly
     // without stalling behind requestIdleCallback, and cloud_status only reports "synced"
@@ -1023,6 +1253,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             .is_some_and(|cur| cur.uid == uid)
                         {
                             upload_in_flight.set_value(false);
+                            let _ = cloud_status.try_set("local");
                             return;
                         }
                         match res {
@@ -1043,12 +1274,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                     }
                                 }
+                                upload_in_flight.set_value(false);
                                 if local_dirty_rev.get_value() == expected_rev {
-                                    upload_in_flight.set_value(false);
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
-                                } else {
-                                    upload_in_flight.set_value(false);
                                 }
                             }
                             Err(err) => {
@@ -1309,7 +1538,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         CloudNotebookFetch::Error(_) => {
-                            if show_syncing {
+                            if show_syncing || cloud_status.try_get_untracked() == Some("syncing") {
                                 let _ = cloud_status.try_set("error");
                             }
                         }
@@ -1339,18 +1568,31 @@ pub fn WhiteboardView() -> impl IntoView {
         if let Some(win) = web_sys::window() {
             let pull_interval = pull_cloud_now.clone();
             let flush_interval = flush_persist_now.clone();
+            let pull_flag_watchdog = pull_in_flight.clone();
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
                     .map(|d| !d.hidden())
                     .unwrap_or(true);
                 if visible {
-                    if local_dirty.get_value()
-                        && persist_timer.get_value().is_none()
-                        && !upload_in_flight.get_value()
-                        && !is_drawing_freehand.get_value()
-                    {
+                    let dirty = local_dirty.get_value();
+                    let no_timer = persist_timer.get_value().is_none();
+                    let not_uploading = !upload_in_flight.get_value();
+                    if dirty && no_timer && not_uploading && !is_drawing_freehand.get_value() {
                         flush_interval(local_dirty_rev.get_value(), false);
+                    } else if cloud_status.try_get_untracked() == Some("syncing")
+                        && no_timer
+                        && not_uploading
+                        && !pull_flag_watchdog.get()
+                    {
+                        // Watchdog: never leave UI stranded on "Syncing..." when nothing is queued
+                        if auth.user.try_get_untracked().flatten().is_none() {
+                            let _ = cloud_status.try_set("local");
+                        } else if dirty {
+                            flush_interval(local_dirty_rev.get_value(), false);
+                        } else {
+                            let _ = cloud_status.try_set("synced");
+                        }
                     } else {
                         pull_interval(false);
                     }
@@ -1719,6 +1961,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let eraser_rc = eraser_trail.clone();
         let hover_rc = hover_cursor.clone();
         let mm_tf = minimap_transform.clone();
+        let need_img_rc = Arc::clone(&ensure_image_asset_hydrated);
+        let need_pdf_rc = Arc::clone(&request_pdf_page_render);
         move || {
             if *raf_flag.borrow() {
                 return;
@@ -1731,16 +1975,15 @@ pub fn WhiteboardView() -> impl IntoView {
             let eraser_inner = eraser_rc.clone();
             let hover_inner = hover_rc.clone();
             let mm_tf_inner = mm_tf.clone();
+            let need_img_inner = Arc::clone(&need_img_rc);
+            let need_pdf_inner = Arc::clone(&need_pdf_rc);
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once(move || {
                     *flag_inner.borrow_mut() = false;
                     let Some(canvas) = canvas_ref.get_untracked() else {
                         return;
                     };
-                    let Some(stage) = stage_ref.get_untracked() else {
-                        return;
-                    };
-                    let rect = stage.get_bounding_client_rect();
+                    let rect = canvas.get_bounding_client_rect();
                     let css_w = rect.width().max(1.0);
                     let css_h = rect.height().max(1.0);
                     let dpr = canvas_dpr();
@@ -1934,6 +2177,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                 scene_cache_sig.set_value(None);
                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                             })),
+                            on_need_image_asset: Some(Rc::new({
+                                let f = Arc::clone(&need_img_inner);
+                                move |aid: String| f(aid)
+                            })),
+                            on_need_pdf_page: Some(Rc::new({
+                                let f = Arc::clone(&need_pdf_inner);
+                                move |eid: String, pg: usize, pdf_aid: Option<String>, cov_aid: Option<String>| {
+                                    f(eid, pg, pdf_aid, cov_aid)
+                                }
+                            })),
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
                         let is_clean_scene = !is_panning
@@ -2074,7 +2327,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Ok(txt_val) = JsFuture::from(file.text()).await {
                         if let Some(raw) = txt_val.as_string() {
                             match import_notebook_or_excalidraw_json(&raw, now_ms()) {
-                                Ok(imported) => {
+                                Ok(mut imported) => {
+                                    offload_notebook_media_in_place(&mut imported);
                                     history_map.update_value(|map| map.clear());
                                     scene_cache_sig.set_value(None);
                                     let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -2108,11 +2362,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         mime
                     };
-                    let b64 = base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        &bytes,
-                    );
-                    let data_url = format!("data:{resolved_mime};base64,{b64}");
+                    let data_url = encode_bytes_to_data_url(&resolved_mime, &bytes);
+                    let asset_id = compute_wb_asset_id("img", &bytes);
+                    cache_wb_asset_bytes(&asset_id, &resolved_mime, bytes);
                     let (nat_w, nat_h) = measure_image_data_url(&data_url).await.unwrap_or((320, 220));
                     let img_w = nat_w as f64;
                     let img_h = nat_h as f64;
@@ -2149,10 +2401,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                 seed: (ts as u32).max(1),
                                 style: ElementStyle::default(),
                                 kind: ElementKind::Image {
-                                    data_url: data_url.clone(),
+                                    data_url: String::new(),
                                     natural_width: nat_w,
                                     natural_height: nat_h,
                                     crop: None,
+                                    asset_id: Some(asset_id.clone()),
                                 },
                                 group_ids: Vec::new(),
                                 locked: false,
@@ -2179,9 +2432,17 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
 
-                // 3. PDF documents: instant page-count + bounded on-demand page rendering (zero WASM OOM / localStorage bloat)
+                // 3. PDF documents: instant page-count + content-addressed IDB/Cloud binary store + bounded on-demand page rendering
                 if mime == "application/pdf" || lower.ends_with(".pdf") {
-                    match crate::pdf_interop::open_raster_pdf_file_document(&file).await {
+                    let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
+                        toast.error("Could not read PDF file.");
+                        return;
+                    };
+                    let pdf_bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                    let pdf_asset_id = compute_wb_asset_id("pdf", &pdf_bytes);
+                    cache_wb_asset_bytes(&pdf_asset_id, "application/pdf", pdf_bytes.clone());
+                    let u8_arr = js_sys::Uint8Array::from(pdf_bytes.as_slice());
+                    match crate::pdf_interop::open_raster_pdf_document(u8_arr).await {
                         Ok((handle, num_pages)) => {
                             let total_pages = (num_pages as usize).max(1);
                             let Ok(first_png) = crate::pdf_interop::render_pdf_page_png_bytes_capped(
@@ -2196,11 +2457,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                 toast.error("Could not render PDF pages.");
                                 return;
                             };
-                            let first_b64 = base64::Engine::encode(
-                                &base64::engine::general_purpose::STANDARD,
-                                &first_png,
-                            );
-                            let first_url = format!("data:image/png;base64,{first_b64}");
+                            let cover_asset_id = compute_wb_asset_id("pdfcov", &first_png);
+                            let first_url = encode_bytes_to_data_url("image/png", &first_png);
+                            cache_wb_asset_bytes(&cover_asset_id, "image/png", first_png);
                             push_history();
                             let ts = now_ms();
                             let eid = next_uid("pdfdoc");
@@ -2228,11 +2487,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                         style: ElementStyle::default(),
                                         kind: ElementKind::PdfDocument {
                                             filename: name.clone(),
-                                            pages: vec![first_url.clone()],
+                                            pages: Vec::new(),
                                             current_page: 0,
                                             total_pages,
                                             natural_width: 612,
                                             natural_height: 792,
+                                            asset_id: Some(pdf_asset_id.clone()),
+                                            cover_asset_id: Some(cover_asset_id.clone()),
                                         },
                                         group_ids: Vec::new(),
                                         locked: false,
@@ -2275,11 +2536,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     )
                                     .await
                                     {
-                                        let b64 = base64::Engine::encode(
-                                            &base64::engine::general_purpose::STANDARD,
-                                            &png,
-                                        );
-                                        let url = format!("data:image/png;base64,{b64}");
+                                        let url = encode_bytes_to_data_url("image/png", &png);
                                         renderer::cache_pdf_page_url(&prefetch_eid, 1, url.clone());
                                         preload_whiteboard_image(&url, move || {
                                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
@@ -2378,17 +2635,30 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some(prev) = prev {
                         for el in &prev {
                             match &el.kind {
-                                ElementKind::Image { data_url, .. } if !data_url.is_empty() => {
-                                    preload_urls.push(data_url.clone());
+                                ElementKind::Image { data_url, asset_id, .. } => {
+                                    let resolved = if !data_url.is_empty() {
+                                        Some(data_url.clone())
+                                    } else {
+                                        asset_id.as_deref().and_then(get_wb_asset_data_url_sync)
+                                    };
+                                    if let Some(u) = resolved {
+                                        preload_urls.push(u);
+                                    }
                                 }
                                 ElementKind::PdfDocument {
                                     pages,
                                     current_page,
+                                    cover_asset_id,
                                     ..
                                 } => {
                                     if let Some(url) = renderer::get_cached_pdf_page_url(&el.id, *current_page)
                                         .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned())
-                                        .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                        .or_else(|| {
+                                            cover_asset_id
+                                                .as_deref()
+                                                .and_then(get_wb_asset_data_url_sync)
+                                                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                        })
                                     {
                                         preload_urls.push(url);
                                     }
@@ -2437,17 +2707,30 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some(next) = next {
                         for el in &next {
                             match &el.kind {
-                                ElementKind::Image { data_url, .. } if !data_url.is_empty() => {
-                                    preload_urls.push(data_url.clone());
+                                ElementKind::Image { data_url, asset_id, .. } => {
+                                    let resolved = if !data_url.is_empty() {
+                                        Some(data_url.clone())
+                                    } else {
+                                        asset_id.as_deref().and_then(get_wb_asset_data_url_sync)
+                                    };
+                                    if let Some(u) = resolved {
+                                        preload_urls.push(u);
+                                    }
                                 }
                                 ElementKind::PdfDocument {
                                     pages,
                                     current_page,
+                                    cover_asset_id,
                                     ..
                                 } => {
                                     if let Some(url) = renderer::get_cached_pdf_page_url(&el.id, *current_page)
                                         .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned())
-                                        .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                        .or_else(|| {
+                                            cover_asset_id
+                                                .as_deref()
+                                                .and_then(get_wb_asset_data_url_sync)
+                                                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                        })
                                     {
                                         preload_urls.push(url);
                                     }
@@ -3571,7 +3854,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                     style.simulate_pressure = use_pressure;
                     let init_p = if use_pressure {
-                        resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, is_pen)
+                        if is_pen {
+                            resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, true)
+                        } else {
+                            0.52
+                        }
                     } else {
                         0.5
                     };
@@ -3596,15 +3883,20 @@ pub fn WhiteboardView() -> impl IntoView {
                         z_index: max_z + 1,
                         updated_at: ts,
                     };
+                    let start_ts = if ev.time_stamp().is_finite() {
+                        ev.time_stamp()
+                    } else {
+                        ts as f64
+                    };
                     *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
                         element: el,
                         pointer_id: ev.pointer_id(),
                         is_pen,
-                        last_sample_ms: ev.time_stamp(),
+                        last_sample_ms: start_ts,
                         smooth_pressure: init_p,
-                            ema_x: 0.0,
-                            ema_y: 0.0,
-                            hold_converted: false,
+                        ema_x: 0.0,
+                        ema_y: 0.0,
+                        hold_converted: false,
                         hold_anchor_sx: sx,
                         hold_anchor_sy: sy,
                     });
@@ -3993,7 +4285,16 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 if let Some(hit) = hit_test_page(page, raw_wx, raw_wy) {
                     // Direct canvas header click for interactive PdfDocument prev/next page navigation
-                    if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &hit.kind {
+                    // plus click-to-retry when a PDF page or image asset previously failed to hydrate.
+                    if let ElementKind::PdfDocument {
+                        pages,
+                        current_page,
+                        total_pages,
+                        asset_id,
+                        cover_asset_id,
+                        ..
+                    } = &hit.kind
+                    {
                         let (_, y1, x2, y2) = hit.bounds();
                         let is_touch_ptr = ptype == "touch";
                         let header_h = (if is_touch_ptr { 38.0_f64 } else { 30.0_f64 }).min((y2 - y1) * 0.25);
@@ -4010,6 +4311,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                 as usize;
                             if next_pg != *current_page {
                                 let target_id = hit.id.clone();
+                                let pdf_aid = asset_id.clone();
+                                let cov_aid = cover_asset_id.clone();
+                                renderer::clear_pdf_page_failures(&target_id);
+                                if let Some(ref aid) = pdf_aid {
+                                    renderer::set_wb_asset_load_state(aid, None);
+                                }
                                 let preload_url = renderer::get_cached_pdf_page_url(&target_id, next_pg)
                                     .or_else(|| pages.get(next_pg).filter(|s| !s.is_empty()).cloned());
                                 let mut updated_nb = None;
@@ -4028,54 +4335,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                 });
                                 if let Some(u) = preload_url {
                                     preload_whiteboard_image(&u, move || {
+                                        scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                     });
-                                } else if let Some(handle) = renderer::get_live_pdf_handle(&target_id) {
-                                    let render_eid = target_id.clone();
-                                    wasm_bindgen_futures::spawn_local(async move {
-                                        if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                            handle,
-                                            (next_pg + 1) as u32,
-                                            2.0,
-                                            1800,
-                                            0.88,
-                                        )
-                                        .await
-                                        {
-                                            let b64 = base64::Engine::encode(
-                                                &base64::engine::general_purpose::STANDARD,
-                                                &jpg,
-                                            );
-                                            let url = format!("data:image/jpeg;base64,{b64}");
-                                            renderer::cache_pdf_page_url(&render_eid, next_pg, url.clone());
-                                            preload_whiteboard_image(&url, move || {
-                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                            });
-                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                        }
-                                        let prefetch_pg = next_pg + 1;
-                                        if prefetch_pg < total
-                                            && renderer::get_cached_pdf_page_url(&render_eid, prefetch_pg).is_none()
-                                        {
-                                            crate::pdf_interop::yield_to_ui().await;
-                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle,
-                                                (prefetch_pg + 1) as u32,
-                                                1.15,
-                                                960,
-                                                0.76,
-                                            )
-                                            .await
-                                            {
-                                                let b64 = base64::Engine::encode(
-                                                    &base64::engine::general_purpose::STANDARD,
-                                                    &jpg,
-                                                );
-                                                let url = format!("data:image/jpeg;base64,{b64}");
-                                                renderer::cache_pdf_page_url(&render_eid, prefetch_pg, url);
-                                            }
-                                        }
-                                    });
+                                } else {
+                                    request_pdf_page_render(
+                                        target_id,
+                                        next_pg,
+                                        pdf_aid,
+                                        cov_aid,
+                                    );
                                 }
                                 let mut sel_only = HashSet::new();
                                 sel_only.insert(hit.id.clone());
@@ -4086,6 +4355,39 @@ pub fn WhiteboardView() -> impl IntoView {
                                 redraw();
                                 return;
                             }
+                        } else if matches!(
+                            renderer::get_pdf_page_load_state(&hit.id, *current_page),
+                            Some(AssetLoadStatus::Failed(_))
+                        ) {
+                            renderer::clear_pdf_page_failures(&hit.id);
+                            if let Some(ref aid) = asset_id {
+                                renderer::set_wb_asset_load_state(aid, None);
+                            }
+                            request_pdf_page_render(
+                                hit.id.clone(),
+                                *current_page,
+                                asset_id.clone(),
+                                cover_asset_id.clone(),
+                            );
+                            scene_cache_sig.set_value(None);
+                            redraw();
+                        }
+                    } else if let ElementKind::Image {
+                        data_url,
+                        asset_id: Some(aid),
+                        ..
+                    } = &hit.kind
+                    {
+                        if data_url.is_empty()
+                            && matches!(
+                                renderer::get_wb_asset_load_state(aid),
+                                Some(AssetLoadStatus::Failed(_))
+                            )
+                        {
+                            renderer::set_wb_asset_load_state(aid, None);
+                            ensure_image_asset_hydrated(aid.clone());
+                            scene_cache_sig.set_value(None);
+                            redraw();
                         }
                     }
 
@@ -4166,7 +4468,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                 style.simulate_pressure = use_pressure;
                 let init_p = if use_pressure {
-                    resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, is_pen)
+                    if is_pen {
+                        resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, true)
+                    } else {
+                        0.52
+                    }
                 } else {
                     0.5
                 };
@@ -4191,18 +4497,23 @@ pub fn WhiteboardView() -> impl IntoView {
                     z_index: max_z + 1,
                     updated_at: ts,
                 };
-            *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
-                element: el,
-                pointer_id: ev.pointer_id(),
-                is_pen,
-                last_sample_ms: ev.time_stamp(),
-                smooth_pressure: init_p,
-                ema_x: 0.0,
-                ema_y: 0.0,
-                hold_converted: false,
-                hold_anchor_sx: sx,
-                hold_anchor_sy: sy,
-            });
+                let start_ts = if ev.time_stamp().is_finite() {
+                    ev.time_stamp()
+                } else {
+                    ts as f64
+                };
+                *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
+                    element: el,
+                    pointer_id: ev.pointer_id(),
+                    is_pen,
+                    last_sample_ms: start_ts,
+                    smooth_pressure: init_p,
+                    ema_x: 0.0,
+                    ema_y: 0.0,
+                    hold_converted: false,
+                    hold_anchor_sx: sx,
+                    hold_anchor_sy: sy,
+                });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
                 is_drawing_freehand.set_value(true);
                 // Immediate synchronous dot render onto the transparent overlay canvas
@@ -4583,23 +4894,15 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Freehand { .. } => {
-                    let is_pen = ptype == "pen";
                     let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
                     let cam_opt = notebook
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
                         .flatten();
                     if let Some(cam) = cam_opt {
                         // Excalidraw/perfect-freehand continuous EMA streamlining + screen-space
-                        // distance filtering (`world_dist * camera.zoom`): eliminates choppy/jagged
-                        // tablet & mobile strokes across all zoom levels while keeping 1:1 live parity.
+                        // distance & raw jitter filtering: eliminates quantized Android/tablet
+                        // micro-jitter and choppy/spiky segments across all zoom/DPR levels.
                         let is_touch = ptype == "touch";
-                        let (min_screen_px, streamline_alpha) = if is_pen {
-                            (1.35_f64, 0.62_f64)
-                        } else if is_touch {
-                            (2.2_f64, 0.44_f64)
-                        } else {
-                            (1.8_f64, 0.50_f64)
-                        };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
                         let mut schedule_hold_id: Option<String> = None;
@@ -4612,6 +4915,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             if active.hold_converted {
                                 return;
                             }
+                            let is_pen = active.is_pen;
+                            let (min_screen_px, streamline_alpha) = if is_pen {
+                                (1.5_f64, 0.50_f64)
+                            } else if is_touch {
+                                (2.6_f64, 0.36_f64)
+                            } else {
+                                (1.8_f64, 0.48_f64)
+                            };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
                             if let ElementKind::Freehand { points, pressures } =
@@ -4627,9 +4938,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let world_dist =
                                             (active.ema_x - last[0]).hypot(active.ema_y - last[1]);
                                         let screen_dist = world_dist * cam.zoom.max(0.05);
-                                        if screen_dist >= min_screen_px {
-                                            let dt = (sample_ts - active.last_sample_ms).max(0.0);
-                                            active.last_sample_ms = sample_ts;
+                                        let raw_screen_dist =
+                                            (rx - last[0]).hypot(ry - last[1]) * cam.zoom.max(0.05);
+                                        if screen_dist >= min_screen_px
+                                            && raw_screen_dist >= min_screen_px * 0.70
+                                        {
+                                            let dt = if sample_ts.is_finite()
+                                                && sample_ts > active.last_sample_ms
+                                            {
+                                                (sample_ts - active.last_sample_ms).clamp(4.0, 64.0)
+                                            } else {
+                                                12.0
+                                            };
+                                            if sample_ts.is_finite()
+                                                && sample_ts > active.last_sample_ms
+                                            {
+                                                active.last_sample_ms = sample_ts;
+                                            }
                                             let p_val = if use_pressure {
                                                 let next_p = resolve_brush_pressure_damped(
                                                     raw_p,
@@ -5526,7 +5851,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             {
                                 if let Some(last) = points.last().copied() {
                                     if (active.ema_x - last[0]).hypot(active.ema_y - last[1])
-                                        >= 0.25
+                                        >= 0.9
                                     {
                                         points.push([active.ema_x, active.ema_y]);
                                         pressures.push(active.smooth_pressure);
@@ -6164,9 +6489,18 @@ pub fn WhiteboardView() -> impl IntoView {
                         t
                     }
                 };
-                let b64 =
-                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
-                let data_url = format!("data:{mime};base64,{b64}");
+                let data_url = encode_bytes_to_data_url(&mime, &bytes);
+                let asset_id = compute_wb_asset_id("img", &bytes);
+                cache_wb_asset_bytes(&asset_id, &mime, bytes);
+                let (nat_w, nat_h) = measure_image_data_url(&data_url)
+                    .await
+                    .unwrap_or((320, 220));
+                let disp_w = (nat_w as f64).clamp(120.0, 560.0);
+                let disp_h = if nat_w > 0 {
+                    (disp_w * (nat_h as f64 / nat_w as f64)).max(40.0)
+                } else {
+                    220.0
+                };
 
                 push();
                 let id = next_uid("img");
@@ -6180,16 +6514,17 @@ pub fn WhiteboardView() -> impl IntoView {
                             id: id.clone(),
                             x: wx,
                             y: wy,
-                            width: 320.0,
-                            height: 220.0,
+                            width: disp_w,
+                            height: disp_h,
                             angle: 0.0,
                             seed: (ts as u32).max(1),
                             style: ElementStyle::default(),
                             kind: ElementKind::Image {
-                                data_url: data_url.clone(),
-                                natural_width: 320,
-                                natural_height: 220,
+                                data_url: String::new(),
+                                natural_width: nat_w,
+                                natural_height: nat_h,
                                 crop: None,
+                                asset_id: Some(asset_id.clone()),
                             },
                             group_ids: Vec::new(),
                             locked: false,
@@ -6201,7 +6536,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         updated_nb = Some(nb.clone());
                     }
                 });
+                let _ = last_written_element_id.try_set(Some(id.clone()));
                 preload_whiteboard_image(&data_url, move || {
+                    scene_cache_sig.set_value(None);
                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                 });
                 let mut sel = HashSet::new();
@@ -6457,6 +6794,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
     let persist_for_pdf_bar = persist_notebook.clone();
+    let req_pdf_for_bar = Arc::clone(&request_pdf_page_render);
+    let req_pdf_for_props = Arc::clone(&request_pdf_page_render);
     let del_for_ctx = delete_selected.clone();
     let dup_for_ctx = duplicate_selected.clone();
     let grp_for_ctx = toggle_group.clone();
@@ -7679,6 +8018,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             total_pages,
                             natural_width,
                             natural_height,
+                            asset_id,
+                            cover_asset_id,
                             ..
                         } = &el.kind
                         else {
@@ -7700,6 +8041,8 @@ pub fn WhiteboardView() -> impl IntoView {
                             *natural_width,
                             *natural_height,
                             pages.clone(),
+                            asset_id.clone(),
+                            cover_asset_id.clone(),
                         ))
                     });
                     let (
@@ -7715,6 +8058,8 @@ pub fn WhiteboardView() -> impl IntoView {
                         nat_w,
                         nat_h,
                         pages_snap,
+                        pdf_asset_id,
+                        cover_asset_id,
                     ) = pdf_bar_info?;
 
                     let id_prev = pdf_id.clone();
@@ -7725,6 +8070,16 @@ pub fn WhiteboardView() -> impl IntoView {
                     let pages_next = pages_snap.clone();
                     let pages_one = pages_snap.clone();
                     let pages_all = pages_snap;
+                    let aid_prev = pdf_asset_id.clone();
+                    let aid_next = pdf_asset_id.clone();
+                    let aid_one = pdf_asset_id.clone();
+                    let aid_all = pdf_asset_id;
+                    let cov_prev = cover_asset_id.clone();
+                    let cov_next = cover_asset_id.clone();
+                    let cov_one = cover_asset_id.clone();
+                    let cov_all = cover_asset_id;
+                    let req_prev = Arc::clone(&req_pdf_for_bar);
+                    let req_next = Arc::clone(&req_pdf_for_bar);
                     let p_bar_prev = persist_for_pdf_bar.clone();
                     let p_bar_next = persist_for_pdf_bar.clone();
                     let p_bar_one = persist_for_pdf_bar.clone();
@@ -7750,6 +8105,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                         return;
                                     }
                                     let target_pg = cur - 1;
+                                    renderer::clear_pdf_page_failures(&id_prev);
+                                    if let Some(ref aid) = aid_prev {
+                                        renderer::set_wb_asset_load_state(aid, None);
+                                    }
                                     let mut out = None;
                                     let _ = notebook.try_update(|nb_m| {
                                         if let Some(p) = nb_m.active_page_mut() {
@@ -7766,24 +8125,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                         .or_else(|| pages_prev.get(target_pg).filter(|s| !s.is_empty()).cloned())
                                     {
                                         preload_whiteboard_image(&u, move || {
+                                            scene_cache_sig.set_value(None);
                                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                         });
+                                        scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                    } else if let Some(handle) = renderer::get_live_pdf_handle(&id_prev) {
-                                        let eid = id_prev.clone();
-                                        wasm_bindgen_futures::spawn_local(async move {
-                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle, (target_pg + 1) as u32, 2.0, 1800, 0.88,
-                                            ).await {
-                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                let url = format!("data:image/jpeg;base64,{b64}");
-                                                renderer::cache_pdf_page_url(&eid, target_pg, url.clone());
-                                                preload_whiteboard_image(&url, move || {
-                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                });
-                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                            }
-                                        });
+                                    } else {
+                                        req_prev(
+                                            id_prev.clone(),
+                                            target_pg,
+                                            aid_prev.clone(),
+                                            cov_prev.clone(),
+                                        );
                                     }
                                     if let Some(saved) = out {
                                         p_bar_prev(&saved);
@@ -7809,6 +8162,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                         return;
                                     }
                                     let target_pg = cur + 1;
+                                    renderer::clear_pdf_page_failures(&id_next);
+                                    if let Some(ref aid) = aid_next {
+                                        renderer::set_wb_asset_load_state(aid, None);
+                                    }
                                     let mut out = None;
                                     let _ = notebook.try_update(|nb_m| {
                                         if let Some(p) = nb_m.active_page_mut() {
@@ -7825,24 +8182,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                         .or_else(|| pages_next.get(target_pg).filter(|s| !s.is_empty()).cloned())
                                     {
                                         preload_whiteboard_image(&u, move || {
+                                            scene_cache_sig.set_value(None);
                                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                         });
+                                        scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                    } else if let Some(handle) = renderer::get_live_pdf_handle(&id_next) {
-                                        let eid = id_next.clone();
-                                        wasm_bindgen_futures::spawn_local(async move {
-                                            if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                handle, (target_pg + 1) as u32, 2.0, 1800, 0.88,
-                                            ).await {
-                                                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                let url = format!("data:image/jpeg;base64,{b64}");
-                                                renderer::cache_pdf_page_url(&eid, target_pg, url.clone());
-                                                preload_whiteboard_image(&url, move || {
-                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                });
-                                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                            }
-                                        });
+                                    } else {
+                                        req_next(
+                                            id_next.clone(),
+                                            target_pg,
+                                            aid_next.clone(),
+                                            cov_next.clone(),
+                                        );
                                     }
                                     if let Some(saved) = out {
                                         p_bar_next(&saved);
@@ -7863,10 +8214,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                 on:click=move |_| {
                                     let eid = id_ext_one.clone();
                                     let pages_fallback = pages_one.clone();
+                                    let pdf_aid = aid_one.clone();
+                                    let cov_aid = cov_one.clone();
                                     let persist_fn = p_bar_one.clone();
                                     let target_indices: Vec<usize> = (0..total.min(100)).collect();
+                                    let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
                                     wasm_bindgen_futures::spawn_local(async move {
-                                        let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                        let handle_opt = ensure_pdf_live_handle(
+                                            &eid,
+                                            pdf_aid.as_deref(),
+                                            uid_opt.as_deref(),
+                                        )
+                                        .await
+                                        .ok();
                                         push_history();
                                         let pw = src_w.min(300.0);
                                         let ph = (src_h - 30.0).clamp(160.0, 390.0);
@@ -7878,33 +8238,57 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let ts_base = now_ms();
                                         for page_idx in target_indices {
                                             crate::pdf_interop::yield_to_ui().await;
-                                            let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                .filter(|s| s.starts_with("data:image/png"))
-                                                .or_else(|| {
-                                                    pages_fallback
-                                                        .get(page_idx)
-                                                        .filter(|s| s.starts_with("data:image/png"))
-                                                        .cloned()
-                                                })
-                                            {
-                                                Some(u)
-                                            } else if let Some(handle) = handle_opt {
-                                                crate::pdf_interop::render_pdf_page_png_bytes_capped(
-                                                    handle, (page_idx + 1) as u32, 2.5, 2800,
-                                                ).await.ok().map(|png| {
-                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
-                                                    let u = format!("data:image/png;base64,{b64}");
-                                                    renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
-                                                    u
-                                                })
-                                            } else {
-                                                renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                    .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
-                                            };
-                                            if let Some(u) = url {
+                                            let rendered: Option<(String, Vec<u8>, String)> =
+                                                if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                    .filter(|s| s.starts_with("data:image/png"))
+                                                    .or_else(|| {
+                                                        pages_fallback
+                                                            .get(page_idx)
+                                                            .filter(|s| s.starts_with("data:image/png"))
+                                                            .cloned()
+                                                    })
+                                                {
+                                                    decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+                                                } else if let Some(handle) = handle_opt {
+                                                    crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                        handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                    )
+                                                    .await
+                                                    .ok()
+                                                    .map(|png| {
+                                                        let u = encode_bytes_to_data_url("image/png", &png);
+                                                        renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
+                                                        ("image/png".to_string(), png, u)
+                                                    })
+                                                } else if page_idx == 0 {
+                                                    if let Some(ref cid) = cov_aid {
+                                                        if let Some((m, b)) = get_wb_asset_bytes(cid).await {
+                                                            let u = encode_bytes_to_data_url(&m, &b);
+                                                            Some((m, b, u))
+                                                        } else if let Some(ref uid) = uid_opt {
+                                                            download_wb_asset_bytes(uid, cid).await.ok().map(|(m, b)| {
+                                                                let u = encode_bytes_to_data_url(&m, &b);
+                                                                (m, b, u)
+                                                            })
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        renderer::get_cached_pdf_page_url(&eid, 0)
+                                                            .or_else(|| pages_fallback.first().filter(|s| !s.is_empty()).cloned())
+                                                            .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                    }
+                                                } else {
+                                                    renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                        .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                        .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                };
+                                            if let Some((mime, bytes, u)) = rendered {
+                                                let img_aid = compute_wb_asset_id("img", &bytes);
+                                                cache_wb_asset_bytes(&img_aid, &mime, bytes);
                                                 let col = (extracted % 3) as f64;
                                                 let row = (extracted / 3) as f64;
-                                                batch_urls.push(u.clone());
+                                                batch_urls.push(u);
                                                 batch.push(WhiteboardElement {
                                                     id: next_uid("pdfpg"),
                                                     x: src_x + src_w + 40.0 + col * (pw + gap_x),
@@ -7915,10 +8299,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                     style: ElementStyle::default(),
                                                     kind: ElementKind::Image {
-                                                        data_url: u,
+                                                        data_url: String::new(),
                                                         natural_width: nat_w,
                                                         natural_height: nat_h,
                                                         crop: None,
+                                                        asset_id: Some(img_aid),
                                                     },
                                                     group_ids: Vec::new(),
                                                     locked: false,
@@ -7929,7 +8314,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }
                                         }
                                         if batch.is_empty() {
-                                            toast.error("Re-import PDF to extract uncached pages.");
+                                            toast.error("Could not load PDF asset from cloud. Sign in or re-import PDF.");
                                             return;
                                         }
                                         let new_ids: HashSet<String> = batch.iter().map(|e| e.id.clone()).collect();
@@ -7950,6 +8335,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         });
                                         for u in &batch_urls {
                                             preload_whiteboard_image(u, move || {
+                                                scene_cache_sig.set_value(None);
                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                             });
                                         }
@@ -7989,6 +8375,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 on:click=move |_| {
                                     let eid = id_ext_all.clone();
                                     let pages_fallback = pages_all.clone();
+                                    let pdf_aid = aid_all.clone();
+                                    let cov_aid = cov_all.clone();
                                     let persist_fn = p_bar_all.clone();
                                     let raw_spec = pdf_extract_spec.get_untracked();
                                     let target_indices: Vec<usize> = if raw_spec.trim().is_empty() {
@@ -8001,8 +8389,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                         parsed.into_iter().take(24).collect()
                                     };
+                                    let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
                                     wasm_bindgen_futures::spawn_local(async move {
-                                        let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                        let handle_opt = ensure_pdf_live_handle(
+                                            &eid,
+                                            pdf_aid.as_deref(),
+                                            uid_opt.as_deref(),
+                                        )
+                                        .await
+                                        .ok();
                                         let total_targets = target_indices.len();
                                         push_history();
                                         let pw = src_w.min(300.0);
@@ -8013,33 +8408,57 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let ts_base = now_ms();
                                         for (step_idx, page_idx) in target_indices.into_iter().enumerate() {
                                             crate::pdf_interop::yield_to_ui().await;
-                                            let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                .filter(|s| s.starts_with("data:image/png"))
-                                                .or_else(|| {
-                                                    pages_fallback
-                                                        .get(page_idx)
-                                                        .filter(|s| s.starts_with("data:image/png"))
-                                                        .cloned()
-                                                })
-                                            {
-                                                Some(u)
-                                            } else if let Some(handle) = handle_opt {
-                                                crate::pdf_interop::render_pdf_page_png_bytes_capped(
-                                                    handle, (page_idx + 1) as u32, 2.5, 2800,
-                                                ).await.ok().map(|png| {
-                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
-                                                    let u = format!("data:image/png;base64,{b64}");
-                                                    renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
-                                                    u
-                                                })
-                                            } else {
-                                                renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                    .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
-                                            };
-                                            if let Some(u) = url {
+                                            let rendered: Option<(String, Vec<u8>, String)> =
+                                                if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                    .filter(|s| s.starts_with("data:image/png"))
+                                                    .or_else(|| {
+                                                        pages_fallback
+                                                            .get(page_idx)
+                                                            .filter(|s| s.starts_with("data:image/png"))
+                                                            .cloned()
+                                                    })
+                                                {
+                                                    decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+                                                } else if let Some(handle) = handle_opt {
+                                                    crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                        handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                    )
+                                                    .await
+                                                    .ok()
+                                                    .map(|png| {
+                                                        let u = encode_bytes_to_data_url("image/png", &png);
+                                                        renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
+                                                        ("image/png".to_string(), png, u)
+                                                    })
+                                                } else if page_idx == 0 {
+                                                    if let Some(ref cid) = cov_aid {
+                                                        if let Some((m, b)) = get_wb_asset_bytes(cid).await {
+                                                            let u = encode_bytes_to_data_url(&m, &b);
+                                                            Some((m, b, u))
+                                                        } else if let Some(ref uid) = uid_opt {
+                                                            download_wb_asset_bytes(uid, cid).await.ok().map(|(m, b)| {
+                                                                let u = encode_bytes_to_data_url(&m, &b);
+                                                                (m, b, u)
+                                                            })
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        renderer::get_cached_pdf_page_url(&eid, 0)
+                                                            .or_else(|| pages_fallback.first().filter(|s| !s.is_empty()).cloned())
+                                                            .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                    }
+                                                } else {
+                                                    renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                        .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                        .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                };
+                                            if let Some((mime, bytes, u)) = rendered {
+                                                let img_aid = compute_wb_asset_id("img", &bytes);
+                                                cache_wb_asset_bytes(&img_aid, &mime, bytes);
                                                 let col = (extracted % 3) as f64;
                                                 let row = (extracted / 3) as f64;
-                                                batch_urls.push(u.clone());
+                                                batch_urls.push(u);
                                                 batch.push(WhiteboardElement {
                                                     id: next_uid("pdfpg"),
                                                     x: src_x + src_w + 40.0 + col * (pw + 36.0),
@@ -8049,12 +8468,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     angle: 0.0,
                                                     seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                     style: ElementStyle::default(),
-                                                                                    kind: ElementKind::Image {
-                                                                                        data_url: u,
-                                                                                        natural_width: nat_w,
-                                                                                        natural_height: nat_h,
-                                                                                        crop: None,
-                                                                                    },
+                                                    kind: ElementKind::Image {
+                                                        data_url: String::new(),
+                                                        natural_width: nat_w,
+                                                        natural_height: nat_h,
+                                                        crop: None,
+                                                        asset_id: Some(img_aid),
+                                                    },
                                                     group_ids: Vec::new(),
                                                     locked: false,
                                                     z_index: 0,
@@ -8080,6 +8500,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     });
                                                     for u in &urls {
                                                         preload_whiteboard_image(u, move || {
+                                                            scene_cache_sig.set_value(None);
                                                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                                         });
                                                     }
@@ -8092,7 +8513,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }
                                             toast.success(format!("Extracted {extracted} PDF page{}.", if extracted == 1 { "" } else { "s" }));
                                         } else {
-                                            toast.error("Re-import PDF to extract uncached pages.");
+                                            toast.error("Could not load PDF asset from cloud. Sign in or re-import PDF.");
                                         }
                                     });
                                 }
@@ -8878,6 +9299,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let p_pdf_nav = persist_notebook.clone();
                     let p_pdf_ext = persist_notebook.clone();
                     let p_pdf_ext_all = persist_notebook.clone();
+                    let req_pdf_panel = Arc::clone(&req_pdf_for_props);
                     let p_crop_reset = persist_notebook.clone();
                     let push_pdf = push_history;
                     let z_ord = adjust_z_order.clone();
@@ -9945,8 +10367,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let nb_now = notebook.get();
                                 let pdf_info = nb_now.active_page().and_then(|p| {
                                     p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                        if let ElementKind::PdfDocument { pages, current_page, total_pages, .. } = &e.kind {
-                                            Some((e.id.clone(), *current_page, (*total_pages).max(pages.len()).max(1)))
+                                        if let ElementKind::PdfDocument {
+                                            pages,
+                                            current_page,
+                                            total_pages,
+                                            asset_id,
+                                            cover_asset_id,
+                                            ..
+                                        } = &e.kind {
+                                            Some((
+                                                e.id.clone(),
+                                                *current_page,
+                                                (*total_pages).max(pages.len()).max(1),
+                                                asset_id.clone(),
+                                                cover_asset_id.clone(),
+                                            ))
                                         } else {
                                             None
                                         }
@@ -9955,13 +10390,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let p_nav = p_pdf_nav.clone();
                                 let p_ext = p_pdf_ext.clone();
                                 let p_ext_all = p_pdf_ext_all.clone();
-                                pdf_info.map(|(pdf_id, cur_pg, total_pgs)| {
+                                let req_p_prev = Arc::clone(&req_pdf_panel);
+                                let req_p_next = Arc::clone(&req_pdf_panel);
+                                pdf_info.map(|(pdf_id, cur_pg, total_pgs, pdf_aid, cov_aid)| {
                                     let id_prev = pdf_id.clone();
                                     let id_next = pdf_id.clone();
                                     let id_ext = pdf_id.clone();
                                     let id_all = pdf_id;
+                                    let aid_prev = pdf_aid.clone();
+                                    let aid_next = pdf_aid;
+                                    let cov_prev = cov_aid.clone();
+                                    let cov_next = cov_aid;
                                     let p_nav1 = p_nav.clone();
                                     let p_nav2 = p_nav;
+                                    let req_prev_btn = Arc::clone(&req_p_prev);
+                                    let req_next_btn = Arc::clone(&req_p_next);
                                     view! {
                                         <div class="wb-prop-divider" />
                                         <div class="wb-prop-group">
@@ -9977,6 +10420,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         let mut out = None;
                                                         let mut target_pg = None;
                                                         let mut preload_url = None;
+                                                        renderer::clear_pdf_page_failures(&id_prev);
+                                                        if let Some(ref aid) = aid_prev {
+                                                            renderer::set_wb_asset_load_state(aid, None);
+                                                        }
                                                         let _ = notebook.try_update(|nb_m| {
                                                             if let Some(p) = nb_m.active_page_mut() {
                                                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_prev) {
@@ -9995,23 +10442,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         });
                                                         if let Some(u) = preload_url {
                                                             preload_whiteboard_image(&u, move || {
+                                                                scene_cache_sig.set_value(None);
                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                                             });
-                                                        } else if let (Some(pg), Some(handle)) = (target_pg, renderer::get_live_pdf_handle(&id_prev)) {
-                                                            let eid = id_prev.clone();
-                                                            wasm_bindgen_futures::spawn_local(async move {
-                                                                if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                                    handle, (pg + 1) as u32, 1.15, 960, 0.76,
-                                                                ).await {
-                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                                    let url = format!("data:image/jpeg;base64,{b64}");
-                                                                    renderer::cache_pdf_page_url(&eid, pg, url.clone());
-                                                                    preload_whiteboard_image(&url, move || {
-                                                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                                    });
-                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                                }
-                                                            });
+                                                            scene_cache_sig.set_value(None);
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        } else if let Some(pg) = target_pg {
+                                                            req_prev_btn(
+                                                                id_prev.clone(),
+                                                                pg,
+                                                                aid_prev.clone(),
+                                                                cov_prev.clone(),
+                                                            );
                                                         }
                                                         if let Some(saved) = out {
                                                             p_nav1(&saved);
@@ -10032,6 +10474,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         let mut out = None;
                                                         let mut target_pg = None;
                                                         let mut preload_url = None;
+                                                        renderer::clear_pdf_page_failures(&id_next);
+                                                        if let Some(ref aid) = aid_next {
+                                                            renderer::set_wb_asset_load_state(aid, None);
+                                                        }
                                                         let _ = notebook.try_update(|nb_m| {
                                                             if let Some(p) = nb_m.active_page_mut() {
                                                                 if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_next) {
@@ -10051,23 +10497,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         });
                                                         if let Some(u) = preload_url {
                                                             preload_whiteboard_image(&u, move || {
+                                                                scene_cache_sig.set_value(None);
                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                                             });
-                                                        } else if let (Some(pg), Some(handle)) = (target_pg, renderer::get_live_pdf_handle(&id_next)) {
-                                                            let eid = id_next.clone();
-                                                            wasm_bindgen_futures::spawn_local(async move {
-                                                                if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                                    handle, (pg + 1) as u32, 1.15, 960, 0.76,
-                                                                ).await {
-                                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                                    let url = format!("data:image/jpeg;base64,{b64}");
-                                                                    renderer::cache_pdf_page_url(&eid, pg, url.clone());
-                                                                    preload_whiteboard_image(&url, move || {
-                                                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                                    });
-                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                                                                }
-                                                            });
+                                                            scene_cache_sig.set_value(None);
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        } else if let Some(pg) = target_pg {
+                                                            req_next_btn(
+                                                                id_next.clone(),
+                                                                pg,
+                                                                aid_next.clone(),
+                                                                cov_next.clone(),
+                                                            );
                                                         }
                                                         if let Some(saved) = out {
                                                             p_nav2(&saved);
@@ -10086,22 +10527,29 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     on:click=move |_| {
                                                         let eid = id_ext.clone();
                                                         let persist_fn = p_ext.clone();
+                                                        let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
                                                         wasm_bindgen_futures::spawn_local(async move {
                                                             let meta = notebook.try_get_untracked().and_then(|nb_m| {
                                                                 nb_m.active_page().and_then(|p| {
                                                                     p.elements.iter().find(|e| e.id == eid).and_then(|src| {
-                                                                        if let ElementKind::PdfDocument { pages, total_pages, natural_width, natural_height, .. } = &src.kind {
+                                                                        if let ElementKind::PdfDocument { pages, total_pages, natural_width, natural_height, asset_id, cover_asset_id, .. } = &src.kind {
                                                                             let tot = (*total_pages).max(pages.len()).max(1);
-                                                                            Some((src.x, src.y, src.width, src.height, tot, *natural_width, *natural_height, pages.clone()))
+                                                                            Some((src.x, src.y, src.width, src.height, tot, *natural_width, *natural_height, pages.clone(), asset_id.clone(), cover_asset_id.clone()))
                                                                         } else {
                                                                             None
                                                                         }
                                                                     })
                                                                 })
                                                             });
-                                                            let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb)) = meta else { return; };
+                                                            let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb, pdf_aid, cov_aid)) = meta else { return; };
                                                             let target_indices: Vec<usize> = (0..tot.min(100)).collect();
-                                                            let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                                            let handle_opt = ensure_pdf_live_handle(
+                                                                &eid,
+                                                                pdf_aid.as_deref(),
+                                                                uid_opt.as_deref(),
+                                                            )
+                                                            .await
+                                                            .ok();
                                                             push_pdf();
                                                             let pw = sw.min(300.0);
                                                             let ph = (sh - 30.0).clamp(160.0, 390.0);
@@ -10110,36 +10558,60 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             let ts_base = now_ms();
                                                             let mut extracted = 0usize;
                                                             let mut batch = Vec::new();
-                                                            let mut batch_urls = Vec::new();
+                                                            let mut batch_urls: Vec<String> = Vec::new();
                                                             for page_idx in target_indices {
                                                                 crate::pdf_interop::yield_to_ui().await;
-                                                                let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                                    .filter(|s| s.starts_with("data:image/png"))
-                                                                    .or_else(|| {
-                                                                        pages_fb
-                                                                            .get(page_idx)
-                                                                            .filter(|s| s.starts_with("data:image/png"))
-                                                                            .cloned()
-                                                                    })
-                                                                {
-                                                                    Some(u)
-                                                                } else if let Some(handle) = handle_opt {
-                                                                    crate::pdf_interop::render_pdf_page_png_bytes_capped(
-                                                                        handle, (page_idx + 1) as u32, 2.5, 2800,
-                                                                    ).await.ok().map(|png| {
-                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
-                                                                        let u = format!("data:image/png;base64,{b64}");
-                                                                        renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
-                                                                        u
-                                                                    })
-                                                                } else {
-                                                                    renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                                        .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
-                                                                };
-                                                                if let Some(u) = url {
+                                                                let rendered: Option<(String, Vec<u8>, String)> =
+                                                                    if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                        .filter(|s| s.starts_with("data:image/png"))
+                                                                        .or_else(|| {
+                                                                            pages_fb
+                                                                                .get(page_idx)
+                                                                                .filter(|s| s.starts_with("data:image/png"))
+                                                                                .cloned()
+                                                                        })
+                                                                    {
+                                                                        decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+                                                                    } else if let Some(handle) = handle_opt {
+                                                                        crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                                            handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                                        )
+                                                                        .await
+                                                                        .ok()
+                                                                        .map(|png| {
+                                                                            let u = encode_bytes_to_data_url("image/png", &png);
+                                                                            renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
+                                                                            ("image/png".to_string(), png, u)
+                                                                        })
+                                                                    } else if page_idx == 0 {
+                                                                        if let Some(ref cid) = cov_aid {
+                                                                            if let Some((m, b)) = get_wb_asset_bytes(cid).await {
+                                                                                let u = encode_bytes_to_data_url(&m, &b);
+                                                                                Some((m, b, u))
+                                                                            } else if let Some(ref uid) = uid_opt {
+                                                                                download_wb_asset_bytes(uid, cid).await.ok().map(|(m, b)| {
+                                                                                    let u = encode_bytes_to_data_url(&m, &b);
+                                                                                    (m, b, u)
+                                                                                })
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            renderer::get_cached_pdf_page_url(&eid, 0)
+                                                                                .or_else(|| pages_fb.first().filter(|s| !s.is_empty()).cloned())
+                                                                                .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                                        }
+                                                                    } else {
+                                                                        renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                            .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                                            .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                                    };
+                                                                if let Some((mime, bytes, u)) = rendered {
+                                                                    let img_aid = compute_wb_asset_id("img", &bytes);
+                                                                    cache_wb_asset_bytes(&img_aid, &mime, bytes);
                                                                     let col = (extracted % 3) as f64;
                                                                     let row = (extracted / 3) as f64;
-                                                                    batch_urls.push(u.clone());
+                                                                    batch_urls.push(u);
                                                                     batch.push(WhiteboardElement {
                                                                         id: next_uid("pdfpg"),
                                                                         x: sx + sw + 40.0 + col * (pw + gap_x),
@@ -10150,10 +10622,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                                         style: ElementStyle::default(),
                                                                         kind: ElementKind::Image {
-                                                                            data_url: u,
+                                                                            data_url: String::new(),
                                                                             natural_width: nw,
                                                                             natural_height: nh,
                                                                             crop: None,
+                                                                            asset_id: Some(img_aid),
                                                                         },
                                                                         group_ids: Vec::new(),
                                                                         locked: false,
@@ -10164,7 +10637,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 }
                                                             }
                                                             if batch.is_empty() {
-                                                                toast.error("Re-import PDF to extract uncached pages.");
+                                                                toast.error("Could not load PDF asset from cloud. Sign in or re-import PDF.");
                                                                 return;
                                                             }
                                                             let new_ids: HashSet<String> = batch.iter().map(|e| e.id.clone()).collect();
@@ -10185,6 +10658,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             });
                                                             for u in &batch_urls {
                                                                 preload_whiteboard_image(u, move || {
+                                                                    scene_cache_sig.set_value(None);
                                                                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                                                 });
                                                             }
@@ -10210,20 +10684,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         let eid = id_all.clone();
                                                         let persist_fn = p_ext_all.clone();
                                                         let raw_spec = pdf_extract_spec.get_untracked();
+                                                        let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
                                                         wasm_bindgen_futures::spawn_local(async move {
                                                             let meta = notebook.try_get_untracked().and_then(|nb_m| {
                                                                 nb_m.active_page().and_then(|p| {
                                                                     p.elements.iter().find(|e| e.id == eid).and_then(|src| {
-                                                                        if let ElementKind::PdfDocument { pages, total_pages, natural_width, natural_height, .. } = &src.kind {
+                                                                        if let ElementKind::PdfDocument { pages, total_pages, natural_width, natural_height, asset_id, cover_asset_id, .. } = &src.kind {
                                                                             let tot = (*total_pages).max(pages.len()).max(1);
-                                                                            Some((src.x, src.y, src.width, src.height, tot, *natural_width, *natural_height, pages.clone()))
+                                                                            Some((src.x, src.y, src.width, src.height, tot, *natural_width, *natural_height, pages.clone(), asset_id.clone(), cover_asset_id.clone()))
                                                                         } else {
                                                                             None
                                                                         }
                                                                     })
                                                                 })
                                                             });
-                                                            let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb)) = meta else { return; };
+                                                            let Some((sx, sy, sw, sh, tot, nw, nh, pages_fb, pdf_aid, cov_aid)) = meta else { return; };
                                                             let target_indices: Vec<usize> = if raw_spec.trim().is_empty() {
                                                                 (0..tot.min(24)).collect()
                                                             } else {
@@ -10234,7 +10709,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 }
                                                                 parsed.into_iter().take(24).collect()
                                                             };
-                                                            let handle_opt = renderer::get_live_pdf_handle(&eid);
+                                                            let handle_opt = ensure_pdf_live_handle(
+                                                                &eid,
+                                                                pdf_aid.as_deref(),
+                                                                uid_opt.as_deref(),
+                                                            )
+                                                            .await
+                                                            .ok();
                                                             let total_targets = target_indices.len();
                                                             push_pdf();
                                                             let pw = sw.min(300.0);
@@ -10242,36 +10723,60 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             let ts_base = now_ms();
                                                             let mut extracted = 0usize;
                                                             let mut batch = Vec::new();
-                                                            let mut batch_urls = Vec::new();
+                                                            let mut batch_urls: Vec<String> = Vec::new();
                                                             for (step_idx, page_idx) in target_indices.into_iter().enumerate() {
                                                                 crate::pdf_interop::yield_to_ui().await;
-                                                                let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                                    .filter(|s| s.starts_with("data:image/png"))
-                                                                    .or_else(|| {
-                                                                        pages_fb
-                                                                            .get(page_idx)
-                                                                            .filter(|s| s.starts_with("data:image/png"))
-                                                                            .cloned()
-                                                                    })
-                                                                {
-                                                                    Some(u)
-                                                                } else if let Some(handle) = handle_opt {
-                                                                    crate::pdf_interop::render_pdf_page_png_bytes_capped(
-                                                                        handle, (page_idx + 1) as u32, 2.5, 2800,
-                                                                    ).await.ok().map(|png| {
-                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
-                                                                        let u = format!("data:image/png;base64,{b64}");
-                                                                        renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
-                                                                        u
-                                                                    })
-                                                                } else {
-                                                                    renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                                        .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
-                                                                };
-                                                                if let Some(u) = url {
+                                                                let rendered: Option<(String, Vec<u8>, String)> =
+                                                                    if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                        .filter(|s| s.starts_with("data:image/png"))
+                                                                        .or_else(|| {
+                                                                            pages_fb
+                                                                                .get(page_idx)
+                                                                                .filter(|s| s.starts_with("data:image/png"))
+                                                                                .cloned()
+                                                                        })
+                                                                    {
+                                                                        decode_base64_data_url(&u).map(|(m, b)| (m, b, u))
+                                                                    } else if let Some(handle) = handle_opt {
+                                                                        crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                                            handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                                        )
+                                                                        .await
+                                                                        .ok()
+                                                                        .map(|png| {
+                                                                            let u = encode_bytes_to_data_url("image/png", &png);
+                                                                            renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
+                                                                            ("image/png".to_string(), png, u)
+                                                                        })
+                                                                    } else if page_idx == 0 {
+                                                                        if let Some(ref cid) = cov_aid {
+                                                                            if let Some((m, b)) = get_wb_asset_bytes(cid).await {
+                                                                                let u = encode_bytes_to_data_url(&m, &b);
+                                                                                Some((m, b, u))
+                                                                            } else if let Some(ref uid) = uid_opt {
+                                                                                download_wb_asset_bytes(uid, cid).await.ok().map(|(m, b)| {
+                                                                                    let u = encode_bytes_to_data_url(&m, &b);
+                                                                                    (m, b, u)
+                                                                                })
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            renderer::get_cached_pdf_page_url(&eid, 0)
+                                                                                .or_else(|| pages_fb.first().filter(|s| !s.is_empty()).cloned())
+                                                                                .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                                        }
+                                                                    } else {
+                                                                        renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                            .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                                            .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
+                                                                    };
+                                                                if let Some((mime, bytes, u)) = rendered {
+                                                                    let img_aid = compute_wb_asset_id("img", &bytes);
+                                                                    cache_wb_asset_bytes(&img_aid, &mime, bytes);
                                                                     let col = (extracted % 3) as f64;
                                                                     let row = (extracted / 3) as f64;
-                                                                    batch_urls.push(u.clone());
+                                                                    batch_urls.push(u);
                                                                     batch.push(WhiteboardElement {
                                                                         id: next_uid("pdfpg"),
                                                                         x: sx + sw + 32.0 + col * (pw + 24.0),
@@ -10281,12 +10786,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         angle: 0.0,
                                                                         seed: (ts_base as u32).wrapping_add(page_idx as u32).max(1),
                                                                         style: ElementStyle::default(),
-                                                                                                                    kind: ElementKind::Image {
-                                                                                                                        data_url: u,
-                                                                                                                        natural_width: nw,
-                                                                                                                        natural_height: nh,
-                                                                                                                        crop: None,
-                                                                                                                    },
+                                                                        kind: ElementKind::Image {
+                                                                            data_url: String::new(),
+                                                                            natural_width: nw,
+                                                                            natural_height: nh,
+                                                                            crop: None,
+                                                                            asset_id: Some(img_aid),
+                                                                        },
                                                                         group_ids: Vec::new(),
                                                                         locked: false,
                                                                         z_index: 0,
@@ -10312,6 +10818,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         });
                                                                         for u in &urls {
                                                                             preload_whiteboard_image(u, move || {
+                                                                                scene_cache_sig.set_value(None);
                                                                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                                                             });
                                                                         }
@@ -10324,7 +10831,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 }
                                                                 toast.success(format!("Extracted {extracted} PDF page{}.", if extracted == 1 { "" } else { "s" }));
                                                             } else {
-                                                                toast.error("Re-import PDF to extract uncached pages.");
+                                                                toast.error("Could not load PDF asset from cloud. Sign in or re-import PDF.");
                                                             }
                                                         });
                                                     }

@@ -1,0 +1,392 @@
+23:25:51.784 Running build in Washington, D.C., USA (East) – iad1
+23:25:51.785 Build machine configuration: 2 cores, 8 GB
+23:25:51.794 Retrieving list of deployment files...
+23:25:52.221 Downloading 256 deployment files...
+23:25:53.935 Restored build cache from previous deployment (6XkGb4irwm4751QNnHWkaxCiWRhk)
+23:25:54.487 Running "vercel build"
+23:25:54.501 Vercel CLI 68.9.0
+23:25:55.355 Skipping "install" command...
+23:25:55.508     Updating crates.io index
+23:25:56.292      Locking 322 packages to highest compatible versions
+23:25:56.311       Adding base64 v0.22.1 (available: v0.23.1)
+23:25:56.332       Adding generic-array v0.14.7 (available: v0.14.9)
+23:25:56.371       Adding leptos v0.7.8 (available: v0.8.23)
+23:25:56.392       Adding matchit v0.8.4 (available: v0.8.6)
+23:25:56.425       Adding reqwest v0.12.28 (available: v0.13.5)
+23:25:56.463       Adding sha2 v0.10.9 (available: v0.11.3)
+23:25:56.493       Adding tower-http v0.6.11 (available: v0.7.1)
+23:25:56.528  Downloading crates ...
+23:25:56.558   Downloaded memchr v2.8.4
+23:25:56.563   Downloaded serde_core v1.0.230
+23:25:56.565   Downloaded serde_json v1.0.157
+23:25:56.582    Compiling serde_core v1.0.230
+23:25:56.586    Compiling serde_json v1.0.157
+23:25:57.302    Compiling memchr v2.8.4
+23:26:00.416    Compiling pdf-studio-xtask v0.1.0 (/vercel/build/crates/pdf-studio-xtask)
+23:26:01.050     Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.57s
+23:26:01.132      Running `node_modules/.cache/rust-build/target-v2/debug/pdf-studio-xtask build-web`
+23:26:01.282 [xtask] Building pure-Rust Leptos WASM bundle into dist/ via Trunk...
+23:26:01.300 2026-12-13T17:56:01.299494Z  INFO 🚀 Starting trunk 0.21.14
+23:26:01.300 2026-12-13T17:56:01.300062Z  INFO 📦 starting build
+23:26:01.351 2026-12-13T17:56:01.351409Z  INFO ⏫ Found an update of trunk: 0.21.14 -> 0.22.2
+23:26:02.380    Compiling memchr v2.8.4
+23:26:02.382    Compiling serde_core v1.0.230
+23:26:02.572    Compiling serde_derive v1.0.230
+23:26:03.286    Compiling pin-project-lite v0.2.19
+23:26:05.918    Compiling serde v1.0.230
+23:26:06.138    Compiling futures-util v0.3.34
+23:26:06.791    Compiling smallvec v1.16.6
+23:26:07.078    Compiling unicode-segmentation v1.14.0
+23:26:07.407    Compiling serde_json v1.0.157
+23:26:07.520    Compiling parking_lot_core v0.9.12
+23:26:07.774    Compiling proc-macro-utils v0.10.0
+23:26:08.196    Compiling event-listener v5.4.2
+23:26:08.378    Compiling throw_error v0.2.0
+23:26:08.514    Compiling anyhow v1.0.105
+23:26:08.657    Compiling crc32fast v1.5.6
+23:26:08.789    Compiling event-listener-strategy v0.5.4
+23:26:09.251    Compiling js-sys v0.3.107
+23:26:10.520    Compiling futures-executor v0.3.34
+23:26:11.211    Compiling futures v0.3.34
+23:26:11.243    Compiling convert_case v0.7.1
+23:26:11.485    Compiling hydration_context v0.2.1
+23:26:12.211    Compiling icu_normalizer v2.4.0
+23:26:13.275    Compiling async-lock v3.5.0
+23:26:13.948    Compiling convert_case v0.6.0
+23:26:14.318    Compiling hashbrown v0.17.2
+23:26:14.956    Compiling rustc-hash v2.1.4
+23:26:15.021    Compiling indexmap v2.15.0
+23:26:15.732    Compiling server_fn_macro v0.7.8
+23:26:16.210    Compiling flate2 v1.1.11
+23:26:16.609    Compiling idna_adapter v1.2.2
+23:26:16.686    Compiling reactive_stores_macro v0.1.8
+23:26:17.096    Compiling manyhow-macros v0.11.4
+23:26:17.328    Compiling quote-use-macros v0.8.4
+23:26:17.665    Compiling wasm-bindgen-futures v0.4.80
+23:26:17.702    Compiling web-sys v0.3.107
+23:26:19.196    Compiling any_spawner v0.2.0
+23:26:19.389    Compiling parking_lot v0.12.5
+23:26:19.860    Compiling aho-corasick v1.1.5
+23:26:21.650    Compiling pin-project-internal v1.2.0
+23:26:22.361    Compiling regex-syntax v0.8.12
+23:26:25.608    Compiling getrandom v0.4.4
+23:26:25.690    Compiling bytes v1.12.2
+23:26:26.384    Compiling http v1.6.0
+23:26:27.460    Compiling toml_parser v1.1.7+spec-1.1.0
+23:26:28.296    Compiling regex-automata v0.4.19
+23:26:33.080    Compiling reactive_graph v0.1.8
+23:26:33.971    Compiling gloo-utils v0.2.0
+23:26:34.061    Compiling pin-project v1.2.0
+23:26:34.213    Compiling reactive_stores v0.1.8
+23:26:34.848    Compiling quote-use v0.8.4
+23:26:34.867    Compiling manyhow v0.11.4
+23:26:34.950    Compiling idna v1.1.0
+23:26:35.994    Compiling form_urlencoded v1.2.3
+23:26:36.115    Compiling either_of v0.1.9
+23:26:36.692    Compiling oco_ref v0.2.1
+23:26:37.253    Compiling zune-core v0.5.4
+23:26:37.451    Compiling pxfm v0.2.1
+23:26:39.022    Compiling moxcms v0.8.2
+23:26:43.163    Compiling attribute-derive-macro v0.10.5
+23:26:43.876    Compiling tachys v0.1.9
+23:26:45.904    Compiling image-webp v0.2.5
+23:26:47.678    Compiling walkdir v2.5.1
+23:26:47.836    Compiling zune-jpeg v0.5.15
+23:26:48.559    Compiling png v0.18.1
+23:26:50.228    Compiling dashmap v6.2.1
+23:26:50.545    Compiling toml v1.2.3+spec-1.1.0
+23:26:52.067    Compiling url v2.5.9
+23:26:53.146    Compiling gloo-net v0.6.0
+23:26:53.725    Compiling wasm-streams v0.4.2
+23:26:53.774    Compiling regex v1.13.2
+23:26:54.474    Compiling serde_qs v0.13.0
+23:26:55.244    Compiling server_fn_macro_default v0.7.8
+23:26:55.359    Compiling image v0.25.10
+23:26:55.382    Compiling server_fn v0.7.8
+23:26:56.100    Compiling config v0.15.27
+23:26:59.501    Compiling uuid v1.29.3
+23:26:59.797    Compiling leptos_hot_reload v0.7.8
+23:27:00.558    Compiling attribute-derive v0.10.5
+23:27:01.264    Compiling codee v0.3.5
+23:27:01.454    Compiling leptos_macro v0.7.9
+23:27:03.652    Compiling leptos_server v0.7.8
+23:27:05.858    Compiling leptos_config v0.7.8
+23:27:06.952    Compiling leptos_dom v0.7.8
+23:27:07.155    Compiling leptos v0.7.8
+23:27:08.716    Compiling pdf-studio-orient v0.1.0 (/vercel/build/crates/pdf-studio-orient)
+23:27:08.841    Compiling pdf-studio-export v0.1.0 (/vercel/build/crates/pdf-studio-export)
+23:27:09.559    Compiling pdf-studio-core v0.1.0 (/vercel/build/crates/pdf-studio-core)
+23:27:10.485    Compiling pdf-studio-cv v0.1.0 (/vercel/build/crates/pdf-studio-cv)
+23:27:12.776    Compiling handwriting-engine v0.1.0 (/vercel/build/rust/handwriting-engine)
+23:27:17.588    Compiling pdf-studio-web v0.1.0 (/vercel/build/crates/pdf-studio-web)
+23:28:12.561 error[E0525]: expected a closure that implements the `FnMut` trait, but this closure only implements `FnOnce`
+23:28:12.561      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18
+23:28:12.561       |
+23:28:12.561  6776 | /       view! {
+23:28:12.561  6777 | |           <div class="wb-shell">
+23:28:12.561  6778 | |               // Notebook-first collapsible Explorer Sidebar
+23:28:12.561  6779 | |               {move || {
+23:28:12.561 ...     |
+23:28:12.561  9256 | |                   {move || show_properties.get().then(|| {
+23:28:12.561       | |                   --^^^^^^
+23:28:12.561       | |                   ||
+23:28:12.561       | |  _________________|this closure implements `FnOnce`, not `FnMut`
+23:28:12.561       | | |_________________|
+23:28:12.561       | |||
+23:28:12.561  9257 | |||                     let upd_stroke = update_selected_elements.clone();
+23:28:12.561  9258 | |||                     let upd_stroke_pick = update_selected_elements.clone();
+23:28:12.561  9259 | |||                     let upd_op_preview = preview_selected_elements.clone();
+23:28:12.561 ...     |||
+23:28:12.561 10360 | |||                                 let req_p_prev = Rc::clone(&request_pdf_page_render);
+23:28:12.561       | |||                                                             ----------------------- closure is `FnOnce` because it moves the variable `request_pdf_page_render` out of its environment
+23:28:12.562 ...     |||
+23:28:12.562 11110 | |||                 })}
+23:28:12.562       | |||__________________-- the requirement to implement `FnMut` derives from here
+23:28:12.562       | | |__________________|
+23:28:12.562       | |                    this tail expression is of type `{closure@mod.rs:9256:18}`
+23:28:12.562 ...     |
+23:28:12.562 11433 | |           </div>
+23:28:12.562 11434 | |       }
+23:28:12.562       | |_______- required by a bound introduced by this call
+23:28:12.562       |
+23:28:12.562       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `ReactiveFunction`
+23:28:12.562       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::Render`
+23:28:12.562       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::IntoRender`
+23:28:12.562 help: you might have meant to create the closure instead of a block
+23:28:12.562       |
+23:28:12.563  9256 |                 |_| {move || show_properties.get().then(|| {
+23:28:12.563       |                 +++
+23:28:12.563 
+23:28:12.572 error[E0277]: `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>` cannot be sent between threads safely
+23:28:12.572      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:7964:17
+23:28:12.572       |
+23:28:12.572  6776 | /       view! {
+23:28:12.572  6777 | |           <div class="wb-shell">
+23:28:12.572  6778 | |               // Notebook-first collapsible Explorer Sidebar
+23:28:12.572  6779 | |               {move || {
+23:28:12.573 ...     |
+23:28:12.573  7964 | |                   {move || {
+23:28:12.573       | |                   ^-------
+23:28:12.573       | |                   ||
+23:28:12.573       | |  _________________|within this `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:7964:18: 7964:25}`
+23:28:12.573       | | |_________________|
+23:28:12.573       | |||
+23:28:12.573  7965 | |||                     if editing_text.get().is_some()
+23:28:12.573  7966 | |||                         || matches!(
+23:28:12.573  7967 | |||                             active_tool.get(),
+23:28:12.573 ...     |||
+23:28:12.573  8495 | |||                     })
+23:28:12.573  8496 | |||                 }}
+23:28:12.573       | |||_________________-^ `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>` cannot be sent between threads safely
+23:28:12.573       | | |_________________|
+23:28:12.573       | |                   this tail expression is of type `{closure@mod.rs:7964:18}`
+23:28:12.573 ...     |
+23:28:12.573 11433 | |           </div>
+23:28:12.573 11434 | |       }
+23:28:12.573       | |_______- required by a bound introduced by this call
+23:28:12.573       |
+23:28:12.573       = help: within `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:7964:18: 7964:25}`, the trait `Send` is not implemented for `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>`
+23:28:12.573 note: required because `request_pdf_page_render` is used within this closure
+23:28:12.573      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:8049:47
+23:28:12.573       |
+23:28:12.573  8049 |                     let req_prev = Rc::clone(&request_pdf_page_render);
+23:28:12.573       |                                               ^^^^^^^^^^^^^^^^^^^^^^^
+23:28:12.573       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:7964:18: 7964:25}` to implement `ReactiveFunction`
+23:28:12.573       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:7964:18: 7964:25}` to implement `leptos::prelude::Render`
+23:28:12.573       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:7964:18: 7964:25}` to implement `leptos::prelude::IntoRender`
+23:28:12.573       = note: the full name for the type has been written to '/vercel/build/node_modules/.cache/rust-build/target-v2/wasm32-unknown-unknown/release/build/pdf-studio-web/7c63b0e103e4c04c/out/pdf_studio_web.long-type-13516194442556132426.txt'
+23:28:12.573       = note: consider using `--verbose` to print the full type name to the console
+23:28:12.573 help: use parentheses to call this trait object
+23:28:12.573       |
+23:28:12.573  8496 |                 }}(/* std::string::String */, /* usize */, /* std::option::Option<std::string::String> */, /* std::option::Option<std::string::String> */)
+23:28:12.573       |                   ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+23:28:12.573 
+23:28:12.577 error[E0277]: `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>` cannot be sent between threads safely
+23:28:12.577      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10332:29
+23:28:12.577       |
+23:28:12.577  9506 | /                       view! {
+23:28:12.577  9507 | |                           <aside class="wb-props" aria-label="Element properties">
+23:28:12.577  9508 | |                               // Stroke Color (hidden for pure media selections like Image/PDF/FileCard)
+23:28:12.577  9509 | |                               {move || {
+23:28:12.577 ...     |
+23:28:12.577 10332 | |                               {move || {
+23:28:12.577       | |                               ^-------
+23:28:12.577       | |                               ||
+23:28:12.577       | |  _____________________________|within this `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10332:30: 10332:37}`
+23:28:12.577       | | |_____________________________|
+23:28:12.577       | |||
+23:28:12.577 10333 | |||                                 let sel = selected_ids.get();
+23:28:12.577 10334 | |||                                 let nb_now = notebook.get();
+23:28:12.577 10335 | |||                                 let pdf_info = nb_now.active_page().and_then(|p| {
+23:28:12.577 ...     |||
+23:28:12.577 10828 | |||                                 })
+23:28:12.577 10829 | |||                             }}
+23:28:12.577       | |||_____________________________-^ `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>` cannot be sent between threads safely
+23:28:12.577       | | |_____________________________|
+23:28:12.577       | |                               this tail expression is of type `{closure@mod.rs:10332:30}`
+23:28:12.577 ...     |
+23:28:12.577 11108 | |                           </aside>
+23:28:12.577 11109 | |                       }
+23:28:12.577       | |_______________________- required by a bound introduced by this call
+23:28:12.577       |
+23:28:12.577       = help: within `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10332:30: 10332:37}`, the trait `Send` is not implemented for `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>`
+23:28:12.577 note: required because `request_pdf_page_render` is used within this closure
+23:28:12.577      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10360:61
+23:28:12.577       |
+23:28:12.578 10360 | ...                   let req_p_prev = Rc::clone(&request_pdf_page_render);
+23:28:12.578       |                                                   ^^^^^^^^^^^^^^^^^^^^^^^
+23:28:12.578       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10332:30: 10332:37}` to implement `ReactiveFunction`
+23:28:12.578       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10332:30: 10332:37}` to implement `leptos::prelude::Render`
+23:28:12.578       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10332:30: 10332:37}` to implement `leptos::prelude::IntoRender`
+23:28:12.578       = note: the full name for the type has been written to '/vercel/build/node_modules/.cache/rust-build/target-v2/wasm32-unknown-unknown/release/build/pdf-studio-web/7c63b0e103e4c04c/out/pdf_studio_web.long-type-7752809335833199032.txt'
+23:28:12.578       = note: consider using `--verbose` to print the full type name to the console
+23:28:12.578 help: use parentheses to call this trait object
+23:28:12.578       |
+23:28:12.578 10829 |                             }}(/* std::string::String */, /* usize */, /* std::option::Option<std::string::String> */, /* std::option::Option<std::string::String> */)
+23:28:12.578       |                               ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+23:28:12.578 
+23:28:12.600 error[E0277]: `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>` cannot be sent between threads safely
+23:28:12.600      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:17
+23:28:12.600       |
+23:28:12.600  6776 | /       view! {
+23:28:12.600  6777 | |           <div class="wb-shell">
+23:28:12.600  6778 | |               // Notebook-first collapsible Explorer Sidebar
+23:28:12.600  6779 | |               {move || {
+23:28:12.600 ...     |
+23:28:12.600  9256 | |                   {move || show_properties.get().then(|| {
+23:28:12.600       | |                   ^-------
+23:28:12.600       | |                   ||
+23:28:12.600       | |  _________________|within this `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}`
+23:28:12.601       | | |_________________|
+23:28:12.601       | |||
+23:28:12.601  9257 | |||                     let upd_stroke = update_selected_elements.clone();
+23:28:12.601  9258 | |||                     let upd_stroke_pick = update_selected_elements.clone();
+23:28:12.601  9259 | |||                     let upd_op_preview = preview_selected_elements.clone();
+23:28:12.601 ...     |||
+23:28:12.601 11110 | |||                 })}
+23:28:12.601       | |||__________________-^ `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>` cannot be sent between threads safely
+23:28:12.601       | | |__________________|
+23:28:12.601       | |                    this tail expression is of type `{closure@mod.rs:9256:18}`
+23:28:12.602 ...     |
+23:28:12.602 11433 | |           </div>
+23:28:12.602 11434 | |       }
+23:28:12.602       | |_______- required by a bound introduced by this call
+23:28:12.602       |
+23:28:12.602       = help: within `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}`, the trait `Send` is not implemented for `Rc<dyn Fn(String, usize, Option<String>, Option<String>)>`
+23:28:12.602 note: required because `request_pdf_page_render` is used within this closure
+23:28:12.602      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:10360:61
+23:28:12.602       |
+23:28:12.602 10360 | ...                   let req_p_prev = Rc::clone(&request_pdf_page_render);
+23:28:12.602       |                                                   ^^^^^^^^^^^^^^^^^^^^^^^
+23:28:12.602       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `ReactiveFunction`
+23:28:12.602       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::Render`
+23:28:12.602       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::IntoRender`
+23:28:12.602       = note: the full name for the type has been written to '/vercel/build/node_modules/.cache/rust-build/target-v2/wasm32-unknown-unknown/release/build/pdf-studio-web/7c63b0e103e4c04c/out/pdf_studio_web.long-type-16192702029006162258.txt'
+23:28:12.603       = note: consider using `--verbose` to print the full type name to the console
+23:28:12.603 help: use parentheses to call this trait object
+23:28:12.603       |
+23:28:12.603 11110 |                 })}(/* std::string::String */, /* usize */, /* std::option::Option<std::string::String> */, /* std::option::Option<std::string::String> */)
+23:28:12.603       |                    ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+23:28:12.603 
+23:28:12.618 error[E0525]: expected a closure that implements the `FnMut` trait, but this closure only implements `FnOnce`
+23:28:12.618      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18
+23:28:12.618       |
+23:28:12.618  6776 | /     view! {
+23:28:12.618  6777 | |         <div class="wb-shell">
+23:28:12.618  6778 | |             // Notebook-first collapsible Explorer Sidebar
+23:28:12.618  6779 | |             {move || {
+23:28:12.618 ...     |
+23:28:12.618  9256 | |                 {move || show_properties.get().then(|| {
+23:28:12.618       | |                  ^^^^^^^ this closure implements `FnOnce`, not `FnMut`
+23:28:12.618 ...     |
+23:28:12.618 10360 | |                                 let req_p_prev = Rc::clone(&request_pdf_page_render);
+23:28:12.618       | |                                                             ----------------------- closure is `FnOnce` because it moves the variable `request_pdf_page_render` out of its environment
+23:28:12.618 ...     |
+23:28:12.618 11433 | |         </div>
+23:28:12.618 11434 | |     }
+23:28:12.618       | |_____- the requirement to implement `FnMut` derives from here
+23:28:12.618       |
+23:28:12.618       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `ReactiveFunction`
+23:28:12.618       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::Render`
+23:28:12.618       = note: 2 redundant requirements hidden
+23:28:12.618       = note: required for `(_, _)` to implement `leptos::prelude::Render`
+23:28:12.618       = note: required for `leptos::html::HtmlElement<leptos::html::Div, (), ()>` to implement `ElementChild<(_, _)>`
+23:28:12.618       = note: the full name for the type has been written to '/vercel/build/node_modules/.cache/rust-build/target-v2/wasm32-unknown-unknown/release/build/pdf-studio-web/7c63b0e103e4c04c/out/pdf_studio_web.long-type-9163660170456320487.txt'
+23:28:12.618       = note: consider using `--verbose` to print the full type name to the console
+23:28:12.618 
+23:28:12.629 error[E0525]: expected a closure that implements the `FnMut` trait, but this closure only implements `FnOnce`
+23:28:12.630      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18
+23:28:12.630       |
+23:28:12.630   674 |   pub fn WhiteboardView() -> impl IntoView {
+23:28:12.630       |                              ------------- the requirement to implement `FnMut` derives from here
+23:28:12.630 ...
+23:28:12.630  6776 | /     view! {
+23:28:12.630  6777 | |         <div class="wb-shell">
+23:28:12.630  6778 | |             // Notebook-first collapsible Explorer Sidebar
+23:28:12.630  6779 | |             {move || {
+23:28:12.630 ...     |
+23:28:12.630  9256 | |                 {move || show_properties.get().then(|| {
+23:28:12.630       | |                  ^^^^^^^ this closure implements `FnOnce`, not `FnMut`
+23:28:12.631 ...     |
+23:28:12.631 10360 | |                                 let req_p_prev = Rc::clone(&request_pdf_page_render);
+23:28:12.631       | |                                                             ----------------------- closure is `FnOnce` because it moves the variable `request_pdf_page_render` out of its environment
+23:28:12.631 ...     |
+23:28:12.631 11433 | |         </div>
+23:28:12.631 11434 | |     }
+23:28:12.631       | |_____- return type was inferred to be `View<HtmlElement<Div, (Class<&str>,), (({closure@...}, _, _, _),)>>` here
+23:28:12.631       |
+23:28:12.631       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `ReactiveFunction`
+23:28:12.631       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::Render`
+23:28:12.631       = note: 8 redundant requirements hidden
+23:28:12.631       = note: required for `View<HtmlElement<Div, (Class<&str>,), (({closure@...}, _, _, _),)>>` to implement `leptos::prelude::Render`
+23:28:12.631       = note: required for `View<HtmlElement<Div, (Class<&str>,), (({closure@...}, _, _, _),)>>` to implement `leptos::IntoView`
+23:28:12.631       = note: the full name for the type has been written to '/vercel/build/node_modules/.cache/rust-build/target-v2/wasm32-unknown-unknown/release/build/pdf-studio-web/7c63b0e103e4c04c/out/pdf_studio_web.long-type-16549106971951380568.txt'
+23:28:12.631       = note: consider using `--verbose` to print the full type name to the console
+23:28:12.631 
+23:28:12.695 error[E0277]: the trait bound `Option<View<HtmlElement<Aside, (Class<&str>, Attr<_, _>), _>>>: Render` is not satisfied
+23:28:12.695      --> crates/pdf-studio-web/src/tools/whiteboard/mod.rs:6776:5
+23:28:12.695       |
+23:28:12.696  6776 | /     view! {
+23:28:12.696  6777 | |         <div class="wb-shell">
+23:28:12.696  6778 | |             // Notebook-first collapsible Explorer Sidebar
+23:28:12.696  6779 | |             {move || {
+23:28:12.696 ...     |
+23:28:12.696 11433 | |         </div>
+23:28:12.697 11434 | |     }
+23:28:12.697       | |_____^ the trait `leptos::prelude::Render` is not implemented for `Option<View<HtmlElement<Aside, (Class<&str>, Attr<AriaLabel, _>), _>>>`
+23:28:12.697       |
+23:28:12.697 help: the trait `leptos::prelude::Render` is conditionally implemented for `std::option::Option<T>`
+23:28:12.697      --> /vercel/build/node_modules/.cache/rust-build/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tachys-0.1.9/src/view/iterators.rs:15:1
+23:28:12.697       |
+23:28:12.697    15 | / impl<T> Render for Option<T>
+23:28:12.698    16 | | where
+23:28:12.698    17 | |     T: Render,
+23:28:12.698       | |________------^
+23:28:12.698       |          |
+23:28:12.698       |          unsatisfied requirement introduced here: `View<HtmlElement<Aside, (Class<&str>, Attr<AriaLabel, _>), _>>: Render`
+23:28:12.699       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::Render`
+23:28:12.699       = note: required for `{closure@crates/pdf-studio-web/src/tools/whiteboard/mod.rs:9256:18: 9256:25}` to implement `leptos::prelude::IntoRender`
+23:28:12.699       = note: the full name for the type has been written to '/vercel/build/node_modules/.cache/rust-build/target-v2/wasm32-unknown-unknown/release/build/pdf-studio-web/7c63b0e103e4c04c/out/pdf_studio_web.long-type-14022965725575943777.txt'
+23:28:12.699       = note: consider using `--verbose` to print the full type name to the console
+23:28:12.699       = note: this error originates in the macro `view` (in Nightly builds, run with -Z macro-backtrace for more info)
+23:28:12.699 
+23:28:16.041 Some errors have detailed explanations: E0277, E0525.
+23:28:16.041 For more information about an error, try `rustc --explain E0277`.
+23:28:16.107 error: could not compile `pdf-studio-web` (lib) due to 7 previous errors
+23:28:16.133 2026-12-13T17:58:16.133591Z ERROR ❌ error
+23:28:16.134 error from build pipeline
+23:28:16.134 
+23:28:16.134 Caused by:
+23:28:16.134     0: HTML build pipeline failed (1 errors), showing first
+23:28:16.134     1: error from asset pipeline
+23:28:16.134     2: running cargo build
+23:28:16.134     3: error during cargo build execution
+23:28:16.134     4: cargo call to executable 'cargo' with args: '["build", "--target=wasm32-unknown-unknown", "--manifest-path", "/vercel/build/crates/pdf-studio-web/Cargo.toml", "--release", "--locked", "--bin", "pdf-studio-web"]' returned a bad status: exit status: 101
+23:28:16.134 2026-12-13T17:58:16.133631Z ERROR error from build pipeline
+23:28:16.134 2026-12-13T17:58:16.133635Z  INFO   1: HTML build pipeline failed (1 errors), showing first
+23:28:16.134 2026-12-13T17:58:16.133638Z  INFO   2: error from asset pipeline
+23:28:16.134 2026-12-13T17:58:16.133640Z  INFO   3: running cargo build
+23:28:16.134 2026-12-13T17:58:16.133642Z  INFO   4: error during cargo build execution
+23:28:16.134 2026-12-13T17:58:16.133644Z  INFO   5: cargo call to executable 'cargo' with args: '["build", "--target=wasm32-unknown-unknown", "--manifest-path", "/vercel/build/crates/pdf-studio-web/Cargo.toml", "--release", "--locked", "--bin", "pdf-studio-web"]' returned a bad status: exit status: 101
+23:28:16.136 [xtask] Command `trunk build --release --locked` exited with exit status: 1
+23:28:16.142 Error: [BUILD_UTILS_SPAWN_1] Command "sh vercel-build.sh" exited with 1

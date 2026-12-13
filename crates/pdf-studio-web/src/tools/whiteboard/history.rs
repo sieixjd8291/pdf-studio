@@ -102,6 +102,7 @@ impl HistoryStack {
                 natural_width,
                 natural_height,
                 crop,
+                asset_id,
             } => {
                 self.record_image_blob(&el.id, data_url);
                 WhiteboardElement {
@@ -118,6 +119,7 @@ impl HistoryStack {
                         natural_width: *natural_width,
                         natural_height: *natural_height,
                         crop: *crop,
+                        asset_id: asset_id.clone(),
                     },
                     group_ids: el.group_ids.clone(),
                     locked: el.locked,
@@ -132,6 +134,8 @@ impl HistoryStack {
                 total_pages,
                 natural_width,
                 natural_height,
+                asset_id,
+                cover_asset_id,
             } => {
                 self.merge_pdf_pages_blob(&el.id, pages);
                 WhiteboardElement {
@@ -150,6 +154,8 @@ impl HistoryStack {
                         total_pages: *total_pages,
                         natural_width: *natural_width,
                         natural_height: *natural_height,
+                        asset_id: asset_id.clone(),
+                        cover_asset_id: cover_asset_id.clone(),
                     },
                     group_ids: el.group_ids.clone(),
                     locked: el.locked,

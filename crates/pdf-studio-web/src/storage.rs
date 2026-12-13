@@ -1,14 +1,18 @@
 //! Browser storage, settings persistence, Gemini API key validation, activity log,
 //! workspace localStorage v1/v2 loader, and platform capability helpers.
 
+use base64::Engine as _;
+use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use pdf_studio_core::types::{ActivityEntry, ExtractionSettings};
 use pdf_studio_core::workspace::{
     find_file_location, first_file_id, fresh_workspace_with_seed, sanitize_file_name, unique_name,
     LatexFileNode, LatexProjectNode, LatexRootNode, LatexWorkspaceState, NEW_FILE_CONTENT,
 };
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 pub const SETTINGS_STORAGE_KEY: &str = "pdf-studio-settings";
@@ -365,6 +369,574 @@ pub fn save_local_workspace(state: &LatexWorkspaceState) {
     }
 }
 
+/* --------------------------------------------------------------------------
+   Content-Addressed Whiteboard Media Store (Memory + IndexedDB, Quota-Safe)
+   -------------------------------------------------------------------------- */
+
+const WB_ASSET_DB_NAME: &str = "pdf-studio-wb-assets-v1";
+const WB_ASSET_STORE_NAME: &str = "assets";
+const MAX_MEM_ASSET_ITEMS: usize = 72;
+const MAX_MEM_ASSET_BYTES: usize = 48 * 1024 * 1024;
+const MAX_MEM_DATA_URLS: usize = 64;
+
+#[derive(Default)]
+struct MemAssetBytesCache {
+    entries: HashMap<String, (String, Vec<u8>)>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl MemAssetBytesCache {
+    fn get(&mut self, id: &str) -> Option<(String, Vec<u8>)> {
+        let val = self.entries.get(id)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id.to_string());
+        Some(val)
+    }
+
+    fn insert(&mut self, id: String, mime: String, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some((_, old)) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &id) {
+                self.order.remove(pos);
+            }
+        }
+        if bytes.len() > MAX_MEM_ASSET_BYTES / 2 {
+            return;
+        }
+        while self.entries.len() >= MAX_MEM_ASSET_ITEMS
+            || self.total_bytes.saturating_add(bytes.len()) > MAX_MEM_ASSET_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.entries.insert(id.clone(), (mime, bytes));
+        self.order.push_back(id);
+    }
+}
+
+#[derive(Default)]
+struct MemDataUrlCache {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl MemDataUrlCache {
+    fn get(&self, id: &str) -> Option<String> {
+        self.entries.get(id).cloned()
+    }
+
+    fn insert(&mut self, id: String, data_url: String) {
+        if data_url.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == &id) {
+            self.order.remove(pos);
+        }
+        self.entries.insert(id.clone(), data_url);
+        self.order.push_back(id);
+        while self.entries.len() > MAX_MEM_DATA_URLS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+thread_local! {
+    static WB_ASSET_DB: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+    static WB_MEM_BYTES: RefCell<MemAssetBytesCache> = RefCell::new(MemAssetBytesCache::default());
+    static WB_MEM_URLS: RefCell<MemDataUrlCache> = RefCell::new(MemDataUrlCache::default());
+}
+
+pub fn compute_wb_asset_id(prefix: &str, bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let mut h2: u64 = 0x9e3779b97f4a7c15 ^ ((bytes.len() as u64).rotate_left(17));
+    for (i, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x517cc1b727220a95));
+        h2 = h2.rotate_left(7).wrapping_mul(0x94d049bb133111eb);
+    }
+    format!("{prefix}_{h1:016x}{h2:016x}_{}", bytes.len())
+}
+
+pub fn encode_bytes_to_data_url(mime: &str, bytes: &[u8]) -> String {
+    let clean_mime = if mime.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        mime.trim()
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{clean_mime};base64,{b64}")
+}
+
+pub fn decode_base64_data_url(data_url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = data_url.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    if !meta.split(';').any(|part| part.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    let mime = meta
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png")
+        .to_string();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body.trim())
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((mime, bytes))
+}
+
+async fn open_wb_asset_db() -> Option<JsValue> {
+    if let Some(cached) = WB_ASSET_DB.with(|slot| slot.borrow().clone()) {
+        return Some(cached);
+    }
+    let win = web_sys::window()?;
+    let idb = Reflect::get(win.as_ref(), &JsValue::from_str("indexedDB")).ok()?;
+    if idb.is_null() || idb.is_undefined() {
+        return None;
+    }
+    let open_fn = Reflect::get(&idb, &JsValue::from_str("open"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let req = open_fn
+        .call2(
+            &idb,
+            &JsValue::from_str(WB_ASSET_DB_NAME),
+            &JsValue::from_f64(1.0),
+        )
+        .ok()?;
+
+    let req_for_upgrade = req.clone();
+    let onupgrade = Closure::<dyn FnMut(JsValue)>::new(move |_ev: JsValue| {
+        let Ok(db) = Reflect::get(&req_for_upgrade, &JsValue::from_str("result")) else {
+            return;
+        };
+        let Ok(names) = Reflect::get(&db, &JsValue::from_str("objectStoreNames")) else {
+            return;
+        };
+        let already_exists = Reflect::get(&names, &JsValue::from_str("contains"))
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok())
+            .and_then(|f| f.call1(&names, &JsValue::from_str(WB_ASSET_STORE_NAME)).ok())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !already_exists {
+            if let Ok(create_fn) = Reflect::get(&db, &JsValue::from_str("createObjectStore"))
+                .and_then(|f| f.dyn_into::<Function>().map_err(Into::into))
+            {
+                let _ = create_fn.call1(&db, &JsValue::from_str(WB_ASSET_STORE_NAME));
+            }
+        }
+    });
+    let _ = Reflect::set(
+        &req,
+        &JsValue::from_str("onupgradeneeded"),
+        onupgrade.as_ref().unchecked_ref(),
+    );
+
+    let req_promise = req.clone();
+    let promise = Promise::new(&mut |resolve, reject| {
+        let req_ok = req_promise.clone();
+        let onsuccess = Closure::once(move || {
+            let res = Reflect::get(&req_ok, &JsValue::from_str("result")).unwrap_or(JsValue::NULL);
+            let _ = resolve.call1(&JsValue::UNDEFINED, &res);
+        });
+        let reject_err = reject.clone();
+        let onerror = Closure::once(move || {
+            let _ = reject_err.call1(&JsValue::UNDEFINED, &JsValue::from_str("idb open failed"));
+        });
+        let onblocked = Closure::once(move || {
+            let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str("idb blocked"));
+        });
+        let _ = Reflect::set(
+            &req_promise,
+            &JsValue::from_str("onsuccess"),
+            onsuccess.as_ref().unchecked_ref(),
+        );
+        let _ = Reflect::set(
+            &req_promise,
+            &JsValue::from_str("onerror"),
+            onerror.as_ref().unchecked_ref(),
+        );
+        let _ = Reflect::set(
+            &req_promise,
+            &JsValue::from_str("onblocked"),
+            onblocked.as_ref().unchecked_ref(),
+        );
+        onsuccess.forget();
+        onerror.forget();
+        onblocked.forget();
+    });
+    let db_val = JsFuture::from(promise).await.ok();
+    drop(onupgrade);
+    if let Some(ref db) = db_val {
+        WB_ASSET_DB.with(|slot| {
+            *slot.borrow_mut() = Some(db.clone());
+        });
+    }
+    db_val
+}
+
+async fn idb_put_wb_asset(asset_id: &str, mime: &str, bytes: &[u8]) -> bool {
+    let Some(db) = open_wb_asset_db().await else {
+        return false;
+    };
+    let Ok(tx_fn) = Reflect::get(&db, &JsValue::from_str("transaction"))
+        .and_then(|f| f.dyn_into::<Function>().map_err(Into::into))
+    else {
+        WB_ASSET_DB.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        return false;
+    };
+    let stores = Array::new();
+    stores.push(&JsValue::from_str(WB_ASSET_STORE_NAME));
+    let Ok(tx) = tx_fn.call2(&db, &stores, &JsValue::from_str("readwrite")) else {
+        WB_ASSET_DB.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        return false;
+    };
+    let Ok(store_fn) = Reflect::get(&tx, &JsValue::from_str("objectStore"))
+        .and_then(|f| f.dyn_into::<Function>().map_err(Into::into))
+    else {
+        return false;
+    };
+    let Ok(store) = store_fn.call1(&tx, &JsValue::from_str(WB_ASSET_STORE_NAME)) else {
+        return false;
+    };
+    let Ok(put_fn) = Reflect::get(&store, &JsValue::from_str("put"))
+        .and_then(|f| f.dyn_into::<Function>().map_err(Into::into))
+    else {
+        return false;
+    };
+
+    let record = Object::new();
+    let _ = Reflect::set(
+        &record,
+        &JsValue::from_str("mime"),
+        &JsValue::from_str(mime),
+    );
+    let u8_arr = Uint8Array::from(bytes);
+    let _ = Reflect::set(&record, &JsValue::from_str("bytes"), &u8_arr);
+
+    let Ok(req) = put_fn.call2(&store, &record, &JsValue::from_str(asset_id)) else {
+        return false;
+    };
+    let promise = Promise::new(&mut |resolve, reject| {
+        let oncomplete = Closure::once(move || {
+            let _ = resolve.call1(&JsValue::UNDEFINED, &JsValue::TRUE);
+        });
+        let reject_tx = reject.clone();
+        let onabort = Closure::once(move || {
+            let _ = reject_tx.call1(&JsValue::UNDEFINED, &JsValue::from_str("idb tx aborted"));
+        });
+        let onerror = Closure::once(move || {
+            let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str("idb put error"));
+        });
+        let _ = Reflect::set(
+            &tx,
+            &JsValue::from_str("oncomplete"),
+            oncomplete.as_ref().unchecked_ref(),
+        );
+        let _ = Reflect::set(
+            &tx,
+            &JsValue::from_str("onabort"),
+            onabort.as_ref().unchecked_ref(),
+        );
+        let _ = Reflect::set(
+            &req,
+            &JsValue::from_str("onerror"),
+            onerror.as_ref().unchecked_ref(),
+        );
+        oncomplete.forget();
+        onabort.forget();
+        onerror.forget();
+    });
+    JsFuture::from(promise).await.is_ok()
+}
+
+async fn idb_get_wb_asset(asset_id: &str) -> Option<(String, Vec<u8>)> {
+    let db = open_wb_asset_db().await?;
+    let tx_fn = Reflect::get(&db, &JsValue::from_str("transaction"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let stores = Array::new();
+    stores.push(&JsValue::from_str(WB_ASSET_STORE_NAME));
+    let tx = match tx_fn.call2(&db, &stores, &JsValue::from_str("readonly")) {
+        Ok(t) => t,
+        Err(_) => {
+            WB_ASSET_DB.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            return None;
+        }
+    };
+    let store = Reflect::get(&tx, &JsValue::from_str("objectStore"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?
+        .call1(&tx, &JsValue::from_str(WB_ASSET_STORE_NAME))
+        .ok()?;
+    let req = Reflect::get(&store, &JsValue::from_str("get"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?
+        .call1(&store, &JsValue::from_str(asset_id))
+        .ok()?;
+
+    let req_ok = req.clone();
+    let promise = Promise::new(&mut |resolve, reject| {
+        let req_res = req_ok.clone();
+        let onsuccess = Closure::once(move || {
+            let res = Reflect::get(&req_res, &JsValue::from_str("result")).unwrap_or(JsValue::NULL);
+            let _ = resolve.call1(&JsValue::UNDEFINED, &res);
+        });
+        let onerror = Closure::once(move || {
+            let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str("idb get error"));
+        });
+        let _ = Reflect::set(
+            &req_ok,
+            &JsValue::from_str("onsuccess"),
+            onsuccess.as_ref().unchecked_ref(),
+        );
+        let _ = Reflect::set(
+            &req_ok,
+            &JsValue::from_str("onerror"),
+            onerror.as_ref().unchecked_ref(),
+        );
+        onsuccess.forget();
+        onerror.forget();
+    });
+
+    let val = JsFuture::from(promise).await.ok()?;
+    if val.is_null() || val.is_undefined() {
+        return None;
+    }
+    let mime = Reflect::get(&val, &JsValue::from_str("mime"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let raw_bytes = Reflect::get(&val, &JsValue::from_str("bytes")).ok()?;
+    if raw_bytes.is_null() || raw_bytes.is_undefined() {
+        return None;
+    }
+    let u8_arr = Uint8Array::new(&raw_bytes);
+    let bytes = u8_arr.to_vec();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((mime, bytes))
+}
+
+/// Synchronously caches asset bytes in memory and asynchronously writes through to IndexedDB.
+pub fn cache_wb_asset_bytes(asset_id: &str, mime: &str, bytes: Vec<u8>) {
+    if asset_id.is_empty() || bytes.is_empty() {
+        return;
+    }
+    let aid = asset_id.to_string();
+    let mime_s = if mime.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime.trim().to_string()
+    };
+    WB_MEM_BYTES.with(|c| {
+        c.borrow_mut().insert(aid.clone(), mime_s.clone(), bytes.clone());
+    });
+    if web_sys::window().is_some() {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = idb_put_wb_asset(&aid, &mime_s, &bytes).await;
+        });
+    }
+}
+
+pub fn cache_wb_asset_data_url_sync(asset_id: &str, data_url: &str) {
+    if asset_id.is_empty() || data_url.is_empty() {
+        return;
+    }
+    WB_MEM_URLS.with(|c| {
+        c.borrow_mut().insert(asset_id.to_string(), data_url.to_string());
+    });
+    if let Some((mime, bytes)) = decode_base64_data_url(data_url) {
+        let already = WB_MEM_BYTES.with(|c| c.borrow().entries.contains_key(asset_id));
+        if !already {
+            cache_wb_asset_bytes(asset_id, &mime, bytes);
+        }
+    }
+}
+
+pub fn get_wb_asset_bytes_sync(asset_id: &str) -> Option<(String, Vec<u8>)> {
+    if asset_id.is_empty() {
+        return None;
+    }
+    WB_MEM_BYTES.with(|c| c.borrow_mut().get(asset_id))
+}
+
+pub fn get_wb_asset_data_url_sync(asset_id: &str) -> Option<String> {
+    if asset_id.is_empty() {
+        return None;
+    }
+    if let Some(hit) = WB_MEM_URLS.with(|c| c.borrow().get(asset_id)) {
+        return Some(hit);
+    }
+    if let Some((mime, bytes)) = WB_MEM_BYTES.with(|c| c.borrow_mut().get(asset_id)) {
+        let url = encode_bytes_to_data_url(&mime, &bytes);
+        WB_MEM_URLS.with(|c| c.borrow_mut().insert(asset_id.to_string(), url.clone()));
+        return Some(url);
+    }
+    None
+}
+
+pub async fn get_wb_asset_bytes(asset_id: &str) -> Option<(String, Vec<u8>)> {
+    if asset_id.is_empty() {
+        return None;
+    }
+    if let Some(hit) = get_wb_asset_bytes_sync(asset_id) {
+        return Some(hit);
+    }
+    let (mime, bytes) = idb_get_wb_asset(asset_id).await?;
+    WB_MEM_BYTES.with(|c| {
+        c.borrow_mut().insert(asset_id.to_string(), mime.clone(), bytes.clone());
+    });
+    Some((mime, bytes))
+}
+
+pub async fn get_wb_asset_data_url(asset_id: &str) -> Option<String> {
+    if asset_id.is_empty() {
+        return None;
+    }
+    if let Some(hit) = get_wb_asset_data_url_sync(asset_id) {
+        return Some(hit);
+    }
+    let (mime, bytes) = get_wb_asset_bytes(asset_id).await?;
+    let url = encode_bytes_to_data_url(&mime, &bytes);
+    WB_MEM_URLS.with(|c| c.borrow_mut().insert(asset_id.to_string(), url.clone()));
+    Some(url)
+}
+
+/// Stores a base64 `data:` URL into memory + IndexedDB and returns its content-addressed `asset_id`.
+pub fn store_wb_asset_from_data_url(prefix: &str, data_url: &str) -> Option<String> {
+    let (mime, bytes) = decode_base64_data_url(data_url)?;
+    let aid = compute_wb_asset_id(prefix, &bytes);
+    WB_MEM_URLS.with(|c| c.borrow_mut().insert(aid.clone(), data_url.to_string()));
+    cache_wb_asset_bytes(&aid, &mime, bytes);
+    Some(aid)
+}
+
+/// Offloads heavy base64 images & PDF page cover snapshots into the content-addressed store
+/// in place so `NotebookWorkspace` stays lightweight in memory, `localStorage`, and cloud JSON.
+pub fn offload_notebook_media_in_place(ws: &mut pdf_studio_core::whiteboard::NotebookWorkspace) {
+    use pdf_studio_core::whiteboard::ElementKind;
+
+    for page in &mut ws.pages {
+        for el in &mut page.elements {
+            match &mut el.kind {
+                ElementKind::Image {
+                    data_url,
+                    asset_id,
+                    ..
+                } => {
+                    if !data_url.is_empty() {
+                        if let Some(aid) = asset_id.clone() {
+                            cache_wb_asset_data_url_sync(&aid, data_url);
+                            data_url.clear();
+                        } else if let Some(aid) = store_wb_asset_from_data_url("img", data_url) {
+                            *asset_id = Some(aid);
+                            data_url.clear();
+                        }
+                    }
+                }
+                ElementKind::PdfDocument {
+                    pages,
+                    cover_asset_id,
+                    ..
+                } => {
+                    if let Some(first) = pages.first().filter(|s| !s.is_empty()) {
+                        if let Some(cov) = cover_asset_id.clone() {
+                            cache_wb_asset_data_url_sync(&cov, first);
+                        } else if let Some(cov) = store_wb_asset_from_data_url("img", first) {
+                            *cover_asset_id = Some(cov);
+                        }
+                    }
+                    if !pages.is_empty() {
+                        pages.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn compact_notebook_for_storage(
+    state: &pdf_studio_core::whiteboard::NotebookWorkspace,
+) -> pdf_studio_core::whiteboard::NotebookWorkspace {
+    let mut compact = state.clone();
+    offload_notebook_media_in_place(&mut compact);
+    compact
+}
+
+pub fn collect_notebook_asset_ids(
+    ws: &pdf_studio_core::whiteboard::NotebookWorkspace,
+) -> Vec<String> {
+    use pdf_studio_core::whiteboard::ElementKind;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for page in &ws.pages {
+        for el in &page.elements {
+            match &el.kind {
+                ElementKind::Image { asset_id, .. } => {
+                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        if seen.insert(aid.to_string()) {
+                            out.push(aid.to_string());
+                        }
+                    }
+                }
+                ElementKind::PdfDocument {
+                    asset_id,
+                    cover_asset_id,
+                    ..
+                } => {
+                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        if seen.insert(aid.to_string()) {
+                            out.push(aid.to_string());
+                        }
+                    }
+                    if let Some(cov) = cover_asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        if seen.insert(cov.to_string()) {
+                            out.push(cov.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
     let now = now_ms();
     let Some(raw) = storage_get(WHITEBOARD_STORAGE_KEY) else {
@@ -373,6 +945,22 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
     match serde_json::from_str::<pdf_studio_core::whiteboard::NotebookWorkspace>(&raw) {
         Ok(mut ws) if !ws.pages.is_empty() => {
             ws.normalize_hierarchy(&Default::default());
+            // Migrate any legacy inline base64 media blobs out of localStorage into IndexedDB
+            let had_inline = ws.pages.iter().any(|p| {
+                p.elements.iter().any(|e| match &e.kind {
+                    pdf_studio_core::whiteboard::ElementKind::Image { data_url, .. } => {
+                        data_url.starts_with("data:") && data_url.contains(";base64,")
+                    }
+                    pdf_studio_core::whiteboard::ElementKind::PdfDocument { pages, .. } => {
+                        !pages.is_empty()
+                    }
+                    _ => false,
+                })
+            });
+            if had_inline {
+                offload_notebook_media_in_place(&mut ws);
+                save_local_notebook(&ws);
+            }
             ws
         }
         _ => pdf_studio_core::whiteboard::NotebookWorkspace::fresh(now),
@@ -380,7 +968,8 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
 }
 
 pub fn save_local_notebook(state: &pdf_studio_core::whiteboard::NotebookWorkspace) {
-    if let Ok(json) = serde_json::to_string(state) {
+    let compact = compact_notebook_for_storage(state);
+    if let Ok(json) = serde_json::to_string(&compact) {
         let _ = storage_set(WHITEBOARD_STORAGE_KEY, &json);
     }
 }

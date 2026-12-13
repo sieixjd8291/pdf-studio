@@ -354,30 +354,47 @@ fn export_elements_to_svg(
                     ));
                 }
             }
-            ElementKind::Image { data_url, crop, .. } => {
-                if let Some(c) = crop {
-                    let cw = c.width.clamp(0.01, 1.0);
-                    let ch = c.height.clamp(0.01, 1.0);
-                    let full_w = ew / cw;
-                    let full_h = eh / ch;
-                    let full_x = x1 - c.x.clamp(0.0, 1.0) * full_w;
-                    let full_y = y1 - c.y.clamp(0.0, 1.0) * full_h;
-                    let clip_id = format!("crop-{}", escape_xml(&el.id));
-                    out.push_str(&format!(
-                        "<defs><clipPath id=\"{clip_id}\"><rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\"/></clipPath></defs>\n<g opacity=\"{opacity:.2}\"{rot} clip-path=\"url(#{clip_id})\"><image x=\"{full_x:.1}\" y=\"{full_y:.1}\" width=\"{full_w:.1}\" height=\"{full_h:.1}\" href=\"{}\" preserveAspectRatio=\"none\"/></g>\n",
-                        escape_xml(data_url)
-                    ));
+            ElementKind::Image {
+                data_url,
+                crop,
+                asset_id,
+                ..
+            } => {
+                let eff_url = if !data_url.is_empty() {
+                    data_url.clone()
                 } else {
-                    out.push_str(&format!(
-                        "<image x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
-                        escape_xml(data_url)
-                    ));
+                    asset_id
+                        .as_deref()
+                        .and_then(crate::storage::get_wb_asset_data_url_sync)
+                        .unwrap_or_default()
+                };
+                if !eff_url.is_empty() {
+                    if let Some(c) = crop {
+                        let cw = c.width.clamp(0.01, 1.0);
+                        let ch = c.height.clamp(0.01, 1.0);
+                        let full_w = ew / cw;
+                        let full_h = eh / ch;
+                        let full_x = x1 - c.x.clamp(0.0, 1.0) * full_w;
+                        let full_y = y1 - c.y.clamp(0.0, 1.0) * full_h;
+                        let clip_id = format!("crop-{}", escape_xml(&el.id));
+                        out.push_str(&format!(
+                            "<defs><clipPath id=\"{clip_id}\"><rect x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\"/></clipPath></defs>\n<g opacity=\"{opacity:.2}\"{rot} clip-path=\"url(#{clip_id})\"><image x=\"{full_x:.1}\" y=\"{full_y:.1}\" width=\"{full_w:.1}\" height=\"{full_h:.1}\" href=\"{}\" preserveAspectRatio=\"none\"/></g>\n",
+                            escape_xml(&eff_url)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "<image x=\"{x1:.1}\" y=\"{y1:.1}\" width=\"{ew:.1}\" height=\"{eh:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
+                            escape_xml(&eff_url)
+                        ));
+                    }
                 }
             }
             ElementKind::PdfDocument {
                 filename,
                 pages,
                 current_page,
+                total_pages,
+                cover_asset_id,
                 ..
             } => {
                 let header_h = 30.0_f64.min(eh * 0.2);
@@ -387,12 +404,26 @@ fn export_elements_to_svg(
                     y1 + 18.0,
                     escape_xml(filename)
                 ));
-                if let Some(url) = pages.get((*current_page).min(pages.len().saturating_sub(1))) {
+                let total = (*total_pages).max(pages.len()).max(1);
+                let cur = (*current_page).min(total.saturating_sub(1));
+                let url = super::renderer::get_cached_pdf_page_url(&el.id, cur)
+                    .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned())
+                    .or_else(|| {
+                        if cur == 0 {
+                            cover_asset_id
+                                .as_deref()
+                                .and_then(crate::storage::get_wb_asset_data_url_sync)
+                                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(url) = url {
                     out.push_str(&format!(
                         "<image x=\"{x1:.1}\" y=\"{:.1}\" width=\"{ew:.1}\" height=\"{:.1}\" href=\"{}\" opacity=\"{opacity:.2}\"{rot}/>\n",
                         y1 + header_h,
                         (eh - header_h).max(1.0),
-                        escape_xml(url)
+                        escape_xml(&url)
                     ));
                 }
             }

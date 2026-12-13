@@ -17,6 +17,12 @@ use std::rc::Rc;
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetLoadStatus {
+    Loading,
+    Failed(String),
+}
+
 enum CachedFreehandOutline {
     Ribbon {
         left: Vec<(f64, f64)>,
@@ -42,13 +48,27 @@ const MAX_CACHED_IMAGES: usize = 64;
 fn freehand_cache_hash(
     id: &str,
     updated_at: u64,
-    point_len: usize,
+    points: &[[f64; 2]],
+    pressures: &[f64],
     base_w_x100: u32,
     simulate_pressure: bool,
 ) -> u64 {
+    let point_len = points.len();
     let mut h: u64 = 0xcbf29ce484222325 ^ updated_at ^ ((point_len as u64) << 16);
     for &b in id.as_bytes() {
         h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if let Some(first) = points.first() {
+        h ^= first[0].to_bits().rotate_left(7) ^ first[1].to_bits().rotate_right(11);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if let Some(last) = points.last() {
+        h ^= last[0].to_bits().rotate_left(13) ^ last[1].to_bits().rotate_right(5);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if let Some(&lp) = pressures.last() {
+        h ^= lp.to_bits();
         h = h.wrapping_mul(0x100000001b3);
     }
     h ^= (base_w_x100 as u64) ^ if simulate_pressure { 0x9e37_79b9 } else { 0 };
@@ -64,6 +84,10 @@ thread_local! {
     static PDF_PAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
     static PDF_PAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(String, usize)>> =
         RefCell::new(std::collections::VecDeque::new());
+    static PDF_PAGE_LOAD_STATE: RefCell<HashMap<(String, usize), AssetLoadStatus>> =
+        RefCell::new(HashMap::new());
+    static WB_ASSET_LOAD_STATE: RefCell<HashMap<String, AssetLoadStatus>> =
+        RefCell::new(HashMap::new());
     static TEXT_MEASURE_CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
     static FREEHAND_OUTLINE_CACHE: RefCell<HashMap<u64, FreehandCacheEntry>> = RefCell::new(HashMap::new());
 }
@@ -220,6 +244,9 @@ pub fn get_live_pdf_handle(element_id: &str) -> Option<u32> {
 
 pub fn cache_pdf_page_url(element_id: &str, page_idx: usize, data_url: String) {
     let key = (element_id.to_string(), page_idx);
+    PDF_PAGE_LOAD_STATE.with(|s| {
+        s.borrow_mut().remove(&key);
+    });
     PDF_PAGE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         let existed = map.contains_key(&key);
@@ -240,6 +267,44 @@ pub fn cache_pdf_page_url(element_id: &str, page_idx: usize, data_url: String) {
 
 pub fn get_cached_pdf_page_url(element_id: &str, page_idx: usize) -> Option<String> {
     PDF_PAGE_CACHE.with(|cache| cache.borrow().get(&(element_id.to_string(), page_idx)).cloned())
+}
+
+pub fn set_pdf_page_load_state(element_id: &str, page_idx: usize, state: Option<AssetLoadStatus>) {
+    let key = (element_id.to_string(), page_idx);
+    PDF_PAGE_LOAD_STATE.with(|s| {
+        let mut map = s.borrow_mut();
+        if let Some(st) = state {
+            map.insert(key, st);
+        } else {
+            map.remove(&key);
+        }
+    });
+}
+
+pub fn get_pdf_page_load_state(element_id: &str, page_idx: usize) -> Option<AssetLoadStatus> {
+    PDF_PAGE_LOAD_STATE.with(|s| s.borrow().get(&(element_id.to_string(), page_idx)).cloned())
+}
+
+pub fn clear_pdf_page_failures(element_id: &str) {
+    PDF_PAGE_LOAD_STATE.with(|s| {
+        s.borrow_mut()
+            .retain(|(id, _), st| id != element_id || !matches!(st, AssetLoadStatus::Failed(_)));
+    });
+}
+
+pub fn set_wb_asset_load_state(asset_id: &str, state: Option<AssetLoadStatus>) {
+    WB_ASSET_LOAD_STATE.with(|s| {
+        let mut map = s.borrow_mut();
+        if let Some(st) = state {
+            map.insert(asset_id.to_string(), st);
+        } else {
+            map.remove(asset_id);
+        }
+    });
+}
+
+pub fn get_wb_asset_load_state(asset_id: &str) -> Option<AssetLoadStatus> {
+    WB_ASSET_LOAD_STATE.with(|s| s.borrow().get(asset_id).cloned())
 }
 
 /// Fast O(1) cache key for large data URLs (avoids hashing megabytes of base64 every frame).
@@ -422,6 +487,8 @@ pub struct RenderOverlay<'a> {
     pub binding_highlight_id: Option<&'a str>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Rc<dyn Fn()>>,
+    pub on_need_image_asset: Option<Rc<dyn Fn(String)>>,
+    pub on_need_pdf_page: Option<Rc<dyn Fn(String, usize, Option<String>, Option<String>)>>,
 }
 
 pub fn render_page_to_canvas(
@@ -521,6 +588,8 @@ pub fn render_page_to_canvas(
             el,
             overlay.is_dark,
             overlay.on_image_loaded.as_ref(),
+            overlay.on_need_image_asset.as_ref(),
+            overlay.on_need_pdf_page.as_ref(),
             is_editing,
         );
     }
@@ -543,7 +612,7 @@ pub fn render_page_to_canvas(
     // Excalidraw-style Image Crop Mode overlay (ghosted full source frame + bold corner brackets)
     if let Some(crop_id) = overlay.cropping_image_id.filter(|id| overlay.selected_ids.contains(*id)) {
         if let Some(el) = page.elements.iter().find(|e| e.id == crop_id) {
-            if let ElementKind::Image { data_url, crop, .. } = &el.kind {
+            if let ElementKind::Image { data_url, asset_id, crop, .. } = &el.kind {
                 let (x1, y1, x2, y2) = el.bounds();
                 let w = (x2 - x1).max(1.0);
                 let h = (y2 - y1).max(1.0);
@@ -562,8 +631,15 @@ pub fn render_page_to_canvas(
                     let _ = ctx.rotate(el.angle);
                     let _ = ctx.translate(-cx, -cy);
                 }
+                let resolved_crop_url = if !data_url.is_empty() {
+                    Some(data_url.clone())
+                } else {
+                    asset_id
+                        .as_deref()
+                        .and_then(crate::storage::get_wb_asset_data_url_sync)
+                };
                 // Ghosted uncropped image preview outside the active crop rect
-                if let Some(img) = get_or_load_cached_image(data_url) {
+                if let Some(img) = resolved_crop_url.as_deref().and_then(get_or_load_cached_image) {
                     if img.complete() && img.natural_width() > 0 {
                         ctx.save();
                         ctx.set_global_alpha(0.28);
@@ -876,7 +952,7 @@ pub fn render_active_stroke_over_cache(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-    draw_element(&ctx, active_el, is_dark, None, false);
+    draw_element(&ctx, active_el, is_dark, None, None, None, false);
     ctx.restore();
 
     if let Some(cur) = brush_cursor {
@@ -911,7 +987,7 @@ pub fn render_single_element_overlay(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-    draw_element(&ctx, active_el, is_dark, None, false);
+    draw_element(&ctx, active_el, is_dark, None, None, None, false);
     ctx.restore();
     if let Some(cur) = brush_cursor {
         draw_brush_cursor(&ctx, cur, is_dark);
@@ -961,7 +1037,7 @@ pub fn render_active_stroke_to_overlay(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-    draw_element(&ctx, active_el, is_dark, None, false);
+    draw_element(&ctx, active_el, is_dark, None, None, None, false);
     ctx.restore();
 
     if let Some(cur) = brush_cursor {
@@ -1508,7 +1584,7 @@ pub fn render_elements_for_export(
             let mut ordered = subset;
             ordered.sort_by_key(|e| e.z_index);
             for el in ordered {
-                draw_element(&ctx, el, is_dark, None, false);
+                draw_element(&ctx, el, is_dark, None, None, None, false);
             }
             ctx.restore();
         }
@@ -1572,6 +1648,8 @@ fn draw_element(
     el: &WhiteboardElement,
     is_dark: bool,
     on_image_loaded: Option<&Rc<dyn Fn()>>,
+    on_need_image_asset: Option<&Rc<dyn Fn(String)>>,
+    on_need_pdf_page: Option<&Rc<dyn Fn(String, usize, Option<String>, Option<String>)>>,
     hide_text: bool,
 ) {
     ctx.save();
@@ -1941,30 +2019,72 @@ fn draw_element(
                 ctx.restore();
             }
         }
-        ElementKind::Image { data_url, crop, .. } => {
+        ElementKind::Image {
+            data_url,
+            crop,
+            asset_id,
+            ..
+        } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(1.0);
             let h = (y2 - y1).max(1.0);
-            if let Some(img) = get_or_load_cached_image_with_cb(data_url, on_image_loaded) {
-                if img.complete() && img.natural_width() > 0 {
-                    if let Some(c) = crop {
-                        let nw = img.natural_width() as f64;
-                        let nh = img.natural_height() as f64;
-                        let sx = c.x.clamp(0.0, 1.0) * nw;
-                        let sy = c.y.clamp(0.0, 1.0) * nh;
-                        let sw = (c.width.clamp(0.01, 1.0) * nw).min(nw - sx).max(1.0);
-                        let sh = (c.height.clamp(0.01, 1.0) * nh).min(nh - sy).max(1.0);
-                        let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
-                            &img, sx, sy, sw, sh, x1, y1, w, h,
-                        );
+            let resolved_url = if !data_url.is_empty() {
+                Some(data_url.clone())
+            } else {
+                asset_id
+                    .as_deref()
+                    .and_then(crate::storage::get_wb_asset_data_url_sync)
+            };
+            if let Some(url) = resolved_url {
+                if let Some(img) = get_or_load_cached_image_with_cb(&url, on_image_loaded) {
+                    if img.complete() && img.natural_width() > 0 {
+                        if let Some(c) = crop {
+                            let nw = img.natural_width() as f64;
+                            let nh = img.natural_height() as f64;
+                            let sx = c.x.clamp(0.0, 1.0) * nw;
+                            let sy = c.y.clamp(0.0, 1.0) * nh;
+                            let sw = (c.width.clamp(0.01, 1.0) * nw).min(nw - sx).max(1.0);
+                            let sh = (c.height.clamp(0.01, 1.0) * nh).min(nh - sy).max(1.0);
+                            let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                                &img, sx, sy, sw, sh, x1, y1, w, h,
+                            );
+                        } else {
+                            let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                        }
                     } else {
-                        let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, x1, y1, w, h);
+                        ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
+                        ctx.fill_rect(x1, y1, w, h);
+                        ctx.stroke_rect(x1, y1, w, h);
                     }
-                } else {
-                    ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
-                    ctx.fill_rect(x1, y1, w, h);
-                    ctx.stroke_rect(x1, y1, w, h);
                 }
+            } else {
+                ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#e2e8f0" });
+                ctx.fill_rect(x1, y1, w, h);
+                ctx.stroke_rect(x1, y1, w, h);
+                ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
+                ctx.set_font("500 12px Inter, system-ui, sans-serif");
+                ctx.set_text_align("center");
+                ctx.set_text_baseline("middle");
+                let status = asset_id.as_deref().and_then(get_wb_asset_load_state);
+                let label = match status {
+                    Some(AssetLoadStatus::Failed(ref msg)) => msg.as_str(),
+                    _ => {
+                        if let (Some(aid), Some(cb)) = (asset_id.as_ref(), on_need_image_asset) {
+                            cb(aid.clone());
+                        }
+                        if asset_id.is_some() {
+                            "Loading synced image…"
+                        } else {
+                            "Image unavailable"
+                        }
+                    }
+                };
+                let _ = ctx.fill_text_with_max_width(
+                    label,
+                    x1 + w * 0.5,
+                    y1 + h * 0.5,
+                    (w - 20.0).max(40.0),
+                );
             }
         }
         ElementKind::PdfDocument {
@@ -1972,6 +2092,8 @@ fn draw_element(
             pages,
             current_page,
             total_pages,
+            asset_id,
+            cover_asset_id,
             ..
         } => {
             let (x1, y1, x2, y2) = el.bounds();
@@ -2024,15 +2146,18 @@ fn draw_element(
             // Rendered active PDF page body
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
-            let exact_url = get_cached_pdf_page_url(&el.id, cur)
-                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned());
-            let active_url = exact_url.clone().or_else(|| {
-                if cur == 0 {
-                    pages.first().filter(|s| !s.is_empty()).cloned()
-                } else {
-                    None
-                }
-            });
+            let active_url = get_cached_pdf_page_url(&el.id, cur)
+                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned())
+                .or_else(|| {
+                    if cur == 0 {
+                        cover_asset_id
+                            .as_deref()
+                            .and_then(crate::storage::get_wb_asset_data_url_sync)
+                            .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                    } else {
+                        None
+                    }
+                });
             if let Some(url) = active_url {
                 if let Some(img) = get_or_load_cached_image_with_cb(&url, on_image_loaded) {
                     if img.complete() && img.natural_width() > 0 {
@@ -2047,15 +2172,47 @@ fn draw_element(
             } else {
                 ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#f8fafc" });
                 ctx.fill_rect(x1, body_y, w, body_h);
-                ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
-                ctx.set_font("500 12px Inter, system-ui, sans-serif");
+                let page_state = get_pdf_page_load_state(&el.id, cur).or_else(|| {
+                    if cur == 0 && asset_id.is_none() {
+                        cover_asset_id.as_deref().and_then(get_wb_asset_load_state)
+                    } else {
+                        asset_id.as_deref().and_then(get_wb_asset_load_state)
+                    }
+                });
                 ctx.set_text_align("center");
                 ctx.set_text_baseline("middle");
-                let _ = ctx.fill_text(
-                    &format!("Loading page {} / {total}…", cur + 1),
-                    x1 + w * 0.5,
-                    body_y + body_h * 0.5,
-                );
+                match page_state {
+                    Some(AssetLoadStatus::Failed(msg)) => {
+                        ctx.set_fill_style_str(if is_dark { "#fca5a5" } else { "#dc2626" });
+                        ctx.set_font("600 12px Inter, system-ui, sans-serif");
+                        let _ = ctx.fill_text_with_max_width(
+                            &msg,
+                            x1 + w * 0.5,
+                            body_y + body_h * 0.5 - 10.0,
+                            (w - 28.0).max(60.0),
+                        );
+                        ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
+                        ctx.set_font("500 11px Inter, system-ui, sans-serif");
+                        let _ = ctx.fill_text_with_max_width(
+                            "Click page or use ‹ › to retry",
+                            x1 + w * 0.5,
+                            body_y + body_h * 0.5 + 12.0,
+                            (w - 28.0).max(60.0),
+                        );
+                    }
+                    _ => {
+                        if let Some(cb) = on_need_pdf_page {
+                            cb(el.id.clone(), cur, asset_id.clone(), cover_asset_id.clone());
+                        }
+                        ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
+                        ctx.set_font("500 12px Inter, system-ui, sans-serif");
+                        let _ = ctx.fill_text(
+                            &format!("Loading page {} / {total}…", cur + 1),
+                            x1 + w * 0.5,
+                            body_y + body_h * 0.5,
+                        );
+                    }
+                }
             }
             ctx.restore();
 
@@ -2205,7 +2362,8 @@ pub fn preload_whiteboard_image(data_url: &str, on_ready: impl Fn() + 'static) {
     }
 }
 
-/// Streamline EMA + distance filter for silky-smooth, jitter-free Excalidraw strokes.
+/// Deduplicates Android micro-jitter points and applies uniform geometry-preserving
+/// interior smoothing `[0.22, 0.56, 0.22]` identically across live overlay, committed canvas, and SVG.
 pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f64, f64, f64)> {
     let n = points.len();
     if n == 0 {
@@ -2223,13 +2381,50 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         return vec![(points[0][0], points[0][1], pressure_at(0))];
     }
 
-    // Preserve exact recorded stroke coordinates (no post-processing EMA or point dropping)
-    // so live drawing and committed strokes remain 100% identical.
-    let mut exact: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
-    for i in 0..n {
-        exact.push((points[i][0], points[i][1], pressure_at(i)));
+    let mut clean: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
+    clean.push((points[0][0], points[0][1], pressure_at(0)));
+    for i in 1..n {
+        let x = points[i][0];
+        let y = points[i][1];
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let p = pressure_at(i);
+        let last = *clean.last().unwrap();
+        let d = (x - last.0).hypot(y - last.1);
+        if i + 1 == n {
+            if d < 0.35 && clean.len() >= 2 {
+                if let Some(tail) = clean.last_mut() {
+                    tail.0 = x;
+                    tail.1 = y;
+                    tail.2 = p;
+                }
+            } else if d >= 0.35 || clean.len() == 1 {
+                clean.push((x, y, p));
+            }
+        } else if d >= 0.45 {
+            clean.push((x, y, p));
+        }
     }
-    exact
+
+    let m = clean.len();
+    if m < 3 {
+        return clean;
+    }
+
+    let mut smoothed = Vec::with_capacity(m);
+    smoothed.push(clean[0]);
+    for i in 1..m - 1 {
+        let prev = clean[i - 1];
+        let cur = clean[i];
+        let next = clean[i + 1];
+        let sx = prev.0 * 0.22 + cur.0 * 0.56 + next.0 * 0.22;
+        let sy = prev.1 * 0.22 + cur.1 * 0.56 + next.1 * 0.22;
+        let sp = prev.2 * 0.25 + cur.2 * 0.50 + next.2 * 0.25;
+        smoothed.push((sx, sy, sp));
+    }
+    smoothed.push(clean[m - 1]);
+    smoothed
 }
 
 fn has_pressure_variation(pressures: &[f64]) -> bool {
@@ -2247,9 +2442,9 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
     min_p.is_finite() && (max_p - min_p) > 0.03
 }
 
-/// Builds a stable, blob-free variable-width stroke outline in element-local
-/// coordinates (relative to `(el.x, el.y)`) with arc-length start/end tapering
-/// and damped normals (`perfect-freehand` parity).
+/// Builds a stable, spike-free variable-width stroke outline in element-local
+/// coordinates with bisector tangents, guarded normal transitions, inner-corner
+/// foldover clamping, and arc-length start/end tapering.
 fn build_pressure_ribbon_local(
     pts: &[(f64, f64, f64)],
     base_w: f64,
@@ -2266,6 +2461,8 @@ fn build_pressure_ribbon_local(
 
     let mut left_pts = Vec::with_capacity(n);
     let mut right_pts = Vec::with_capacity(n);
+    let mut prev_tx = 1.0_f64;
+    let mut prev_ty = 0.0_f64;
     let mut prev_nx = 0.0_f64;
     let mut prev_ny = 1.0_f64;
     let mut prev_r = base_w * 0.42;
@@ -2275,40 +2472,80 @@ fn build_pressure_ribbon_local(
     for i in 0..n {
         let px = pts[i].0;
         let py = pts[i].1;
-        let i0 = i.saturating_sub(1);
-        let i1 = (i + 1).min(n - 1);
-        let tx = pts[i1].0 - pts[i0].0;
-        let ty = pts[i1].1 - pts[i0].1;
-        let len = tx.hypot(ty);
-        let (nx, ny) = if len > 1e-3 {
-            let ux = tx / len;
-            let uy = ty / len;
-            if i == 0 {
-                start_tan = (ux, uy);
+
+        let seg_in = if i > 0 {
+            let dx = px - pts[i - 1].0;
+            let dy = py - pts[i - 1].1;
+            let d = dx.hypot(dy);
+            if d > 1e-3 { Some((dx / d, dy / d, d)) } else { None }
+        } else {
+            None
+        };
+        let seg_out = if i + 1 < n {
+            let dx = pts[i + 1].0 - px;
+            let dy = pts[i + 1].1 - py;
+            let d = dx.hypot(dy);
+            if d > 1e-3 { Some((dx / d, dy / d, d)) } else { None }
+        } else {
+            None
+        };
+
+        let (raw_tx, raw_ty, turn_cos, seg_min) = match (seg_in, seg_out) {
+            (Some(in_v), Some(out_v)) => {
+                let cos_a = in_v.0 * out_v.0 + in_v.1 * out_v.1;
+                let bx = in_v.0 + out_v.0;
+                let by = in_v.1 + out_v.1;
+                let blen = bx.hypot(by);
+                if blen > 1e-3 {
+                    (bx / blen, by / blen, cos_a, in_v.2.min(out_v.2))
+                } else {
+                    (prev_tx, prev_ty, cos_a, in_v.2.min(out_v.2))
+                }
             }
-            if i == n - 1 {
-                end_tan = (ux, uy);
-            }
-            let mut cur_nx = -uy;
-            let mut cur_ny = ux;
-            if i > 0 {
-                let bx = prev_nx * 0.42 + cur_nx * 0.58;
-                let by = prev_ny * 0.42 + cur_ny * 0.58;
+            (Some(in_v), None) => (in_v.0, in_v.1, 1.0, in_v.2),
+            (None, Some(out_v)) => (out_v.0, out_v.1, 1.0, out_v.2),
+            (None, None) => (prev_tx, prev_ty, 1.0, 0.0),
+        };
+
+        if i == 0 {
+            start_tan = (raw_tx, raw_ty);
+        }
+        if i == n - 1 {
+            end_tan = (raw_tx, raw_ty);
+        }
+
+        let mut cur_nx = -raw_ty;
+        let mut cur_ny = raw_tx;
+        if i > 0 {
+            let dot = prev_nx * cur_nx + prev_ny * cur_ny;
+            if dot < -0.15 {
+                // Sharp hairpin reversal: keep coherent normal side instead of twisting or cancelling to zero
+                let blend_x = prev_nx * 0.72 + cur_nx * 0.28;
+                let blend_y = prev_ny * 0.72 + cur_ny * 0.28;
+                let blen = blend_x.hypot(blend_y);
+                if blen > 1e-3 {
+                    cur_nx = blend_x / blen;
+                    cur_ny = blend_y / blen;
+                } else {
+                    cur_nx = prev_nx;
+                    cur_ny = prev_ny;
+                }
+            } else {
+                let bx = prev_nx * 0.40 + cur_nx * 0.60;
+                let by = prev_ny * 0.40 + cur_ny * 0.60;
                 let blen = bx.hypot(by);
                 if blen > 1e-4 {
                     cur_nx = bx / blen;
                     cur_ny = by / blen;
                 }
             }
-            prev_nx = cur_nx;
-            prev_ny = cur_ny;
-            (cur_nx, cur_ny)
-        } else {
-            (prev_nx, prev_ny)
-        };
+        }
+        prev_tx = -cur_ny;
+        prev_ty = cur_nx;
+        prev_nx = cur_nx;
+        prev_ny = cur_ny;
 
         let p = pts[i].2.clamp(0.15, 1.0);
-        // Smooth arc-length taper at start & end (no harsh step or bead)
         let s_taper = if taper_dist > 1e-3 && cum_len[i] < taper_dist {
             let t = (cum_len[i] / taper_dist).clamp(0.0, 1.0);
             0.45 + 0.55 * (t * (2.0 - t))
@@ -2324,9 +2561,14 @@ fn build_pressure_ribbon_local(
         };
         let taper = s_taper.min(e_taper);
 
-        // At p = 0.5, pressure_scale = 1.0 => exact radius = base_w * 0.5 (diameter = base_w)
         let pressure_scale = 0.65 + p * 0.70;
-        let target_r = (base_w * 0.5 * pressure_scale * taper).max(0.45);
+        let mut target_r = (base_w * 0.5 * pressure_scale * taper).max(0.45);
+        // Guard against tight inner-curve foldover spikes when segment length is smaller than width
+        if i > 0 && i + 1 < n && turn_cos < 0.35 && seg_min > 0.0 {
+            let k = ((1.0 + turn_cos.max(-0.8)) * 0.65 + 0.35).clamp(0.3, 1.0);
+            let tight_cap = (seg_min * (1.25 + k)).max(base_w * 0.28).max(0.45);
+            target_r = target_r.min(tight_cap);
+        }
         let r = if i == 0 {
             target_r
         } else {
@@ -2334,8 +2576,32 @@ fn build_pressure_ribbon_local(
         };
         prev_r = r;
 
-        left_pts.push((px + nx * r, py + ny * r));
-        right_pts.push((px - nx * r, py - ny * r));
+        let mut lx = px + cur_nx * r;
+        let mut ly = py + cur_ny * r;
+        let mut rx = px - cur_nx * r;
+        let mut ry = py - cur_ny * r;
+
+        if i > 0 {
+            if let Some(&(plx, ply)) = left_pts.last() {
+                let d_l = (lx - plx) * raw_tx + (ly - ply) * raw_ty;
+                if d_l < -r * 0.45 {
+                    let fix = -r * 0.45 - d_l;
+                    lx += raw_tx * fix * 0.55;
+                    ly += raw_ty * fix * 0.55;
+                }
+            }
+            if let Some(&(prx, pry)) = right_pts.last() {
+                let d_r = (rx - prx) * raw_tx + (ry - pry) * raw_ty;
+                if d_r < -r * 0.45 {
+                    let fix = -r * 0.45 - d_r;
+                    rx += raw_tx * fix * 0.55;
+                    ry += raw_ty * fix * 0.55;
+                }
+            }
+        }
+
+        left_pts.push((lx, ly));
+        right_pts.push((rx, ry));
     }
 
     let start_r = ((left_pts[0].0 - right_pts[0].0).hypot(left_pts[0].1 - right_pts[0].1) * 0.5).max(0.45);
@@ -2406,15 +2672,24 @@ pub fn freehand_to_svg_element(
         || !has_pressure_variation(pressures)
     {
         let mut d = format!("M{:.2} {:.2}", el.x + smooth[0].0, el.y + smooth[0].1);
-        for i in 1..n - 1 {
-            let cx_p = el.x + smooth[i].0;
-            let cy_p = el.y + smooth[i].1;
-            let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
-            let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
-            d.push_str(&format!(" Q{cx_p:.2} {cy_p:.2} {nx:.2} {ny:.2}"));
+        if n == 2 {
+            d.push_str(&format!(" L{:.2} {:.2}", el.x + smooth[1].0, el.y + smooth[1].1));
+        } else {
+            d.push_str(&format!(
+                " L{:.2} {:.2}",
+                el.x + (smooth[0].0 + smooth[1].0) * 0.5,
+                el.y + (smooth[0].1 + smooth[1].1) * 0.5
+            ));
+            for i in 1..n - 1 {
+                let cx_p = el.x + smooth[i].0;
+                let cy_p = el.y + smooth[i].1;
+                let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
+                let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
+                d.push_str(&format!(" Q{cx_p:.2} {cy_p:.2} {nx:.2} {ny:.2}"));
+            }
+            let last = smooth[n - 1];
+            d.push_str(&format!(" L{:.2} {:.2}", el.x + last.0, el.y + last.1));
         }
-        let last = smooth[n - 1];
-        d.push_str(&format!(" L{:.2} {:.2}", el.x + last.0, el.y + last.1));
         return format!(
             "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{base_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"{opacity:.2}\"{dash}{rot}/>\n"
         );
@@ -2450,29 +2725,45 @@ fn draw_centerline_quadratic(
     ctx: &CanvasRenderingContext2d,
     ox: f64,
     oy: f64,
-    points: &[[f64; 2]],
+    points: &[(f64, f64, f64)],
     base_w: f64,
     stroke_color: &str,
 ) {
     let n = points.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        ctx.begin_path();
+        let _ = ctx.arc(
+            ox + points[0].0,
+            oy + points[0].1,
+            base_w * 0.5,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.set_fill_style_str(stroke_color);
+        ctx.fill();
+        return;
+    }
     ctx.begin_path();
-    ctx.move_to(ox + points[0][0], oy + points[0][1]);
+    ctx.move_to(ox + points[0].0, oy + points[0].1);
     if n == 2 {
-        ctx.line_to(ox + points[1][0], oy + points[1][1]);
+        ctx.line_to(ox + points[1].0, oy + points[1].1);
     } else {
         ctx.line_to(
-            ox + (points[0][0] + points[1][0]) * 0.5,
-            oy + (points[0][1] + points[1][1]) * 0.5,
+            ox + (points[0].0 + points[1].0) * 0.5,
+            oy + (points[0].1 + points[1].1) * 0.5,
         );
         for i in 1..n - 1 {
-            let cx_p = ox + points[i][0];
-            let cy_p = oy + points[i][1];
-            let nx = ox + (points[i][0] + points[i + 1][0]) * 0.5;
-            let ny = oy + (points[i][1] + points[i + 1][1]) * 0.5;
+            let cx_p = ox + points[i].0;
+            let cy_p = oy + points[i].1;
+            let nx = ox + (points[i].0 + points[i + 1].0) * 0.5;
+            let ny = oy + (points[i].1 + points[i + 1].1) * 0.5;
             ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
         }
         let last = points[n - 1];
-        ctx.line_to(ox + last[0], oy + last[1]);
+        ctx.line_to(ox + last.0, oy + last.1);
     }
     ctx.set_stroke_style_str(stroke_color);
     ctx.set_line_width(base_w);
@@ -2550,20 +2841,24 @@ fn draw_smooth_freehand(
         return;
     }
 
-    // Zero-allocation fast path for uniform/non-pressure strokes: exact quadratic midpoint
-    // centerline matching render_active_stroke_to_overlay 1:1.
     if !el.style.simulate_pressure
         || !matches!(el.style.stroke_style, StrokeStyle::Solid)
         || n < 3
     {
-        draw_centerline_quadratic(ctx, el.x, el.y, points, base_w, stroke_color);
+        let smooth = smooth_freehand_points(points, pressures);
+        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
         return;
     }
 
-    // Cached per-element freehand ribbon/centerline geometry so redrawing 500+ strokes
-    // never recomputes pressure normals or allocates Vecs per frame.
     let base_w_x100 = (base_w * 100.0).round() as u32;
-    let key = freehand_cache_hash(&el.id, el.updated_at, n, base_w_x100, el.style.simulate_pressure);
+    let key = freehand_cache_hash(
+        &el.id,
+        el.updated_at,
+        points,
+        pressures,
+        base_w_x100,
+        el.style.simulate_pressure,
+    );
     let rendered_from_cache = FREEHAND_OUTLINE_CACHE.with(|cache| {
         let map = cache.borrow();
         if let Some(entry) = map.get(&key) {
@@ -2575,7 +2870,8 @@ fn draw_smooth_freehand(
             {
                 match &entry.outline {
                     CachedFreehandOutline::Centerline => {
-                        draw_centerline_quadratic(ctx, el.x, el.y, points, base_w, stroke_color);
+                        let smooth = smooth_freehand_points(points, pressures);
+                        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
                     }
                     CachedFreehandOutline::Ribbon {
                         left,
@@ -2604,8 +2900,9 @@ fn draw_smooth_freehand(
         return;
     }
 
-    if !has_pressure_variation(pressures) {
-        draw_centerline_quadratic(ctx, el.x, el.y, points, base_w, stroke_color);
+    let smooth = smooth_freehand_points(points, pressures);
+    if smooth.len() < 3 || !has_pressure_variation(pressures) {
+        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
         FREEHAND_OUTLINE_CACHE.with(|cache| {
             let mut map = cache.borrow_mut();
             if map.len() >= MAX_FREEHAND_CACHE {
@@ -2626,7 +2923,6 @@ fn draw_smooth_freehand(
         return;
     }
 
-    let smooth = smooth_freehand_points(points, pressures);
     let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon_local(&smooth, base_w);
     draw_ribbon_path(
         ctx,
