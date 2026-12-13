@@ -434,6 +434,52 @@ pub(in crate::pdf_interop) async fn render_jpeg(handle: u32, page_number: u32, s
     Ok(bytes)
 }
 
+/// Lossless high-DPI PNG renderer for crisp extracted PDF pages on the Whiteboard canvas.
+pub(in crate::pdf_interop) async fn render_png(
+    handle: u32,
+    page_number: u32,
+    scale: f64,
+    max_edge: u32,
+) -> Result<Vec<u8>, String> {
+    let cache_key = RenderCacheKey {
+        handle,
+        page_number,
+        scale_x100: (scale * 100.0).round().max(1.0) as u32,
+        max_edge,
+        quality_x100: 0,
+    };
+    if let Some(hit) = RENDER_CACHE.with(|cache| cache.borrow_mut().get(&cache_key)) {
+        return Ok(hit);
+    }
+    let bytes = async {
+        let page = page(&document(handle)?, page_number).await?;
+        let result = async {
+            let mut vp = viewport(&page, scale)?;
+            let edge = number(&vp, "width")?.max(number(&vp, "height")?);
+            if max_edge > 0 && edge > f64::from(max_edge) {
+                vp = viewport(&page, scale * f64::from(max_edge) / edge)?;
+            }
+            let canvas = render(&page, &vp).await?;
+            let promise = Promise::new(&mut |resolve, reject| {
+                if let Err(error) = canvas.0.to_blob_with_type(&resolve, "image/png") {
+                    let _ = reject.call1(&JsValue::UNDEFINED, &error);
+                }
+            });
+            let blob = JsFuture::from(promise).await?.dyn_into::<Blob>()?;
+            drop(canvas);
+            let data = JsFuture::from(blob.array_buffer()).await?;
+            Ok(Uint8Array::new(&data).to_vec())
+        }
+        .await;
+        cleanup_page(&page);
+        result
+    }
+    .await
+    .map_err(message)?;
+    RENDER_CACHE.with(|cache| cache.borrow_mut().insert(cache_key, bytes.clone()));
+    Ok(bytes)
+}
+
 /// One-shot import renderer: bypasses `RENDER_CACHE` and creates the 160px thumbnail
 /// on the browser's hardware-accelerated canvas so large multi-page PDF imports avoid
 /// full-page Rust CPU JPEG decode, resize, and re-encode on the main thread.

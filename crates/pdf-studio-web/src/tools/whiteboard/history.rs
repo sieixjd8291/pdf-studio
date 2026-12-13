@@ -4,7 +4,7 @@
 //! once in a side-table keyed by element ID so pushing a history snapshot on
 //! every pen stroke or erase never clones multi-megabyte base64 strings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use pdf_studio_core::whiteboard::{ElementKind, WhiteboardElement};
@@ -19,21 +19,23 @@ enum StoredBlob {
 
 #[derive(Debug, Clone, Default)]
 pub struct HistoryStack {
-    past: Vec<Vec<Arc<WhiteboardElement>>>,
+    past: VecDeque<Vec<Arc<WhiteboardElement>>>,
     future: Vec<Vec<Arc<WhiteboardElement>>>,
     blobs: HashMap<String, StoredBlob>,
-    /// Reusable stripped element cache keyed by (id, updated_at) so pushing a
-    /// snapshot after a pen stroke only clones newly modified elements in O(1).
-    cache: HashMap<(String, u64), Arc<WhiteboardElement>>,
+    /// Reusable stripped element cache keyed by element ID -> (updated_at, Arc) so
+    /// pushing a snapshot after a pen stroke does zero String allocations on cache hits.
+    cache: HashMap<String, (u64, Arc<WhiteboardElement>)>,
 }
 
 impl HistoryStack {
     fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Arc<WhiteboardElement>> {
         let mut out = Vec::with_capacity(elements.len());
         for el in elements {
-            if let Some(cached) = self.cache.get(&(el.id.clone(), el.updated_at)) {
-                out.push(Arc::clone(cached));
-                continue;
+            if let Some((cached_ts, cached)) = self.cache.get(el.id.as_str()) {
+                if *cached_ts == el.updated_at {
+                    out.push(Arc::clone(cached));
+                    continue;
+                }
             }
             let stripped = match &el.kind {
                 ElementKind::Image {
@@ -120,7 +122,7 @@ impl HistoryStack {
             if self.cache.len() > 4096 {
                 self.cache.clear();
             }
-            self.cache.insert((el.id.clone(), el.updated_at), Arc::clone(&arc));
+            self.cache.insert(el.id.clone(), (el.updated_at, Arc::clone(&arc)));
             out.push(arc);
         }
         out
@@ -150,15 +152,15 @@ impl HistoryStack {
 
     pub fn push(&mut self, snapshot: &[WhiteboardElement]) {
         let stripped = self.strip_blobs(snapshot);
-        self.past.push(stripped);
+        self.past.push_back(stripped);
         if self.past.len() > MAX_HISTORY {
-            self.past.remove(0);
+            self.past.pop_front();
         }
         self.future.clear();
     }
 
     pub fn undo(&mut self, current: &[WhiteboardElement]) -> Option<Vec<WhiteboardElement>> {
-        let prev = self.past.pop()?;
+        let prev = self.past.pop_back()?;
         let cur_stripped = self.strip_blobs(current);
         self.future.push(cur_stripped);
         Some(self.restore_blobs(prev))
@@ -167,7 +169,7 @@ impl HistoryStack {
     pub fn redo(&mut self, current: &[WhiteboardElement]) -> Option<Vec<WhiteboardElement>> {
         let next = self.future.pop()?;
         let cur_stripped = self.strip_blobs(current);
-        self.past.push(cur_stripped);
+        self.past.push_back(cur_stripped);
         Some(self.restore_blobs(next))
     }
 

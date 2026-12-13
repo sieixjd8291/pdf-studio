@@ -16,6 +16,43 @@ use std::collections::{HashMap, HashSet};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
 
+enum CachedFreehandOutline {
+    Ribbon {
+        left: Vec<(f64, f64)>,
+        right: Vec<(f64, f64)>,
+        start_cap: (f64, f64),
+        end_cap: (f64, f64),
+    },
+    Centerline,
+}
+
+struct FreehandCacheEntry {
+    id: String,
+    updated_at: u64,
+    point_len: usize,
+    base_w_x100: u32,
+    simulate_pressure: bool,
+    outline: CachedFreehandOutline,
+}
+
+const MAX_FREEHAND_CACHE: usize = 2048;
+
+fn freehand_cache_hash(
+    id: &str,
+    updated_at: u64,
+    point_len: usize,
+    base_w_x100: u32,
+    simulate_pressure: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ updated_at ^ ((point_len as u64) << 16);
+    for &b in id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= (base_w_x100 as u64) ^ if simulate_pressure { 0x9e37_79b9 } else { 0 };
+    h
+}
+
 thread_local! {
     static IMAGE_CACHE: RefCell<HashMap<(u64, usize), HtmlImageElement>> = RefCell::new(HashMap::new());
     static LIVE_PDF_HANDLES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
@@ -23,6 +60,7 @@ thread_local! {
     static PDF_PAGE_CACHE_ORDER: RefCell<std::collections::VecDeque<(String, usize)>> =
         RefCell::new(std::collections::VecDeque::new());
     static TEXT_MEASURE_CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
+    static FREEHAND_OUTLINE_CACHE: RefCell<HashMap<u64, FreehandCacheEntry>> = RefCell::new(HashMap::new());
 }
 
 fn with_text_measure_ctx<R>(f: impl FnOnce(&CanvasRenderingContext2d) -> R) -> Option<R> {
@@ -2172,10 +2210,10 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
     min_p.is_finite() && (max_p - min_p) > 0.03
 }
 
-/// Builds a stable, blob-free variable-width stroke outline with arc-length
-/// start/end tapering and damped normals (`perfect-freehand` parity).
-fn build_pressure_ribbon(
-    el: &WhiteboardElement,
+/// Builds a stable, blob-free variable-width stroke outline in element-local
+/// coordinates (relative to `(el.x, el.y)`) with arc-length start/end tapering
+/// and damped normals (`perfect-freehand` parity).
+fn build_pressure_ribbon_local(
     pts: &[(f64, f64, f64)],
     base_w: f64,
 ) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, (f64, f64), (f64, f64)) {
@@ -2198,8 +2236,8 @@ fn build_pressure_ribbon(
     let mut end_tan = (1.0_f64, 0.0_f64);
 
     for i in 0..n {
-        let px = el.x + pts[i].0;
-        let py = el.y + pts[i].1;
+        let px = pts[i].0;
+        let py = pts[i].1;
         let i0 = i.saturating_sub(1);
         let i1 = (i + 1).min(n - 1);
         let tx = pts[i1].0 - pts[i0].0;
@@ -2269,14 +2307,35 @@ fn build_pressure_ribbon(
         * 0.5)
         .max(0.45);
     let start_cap = (
-        el.x + pts[0].0 - start_tan.0 * start_r * 1.15,
-        el.y + pts[0].1 - start_tan.1 * start_r * 1.15,
+        pts[0].0 - start_tan.0 * start_r * 1.15,
+        pts[0].1 - start_tan.1 * start_r * 1.15,
     );
     let end_cap = (
-        el.x + pts[n - 1].0 + end_tan.0 * end_r * 1.15,
-        el.y + pts[n - 1].1 + end_tan.1 * end_r * 1.15,
+        pts[n - 1].0 + end_tan.0 * end_r * 1.15,
+        pts[n - 1].1 + end_tan.1 * end_r * 1.15,
     );
     (left_pts, right_pts, start_cap, end_cap)
+}
+
+fn build_pressure_ribbon(
+    el: &WhiteboardElement,
+    pts: &[(f64, f64, f64)],
+    base_w: f64,
+) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, (f64, f64), (f64, f64)) {
+    let (mut left, mut right, mut start_cap, mut end_cap) = build_pressure_ribbon_local(pts, base_w);
+    for p in &mut left {
+        p.0 += el.x;
+        p.1 += el.y;
+    }
+    for p in &mut right {
+        p.0 += el.x;
+        p.1 += el.y;
+    }
+    start_cap.0 += el.x;
+    start_cap.1 += el.y;
+    end_cap.0 += el.x;
+    end_cap.1 += el.y;
+    (left, right, start_cap, end_cap)
 }
 
 /// Converts a Freehand element to a faithful SVG `<circle>` or `<path>` matching canvas rendering.
@@ -2350,6 +2409,81 @@ pub fn freehand_to_svg_element(
     format!("<path d=\"{d}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n")
 }
 
+fn draw_centerline_quadratic(
+    ctx: &CanvasRenderingContext2d,
+    ox: f64,
+    oy: f64,
+    points: &[[f64; 2]],
+    base_w: f64,
+    stroke_color: &str,
+) {
+    let n = points.len();
+    ctx.begin_path();
+    ctx.move_to(ox + points[0][0], oy + points[0][1]);
+    if n == 2 {
+        ctx.line_to(ox + points[1][0], oy + points[1][1]);
+    } else {
+        ctx.line_to(
+            ox + (points[0][0] + points[1][0]) * 0.5,
+            oy + (points[0][1] + points[1][1]) * 0.5,
+        );
+        for i in 1..n - 1 {
+            let cx_p = ox + points[i][0];
+            let cy_p = oy + points[i][1];
+            let nx = ox + (points[i][0] + points[i + 1][0]) * 0.5;
+            let ny = oy + (points[i][1] + points[i + 1][1]) * 0.5;
+            ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
+        }
+        let last = points[n - 1];
+        ctx.line_to(ox + last[0], oy + last[1]);
+    }
+    ctx.set_stroke_style_str(stroke_color);
+    ctx.set_line_width(base_w);
+    ctx.stroke();
+}
+
+fn draw_ribbon_path(
+    ctx: &CanvasRenderingContext2d,
+    ox: f64,
+    oy: f64,
+    left_pts: &[(f64, f64)],
+    right_pts: &[(f64, f64)],
+    start_cap: (f64, f64),
+    end_cap: (f64, f64),
+    stroke_color: &str,
+) {
+    ctx.begin_path();
+    ctx.move_to(ox + left_pts[0].0, oy + left_pts[0].1);
+    for i in 1..left_pts.len() - 1 {
+        let mx = ox + (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
+        let my = oy + (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
+        ctx.quadratic_curve_to(ox + left_pts[i].0, oy + left_pts[i].1, mx, my);
+    }
+    let l_last = left_pts[left_pts.len() - 1];
+    ctx.line_to(ox + l_last.0, oy + l_last.1);
+
+    let r_last = right_pts[right_pts.len() - 1];
+    ctx.quadratic_curve_to(ox + end_cap.0, oy + end_cap.1, ox + r_last.0, oy + r_last.1);
+
+    for i in (1..right_pts.len() - 1).rev() {
+        let mx = ox + (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
+        let my = oy + (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
+        ctx.quadratic_curve_to(ox + right_pts[i].0, oy + right_pts[i].1, mx, my);
+    }
+    let r_first = right_pts[0];
+    ctx.line_to(ox + r_first.0, oy + r_first.1);
+    ctx.quadratic_curve_to(
+        ox + start_cap.0,
+        oy + start_cap.1,
+        ox + left_pts[0].0,
+        oy + left_pts[0].1,
+    );
+    ctx.close_path();
+
+    ctx.set_fill_style_str(stroke_color);
+    ctx.fill();
+}
+
 fn draw_smooth_freehand(
     ctx: &CanvasRenderingContext2d,
     el: &WhiteboardElement,
@@ -2357,8 +2491,7 @@ fn draw_smooth_freehand(
     pressures: &[f64],
     stroke_color: &str,
 ) {
-    let smooth = smooth_freehand_points(points, pressures);
-    let n = smooth.len();
+    let n = points.len();
     if n == 0 {
         return;
     }
@@ -2369,8 +2502,8 @@ fn draw_smooth_freehand(
     if n == 1 {
         ctx.begin_path();
         let _ = ctx.arc(
-            el.x + smooth[0].0,
-            el.y + smooth[0].1,
+            el.x + points[0][0],
+            el.y + points[0][1],
             base_w * 0.5,
             0.0,
             std::f64::consts::TAU,
@@ -2380,64 +2513,116 @@ fn draw_smooth_freehand(
         return;
     }
 
-    // Exact quadratic midpoint centerline matching render_active_stroke_incremental 1:1
+    // Zero-allocation fast path for uniform/non-pressure strokes: exact quadratic midpoint
+    // centerline matching render_active_stroke_incremental 1:1.
     if !el.style.simulate_pressure
         || !matches!(el.style.stroke_style, StrokeStyle::Solid)
         || n < 3
-        || !has_pressure_variation(pressures)
     {
-        ctx.begin_path();
-        ctx.move_to(el.x + smooth[0].0, el.y + smooth[0].1);
-        if n == 2 {
-            ctx.line_to(el.x + smooth[1].0, el.y + smooth[1].1);
-        } else {
-            ctx.line_to(
-                el.x + (smooth[0].0 + smooth[1].0) * 0.5,
-                el.y + (smooth[0].1 + smooth[1].1) * 0.5,
-            );
-            for i in 1..n - 1 {
-                let cx_p = el.x + smooth[i].0;
-                let cy_p = el.y + smooth[i].1;
-                let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
-                let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
-                ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
-            }
-            let last = smooth[n - 1];
-            ctx.line_to(el.x + last.0, el.y + last.1);
-        }
-        ctx.set_stroke_style_str(stroke_color);
-        ctx.set_line_width(base_w);
-        ctx.stroke();
+        draw_centerline_quadratic(ctx, el.x, el.y, points, base_w, stroke_color);
         return;
     }
 
-    // Stable variable-width pressure-sensitive ribbon outline with round caps
-    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon(el, &smooth, base_w);
-    ctx.begin_path();
-    ctx.move_to(left_pts[0].0, left_pts[0].1);
-    for i in 1..left_pts.len() - 1 {
-        let mx = (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
-        let my = (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
-        ctx.quadratic_curve_to(left_pts[i].0, left_pts[i].1, mx, my);
+    // Cached per-element freehand ribbon/centerline geometry so redrawing 500+ strokes
+    // never recomputes pressure normals or allocates Vecs per frame.
+    let base_w_x100 = (base_w * 100.0).round() as u32;
+    let key = freehand_cache_hash(&el.id, el.updated_at, n, base_w_x100, el.style.simulate_pressure);
+    let rendered_from_cache = FREEHAND_OUTLINE_CACHE.with(|cache| {
+        let map = cache.borrow();
+        if let Some(entry) = map.get(&key) {
+            if entry.id == el.id
+                && entry.updated_at == el.updated_at
+                && entry.point_len == n
+                && entry.base_w_x100 == base_w_x100
+                && entry.simulate_pressure == el.style.simulate_pressure
+            {
+                match &entry.outline {
+                    CachedFreehandOutline::Centerline => {
+                        draw_centerline_quadratic(ctx, el.x, el.y, points, base_w, stroke_color);
+                    }
+                    CachedFreehandOutline::Ribbon {
+                        left,
+                        right,
+                        start_cap,
+                        end_cap,
+                    } => {
+                        draw_ribbon_path(
+                            ctx,
+                            el.x,
+                            el.y,
+                            left,
+                            right,
+                            *start_cap,
+                            *end_cap,
+                            stroke_color,
+                        );
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    });
+    if rendered_from_cache {
+        return;
     }
-    let l_last = left_pts[left_pts.len() - 1];
-    ctx.line_to(l_last.0, l_last.1);
 
-    let r_last = right_pts[right_pts.len() - 1];
-    ctx.quadratic_curve_to(end_cap.0, end_cap.1, r_last.0, r_last.1);
-
-    for i in (1..right_pts.len() - 1).rev() {
-        let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
-        let my = (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
-        ctx.quadratic_curve_to(right_pts[i].0, right_pts[i].1, mx, my);
+    if !has_pressure_variation(pressures) {
+        draw_centerline_quadratic(ctx, el.x, el.y, points, base_w, stroke_color);
+        FREEHAND_OUTLINE_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= MAX_FREEHAND_CACHE {
+                map.clear();
+            }
+            map.insert(
+                key,
+                FreehandCacheEntry {
+                    id: el.id.clone(),
+                    updated_at: el.updated_at,
+                    point_len: n,
+                    base_w_x100,
+                    simulate_pressure: el.style.simulate_pressure,
+                    outline: CachedFreehandOutline::Centerline,
+                },
+            );
+        });
+        return;
     }
-    let r_first = right_pts[0];
-    ctx.line_to(r_first.0, r_first.1);
-    ctx.quadratic_curve_to(start_cap.0, start_cap.1, left_pts[0].0, left_pts[0].1);
-    ctx.close_path();
 
-    ctx.set_fill_style_str(stroke_color);
-    ctx.fill();
+    let smooth = smooth_freehand_points(points, pressures);
+    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon_local(&smooth, base_w);
+    draw_ribbon_path(
+        ctx,
+        el.x,
+        el.y,
+        &left_pts,
+        &right_pts,
+        start_cap,
+        end_cap,
+        stroke_color,
+    );
+    FREEHAND_OUTLINE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_FREEHAND_CACHE {
+            map.clear();
+        }
+        map.insert(
+            key,
+            FreehandCacheEntry {
+                id: el.id.clone(),
+                updated_at: el.updated_at,
+                point_len: n,
+                base_w_x100,
+                simulate_pressure: el.style.simulate_pressure,
+                outline: CachedFreehandOutline::Ribbon {
+                    left: left_pts,
+                    right: right_pts,
+                    start_cap,
+                    end_cap,
+                },
+            },
+        );
+    });
 }
 
 fn draw_shape_fill<F: Fn()>(

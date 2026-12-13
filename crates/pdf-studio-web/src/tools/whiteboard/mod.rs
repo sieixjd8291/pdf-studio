@@ -132,8 +132,12 @@ fn canvas_dpr() -> f64 {
 #[derive(Clone)]
 struct ActiveFreehandStroke {
     element: WhiteboardElement,
+    pointer_id: i32,
+    is_pen: bool,
     last_sample_ms: f64,
     smooth_pressure: f64,
+    ema_x: f64,
+    ema_y: f64,
     drawn_count: usize,
 }
 
@@ -694,13 +698,18 @@ pub fn WhiteboardView() -> impl IntoView {
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_scale)
     let minimap_drag = StoredValue::new_local(Option::<(f64, f64, f64, f64, f64)>::None);
-    // Reusable offscreen bitmap cache for O(1) GPU-blitted panning
+    // Reusable offscreen bitmap cache for O(1) GPU-blitted panning & incremental stroke commits
     let pan_cache_canvas = StoredValue::new_local(Option::<HtmlCanvasElement>::None);
     let pan_cache_origin = StoredValue::new_local(Option::<(f64, f64)>::None);
+    // Signature: (page_id, cam_x_i64, cam_y_i64, zoom_i64, target_w, target_h, is_dark)
+    let scene_cache_sig = StoredValue::new_local(Option::<(String, i64, i64, i64, u32, u32, bool)>::None);
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let suppress_next_context_menu: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let persist_timer = StoredValue::new(Option::<i32>::None);
     let is_drawing_freehand = StoredValue::new(false);
+    let local_dirty = StoredValue::new(false);
+    let local_dirty_rev = StoredValue::new(0u64);
+    let last_local_edit_ms = StoredValue::new(0u64);
     let wheel_sync_timer = StoredValue::new(Option::<i32>::None);
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
 
@@ -721,14 +730,33 @@ pub fn WhiteboardView() -> impl IntoView {
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
     let profile_open = RwSignal::new(false);
 
-    // Debounced local + cloud persistence so rapid pen strokes and erases never
-    // block pointerup or mid-stroke frames with synchronous JSON serialization.
+    // Debounced, idle-scheduled local + cloud persistence so rapid pen strokes and erases
+    // never block pointerup or mid-stroke frames with synchronous JSON serialization.
     let schedule_persist = move || {
+        local_dirty.set_value(true);
+        let my_rev = local_dirty_rev.get_value().wrapping_add(1);
+        local_dirty_rev.set_value(my_rev);
+        last_local_edit_ms.set_value(now_ms());
         if auth.user.try_get_untracked().flatten().is_some() {
             let _ = cloud_status.try_set("syncing");
         } else {
             let _ = cloud_status.try_set("local");
         }
+        let flush_now = move |expected_rev: u64| {
+            let _ = notebook.try_with_untracked(|latest| {
+                save_local_notebook(latest);
+                if let Some(u) = auth.user.try_get_untracked().flatten() {
+                    let tombs = page_tombstones.get_value();
+                    enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
+                    let _ = cloud_status.try_set("synced");
+                } else {
+                    let _ = cloud_status.try_set("local");
+                }
+            });
+            if local_dirty_rev.get_value() == expected_rev {
+                local_dirty.set_value(false);
+            }
+        };
         if let Some(win) = web_sys::window() {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
@@ -740,20 +768,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some(w) = web_sys::window() {
                         let retry_cb = Closure::once(move || {
                             persist_timer.set_value(None);
-                            let _ = notebook.try_with_untracked(|latest| {
-                                save_local_notebook(latest);
-                                if let Some(u) = auth.user.try_get_untracked().flatten() {
-                                    let tombs = page_tombstones.get_value();
-                                    enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
-                                    let _ = cloud_status.try_set("synced");
-                                } else {
-                                    let _ = cloud_status.try_set("local");
-                                }
-                            });
+                            if is_drawing_freehand.get_value() {
+                                return;
+                            }
+                            flush_now(local_dirty_rev.get_value());
                         });
                         if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
                             retry_cb.as_ref().unchecked_ref(),
-                            500,
+                            800,
                         ) {
                             persist_timer.set_value(Some(h));
                         }
@@ -761,20 +783,39 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     return;
                 }
-                let _ = notebook.try_with_untracked(|latest| {
-                    save_local_notebook(latest);
-                    if let Some(u) = auth.user.try_get_untracked().flatten() {
-                        let tombs = page_tombstones.get_value();
-                        enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
-                        let _ = cloud_status.try_set("synced");
-                    } else {
-                        let _ = cloud_status.try_set("local");
+                let rev_now = local_dirty_rev.get_value();
+                if let Some(w) = web_sys::window() {
+                    if let Ok(ric) =
+                        js_sys::Reflect::get(w.as_ref(), &JsValue::from_str("requestIdleCallback"))
+                    {
+                        if let Ok(ric_fn) = ric.dyn_into::<js_sys::Function>() {
+                            let idle_cb = Closure::once(move || {
+                                if is_drawing_freehand.get_value() {
+                                    return;
+                                }
+                                flush_now(rev_now);
+                            });
+                            let opts = js_sys::Object::new();
+                            let _ = js_sys::Reflect::set(
+                                &opts,
+                                &JsValue::from_str("timeout"),
+                                &JsValue::from_f64(1500.0),
+                            );
+                            if ric_fn
+                                .call2(w.as_ref(), idle_cb.as_ref().unchecked_ref(), &opts)
+                                .is_ok()
+                            {
+                                idle_cb.forget();
+                                return;
+                            }
+                        }
                     }
-                });
+                }
+                flush_now(rev_now);
             });
             if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
-                650,
+                1200,
             ) {
                 persist_timer.set_value(Some(handle));
             }
@@ -796,12 +837,16 @@ pub fn WhiteboardView() -> impl IntoView {
                 persist_timer.set_value(None);
             }
         }
+        let rev_now = local_dirty_rev.get_value();
         let _ = cloud_status.try_set("syncing");
         let _ = notebook.try_with_untracked(|latest| {
             save_local_notebook(latest);
             let tombs = page_tombstones.get_value();
             enqueue_cloud_notebook_save(u.uid, latest.clone(), tombs);
         });
+        if local_dirty_rev.get_value() == rev_now {
+            local_dirty.set_value(false);
+        }
         toast.info("Syncing Whiteboard to Cloud…");
         let _ = cloud_status.try_set("synced");
     });
@@ -827,13 +872,22 @@ pub fn WhiteboardView() -> impl IntoView {
                         return;
                     }
                 }
-                // Never interrupt an active stroke, drag, or inline text edit
+                // Never interrupt an active stroke, drag, inline text edit, or pending local save
                 if active_fh_sync.borrow().is_some()
+                    || is_drawing_freehand.get_value()
                     || !matches!(*drag_sync.borrow(), DragAction::None)
                     || editing_text.try_get_untracked().flatten().is_some()
                 {
                     return;
                 }
+                if !show_syncing
+                    && (local_dirty.get_value()
+                        || persist_timer.get_value().is_some()
+                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 4500)
+                {
+                    return;
+                }
+                let rev_before = local_dirty_rev.get_value();
                 pull_in_flight.set(true);
                 if show_syncing {
                     let _ = cloud_status.try_set("syncing");
@@ -844,8 +898,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 let drag_inner = drag_sync.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Some((cloud_nb, mut cloud_tombs)) = load_cloud_notebook(&uid).await {
-                        if auth.user.try_get_untracked().flatten().is_some_and(|user| user.uid == uid)
+                        let local_changed_during_pull = local_dirty_rev.get_value() != rev_before
+                            || persist_timer.get_value().is_some()
+                            || (!show_syncing && local_dirty.get_value());
+                        if !local_changed_during_pull
+                            && auth.user.try_get_untracked().flatten().is_some_and(|user| user.uid == uid)
                             && active_fh_inner.borrow().is_none()
+                            && !is_drawing_freehand.get_value()
                             && matches!(*drag_inner.borrow(), DragAction::None)
                             && editing_text.try_get_untracked().flatten().is_none()
                         {
@@ -880,6 +939,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             });
                             if changed {
+                                scene_cache_sig.set_value(None);
                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                             }
                         }
@@ -1334,6 +1394,30 @@ pub fn WhiteboardView() -> impl IntoView {
                             on_image_loaded: None,
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                        let is_clean_scene = sel.is_empty()
+                            && marquee.is_none()
+                            && lasso_snap.is_none()
+                            && laser_snap.is_empty()
+                            && eraser_snap.is_empty()
+                            && edit_id.is_none()
+                            && crop_id.is_none()
+                            && binding_hi.is_none();
+                        if is_clean_scene {
+                            pan_cache_canvas.update_value(|cache| {
+                                snapshot_canvas_to_cache(canvas_el, cache);
+                            });
+                            scene_cache_sig.set_value(Some((
+                                page.id.clone(),
+                                (page.camera.x * 100.0).round() as i64,
+                                (page.camera.y * 100.0).round() as i64,
+                                (page.camera.zoom * 1000.0).round() as i64,
+                                canvas_el.width(),
+                                canvas_el.height(),
+                                dark,
+                            )));
+                        } else {
+                            scene_cache_sig.set_value(None);
+                        }
                         let want_scroll_back = !page.elements.is_empty()
                             && !has_visible_elements_in_viewport(page, css_w, css_h);
                         if show_scroll_back.try_get_untracked().unwrap_or(false) != want_scroll_back {
@@ -1511,12 +1595,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     match crate::pdf_interop::open_raster_pdf_file_document(&file).await {
                         Ok((handle, num_pages)) => {
                             let total_pages = (num_pages as usize).max(1);
-                            let Ok(first_jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                            let Ok(first_png) = crate::pdf_interop::render_pdf_page_png_bytes_capped(
                                 handle,
                                 1,
-                                2.0,
-                                1800,
-                                0.88,
+                                2.5,
+                                2800,
                             )
                             .await
                             else {
@@ -1526,9 +1609,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             };
                             let first_b64 = base64::Engine::encode(
                                 &base64::engine::general_purpose::STANDARD,
-                                &first_jpg,
+                                &first_png,
                             );
-                            let first_url = format!("data:image/jpeg;base64,{first_b64}");
+                            let first_url = format!("data:image/png;base64,{first_b64}");
                             push_history();
                             let ts = now_ms();
                             let eid = next_uid("pdfdoc");
@@ -1594,20 +1677,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                     if renderer::get_cached_pdf_page_url(&prefetch_eid, 1).is_some() {
                                         return;
                                     }
-                                    if let Ok(jpg) = crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                    if let Ok(png) = crate::pdf_interop::render_pdf_page_png_bytes_capped(
                                         handle,
                                         2,
-                                        1.6,
-                                        1400,
-                                        0.84,
+                                        2.5,
+                                        2800,
                                     )
                                     .await
                                     {
                                         let b64 = base64::Engine::encode(
                                             &base64::engine::general_purpose::STANDARD,
-                                            &jpg,
+                                            &png,
                                         );
-                                        let url = format!("data:image/jpeg;base64,{b64}");
+                                        let url = format!("data:image/png;base64,{b64}");
                                         renderer::cache_pdf_page_url(&prefetch_eid, 1, url.clone());
                                         preload_whiteboard_image(&url, move || {
                                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
@@ -2623,9 +2705,21 @@ pub fn WhiteboardView() -> impl IntoView {
             let ts = now_ms();
 
             {
+                // Hard stylus palm rejection: while a pen stroke is active, ignore all touch contacts
+                // so a resting palm never interrupts writing or triggers two-finger Undo.
+                if ptype == "touch"
+                    && active_fh_rc
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|a| a.is_pen)
+                {
+                    return;
+                }
+
                 let mut tr = tracker_rc.borrow_mut();
                 if ptype == "pen" {
                     tr.last_pen_ms = ts;
+                    tr.two_finger_tap_active = false;
                     if !pen_mode.try_get_untracked().unwrap_or(false) {
                         let _ = pen_mode.try_set(true);
                     }
@@ -2641,14 +2735,25 @@ pub fn WhiteboardView() -> impl IntoView {
                 tr.pointers.insert(ev.pointer_id(), (sx, sy, ptype.clone()));
 
                 // Two-finger pinch-zoom + pan + quick two-finger tap-to-undo on touch devices
+                let has_pen_pointer = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 let touch_pts: Vec<(f64, f64)> = tr
                     .pointers
                     .values()
                     .filter(|(_, _, t)| t == "touch")
                     .map(|(x, y, _)| (*x, *y))
                     .collect();
-                if touch_pts.len() >= 2 {
-                    if touch_pts.len() == 2 {
+                if touch_pts.len() >= 2 && !has_pen_pointer {
+                    let is_palm_contact = ev.width() > 40 || ev.height() > 40;
+                    let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 900;
+                    let pen_mode_on = pen_mode.try_get_untracked().unwrap_or(false);
+                    let prev_action = drag_rc.borrow().clone();
+                    let was_drawing = matches!(prev_action, DragAction::Freehand { .. });
+                    if touch_pts.len() == 2
+                        && !recent_pen
+                        && !pen_mode_on
+                        && !is_palm_contact
+                        && !was_drawing
+                    {
                         tr.two_finger_tap_active = true;
                         tr.two_finger_start_ms = ts;
                         tr.two_finger_start_pts = [touch_pts[0], touch_pts[1]];
@@ -2656,11 +2761,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         tr.two_finger_tap_active = false;
                     }
-                    // Cancel accidental <180ms 1-finger stroke, or commit an already-in-progress stroke cleanly
-                    let prev_action = drag_rc.borrow().clone();
+                    // Cancel accidental <180ms 1-finger tap dot, or commit an already-in-progress stroke cleanly
                     if let DragAction::Freehand { started_at } = prev_action {
                         is_drawing_freehand.set_value(false);
-                        if ts.saturating_sub(started_at) < 180 {
+                        let has_drawn_pts = active_fh_rc.borrow().as_ref().is_some_and(|a| {
+                            matches!(&a.element.kind, ElementKind::Freehand { points, .. } if points.len() >= 3)
+                        });
+                        if ts.saturating_sub(started_at) < 180 && !has_drawn_pts {
                             *active_fh_rc.borrow_mut() = None;
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
@@ -2681,6 +2788,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                         render_single_element_overlay(
                                             &main_canvas, p, &el, dpr, None, dark,
                                         );
+                                        if scene_cache_sig.get_value().is_some() {
+                                            pan_cache_canvas.with_value(|cache_opt| {
+                                                if let Some(cache) = cache_opt.as_ref() {
+                                                    render_single_element_overlay(
+                                                        cache, p, &el, dpr, None, dark,
+                                                    );
+                                                }
+                                            });
+                                        }
                                     }
                                     p.elements.push(el);
                                     p.updated_at = ts;
@@ -2708,7 +2824,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         .max(10.0);
                     let mid_x = (touch_pts[0].0 + touch_pts[1].0) * 0.5;
                     let mid_y = (touch_pts[0].1 + touch_pts[1].1) * 0.5;
-                    if let Some(nb) = notebook.try_get_untracked() {
+                    let _ = notebook.try_with_untracked(|nb| {
                         if let Some(page) = nb.active_page() {
                             *drag_rc.borrow_mut() = DragAction::Pinch {
                                 start_dist: dist,
@@ -2719,7 +2835,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 orig_zoom: page.camera.zoom,
                             };
                         }
-                    }
+                    });
                     return;
                 }
 
@@ -2731,6 +2847,84 @@ pub fn WhiteboardView() -> impl IntoView {
 
             let tool = active_tool.try_get_untracked().unwrap_or_default();
             let pen_active = pen_mode.try_get_untracked().unwrap_or(false);
+            let is_space = space_down.try_get_untracked().unwrap_or(false);
+
+            // O(1) zero-clone fast path for Pencil & Pan so pointerdown NEVER clones the
+            // entire NotebookWorkspace (500+ strokes + multi-MB PDF images) on every stroke!
+            if tool == WhiteboardTool::Pencil
+                && ev.button() != 1
+                && ev.button() != 2
+                && !is_space
+                && !(pen_active && ptype == "touch")
+            {
+                let needs_page = notebook
+                    .try_with_untracked(|nb| !nb.view_mode && nb.active_page().is_none())
+                    .unwrap_or(false);
+                if needs_page {
+                    let _ = notebook.try_update(|nb_mut| {
+                        nb_mut.ensure_active_page_mut(ts);
+                    });
+                }
+                let start_info = notebook
+                    .try_with_untracked(|nb| {
+                        if nb.view_mode {
+                            return None;
+                        }
+                        let page = nb.active_page()?;
+                        let (rwx, rwy) = screen_to_world(&page.camera, sx, sy);
+                        let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                        Some((rwx, rwy, max_z))
+                    })
+                    .flatten();
+                if let Some((raw_wx, raw_wy, max_z)) = start_info {
+                    let id = next_uid("el");
+                    let mut style = default_style.try_get_untracked().unwrap_or_default();
+                    let is_pen = ptype == "pen";
+                    let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                    style.simulate_pressure = use_pressure;
+                    let init_p = if use_pressure {
+                        resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, is_pen)
+                    } else {
+                        0.5
+                    };
+                    if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                        let _ = selected_ids.try_set(HashSet::new());
+                    }
+                    let el = WhiteboardElement {
+                        id,
+                        x: raw_wx,
+                        y: raw_wy,
+                        width: 1.0,
+                        height: 1.0,
+                        angle: 0.0,
+                        seed: ((ts & 0xFFFF_FFFF) as u32).wrapping_mul(2654435761).max(1),
+                        style,
+                        kind: ElementKind::Freehand {
+                            points: vec![[0.0, 0.0]],
+                            pressures: vec![init_p],
+                        },
+                        group_ids: Vec::new(),
+                        locked: false,
+                        z_index: max_z + 1,
+                        updated_at: ts,
+                    };
+                    *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
+                        element: el,
+                        pointer_id: ev.pointer_id(),
+                        is_pen,
+                        last_sample_ms: ev.time_stamp(),
+                        smooth_pressure: init_p,
+                        ema_x: 0.0,
+                        ema_y: 0.0,
+                        drawn_count: 0,
+                    });
+                    *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
+                    is_drawing_freehand.set_value(true);
+                    draw_active_now();
+                    return;
+                }
+            }
+
             let Some(mut nb) = notebook.try_get_untracked() else {
                 return;
             };
@@ -2739,7 +2933,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 || (pen_active && ptype == "touch")
                 || ev.button() == 1
                 || ev.button() == 2
-                || space_down.try_get_untracked().unwrap_or(false);
+                || is_space;
             if nb.active_page().is_none() {
                 let creates_content = !is_pan
                     && matches!(
@@ -2779,9 +2973,22 @@ pub fn WhiteboardView() -> impl IntoView {
                     clear_overlay_canvas(&ov);
                 }
                 if let Some(main_canvas) = canvas_ref.get_untracked() {
-                    pan_cache_canvas.update_value(|cache| {
-                        snapshot_canvas_to_cache(&main_canvas, cache);
-                    });
+                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                    let want_sig = (
+                        page.id.clone(),
+                        (page.camera.x * 100.0).round() as i64,
+                        (page.camera.y * 100.0).round() as i64,
+                        (page.camera.zoom * 1000.0).round() as i64,
+                        main_canvas.width(),
+                        main_canvas.height(),
+                        dark,
+                    );
+                    if scene_cache_sig.get_value().as_ref() != Some(&want_sig) {
+                        pan_cache_canvas.update_value(|cache| {
+                            snapshot_canvas_to_cache(&main_canvas, cache);
+                        });
+                        scene_cache_sig.set_value(Some(want_sig));
+                    }
                     pan_cache_origin.set_value(Some((page.camera.x, page.camera.y)));
                 }
                 *drag_rc.borrow_mut() = DragAction::Pan {
@@ -3251,8 +3458,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 };
             *active_fh_rc.borrow_mut() = Some(ActiveFreehandStroke {
                 element: el,
+                pointer_id: ev.pointer_id(),
+                is_pen,
                 last_sample_ms: ev.time_stamp(),
                 smooth_pressure: init_p,
+                ema_x: 0.0,
+                ema_y: 0.0,
                 drawn_count: 0,
             });
                 *drag_rc.borrow_mut() = DragAction::Freehand { started_at: ts };
@@ -3469,7 +3680,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             };
 
-            if long_press_pan && !matches!(&*drag_rc.borrow(), DragAction::Pan { .. } | DragAction::Pinch { .. }) {
+            if long_press_pan
+                && !matches!(&*drag_rc.borrow(), DragAction::Pan { .. } | DragAction::Pinch { .. })
+                && !active_fh_rc
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|a| a.is_pen)
+            {
                 let prev = drag_rc.borrow().clone();
                 if matches!(prev, DragAction::Freehand { .. }) {
                     *active_fh_rc.borrow_mut() = None;
@@ -3593,20 +3810,24 @@ pub fn WhiteboardView() -> impl IntoView {
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
                         .flatten();
                     if let Some(cam) = cam_opt {
-                        // Excalidraw/perfect-freehand incremental point streamlining:
-                        // damps 1px mouse staircase jitter in O(1) while keeping <1px latency
-                        // and 1:1 parity between live overlay segments and committed strokes.
+                        // Excalidraw/perfect-freehand continuous EMA streamlining + min world-distance
+                        // filtering: eliminates polygonal tablet/touch digitizer jitter in O(1) while
+                        // preserving zero latency and 1:1 live/committed quadratic Bézier parity.
                         let is_touch = ptype == "touch";
                         let (min_dist, streamline_alpha) = if is_pen {
-                            ((0.8 / cam.zoom.max(0.25)).clamp(0.3, 1.4), 0.78)
+                            ((1.35 / cam.zoom.max(0.25)).clamp(0.45, 2.2), 0.56)
                         } else if is_touch {
-                            ((1.1 / cam.zoom.max(0.25)).clamp(0.4, 2.0), 0.64)
+                            ((1.75 / cam.zoom.max(0.25)).clamp(0.60, 2.8), 0.48)
                         } else {
-                            ((1.25 / cam.zoom.max(0.25)).clamp(0.45, 2.2), 0.58)
+                            ((1.25 / cam.zoom.max(0.25)).clamp(0.45, 2.2), 0.54)
                         };
                         let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                         let mut changed = false;
+                        let ev_pid = ev.pointer_id();
                         if let Some(active) = active_fh_rc.borrow_mut().as_mut() {
+                            if active.pointer_id != ev_pid {
+                                return;
+                            }
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
                             if let ElementKind::Freehand { points, pressures } =
@@ -3616,10 +3837,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                     let (rw_x, rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
                                     let rx = rw_x - origin_x;
                                     let ry = rw_y - origin_y;
+                                    active.ema_x += (rx - active.ema_x) * streamline_alpha;
+                                    active.ema_y += (ry - active.ema_y) * streamline_alpha;
                                     if let Some(last) = points.last().copied() {
-                                        let sx_pt = last[0] + (rx - last[0]) * streamline_alpha;
-                                        let sy_pt = last[1] + (ry - last[1]) * streamline_alpha;
-                                        let d = (sx_pt - last[0]).hypot(sy_pt - last[1]);
+                                        let d =
+                                            (active.ema_x - last[0]).hypot(active.ema_y - last[1]);
                                         if d >= min_dist {
                                             let dt = (sample_ts - active.last_sample_ms).max(0.0);
                                             active.last_sample_ms = sample_ts;
@@ -3636,7 +3858,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             } else {
                                                 0.5
                                             };
-                                            points.push([sx_pt, sy_pt]);
+                                            points.push([active.ema_x, active.ema_y]);
                                             pressures.push(p_val);
                                             changed = true;
                                         }
@@ -4229,12 +4451,26 @@ pub fn WhiteboardView() -> impl IntoView {
         let redraw = schedule_redraw.clone();
         let draw_hover_up = draw_hover_cursor_now.clone();
         let undo_on_two_finger = do_undo.clone();
-        move |ev: web_sys::PointerEvent| {
+        move |ev: web_sys::PointerEvent, is_cancel: bool| {
+            let ev_pid = ev.pointer_id();
+            // Ignore stray palm/other-pointer lift or cancel while a different pointer is actively drawing
+            if active_fh_rc
+                .borrow()
+                .as_ref()
+                .is_some_and(|a| a.pointer_id != ev_pid)
+            {
+                let mut tr = tracker_rc.borrow_mut();
+                tr.pointers.remove(&ev_pid);
+                tr.two_finger_tap_active = false;
+                return;
+            }
             let trigger_two_finger_undo = {
                 let mut tr = tracker_rc.borrow_mut();
-                tr.pointers.remove(&ev.pointer_id());
+                tr.pointers.remove(&ev_pid);
                 let remaining_touch = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                if ev.pointer_type() == "touch" && remaining_touch == 0 {
+                let recent_pen = now_ms().saturating_sub(tr.last_pen_ms) < 900;
+                if !is_cancel && !recent_pen && ev.pointer_type() == "touch" && remaining_touch == 0
+                {
                     let was_tap = tr.two_finger_tap_active
                         && !tr.two_finger_moved
                         && now_ms().saturating_sub(tr.two_finger_start_ms) <= 320;
@@ -4242,6 +4478,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     tr.two_finger_moved = false;
                     was_tap && two_finger_tap_undo.try_get_untracked().unwrap_or(false)
                 } else {
+                    if is_cancel {
+                        tr.two_finger_tap_active = false;
+                        tr.two_finger_moved = false;
+                    }
                     false
                 }
             };
@@ -4249,7 +4489,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let action = drag_rc.borrow().clone();
             *drag_rc.borrow_mut() = DragAction::None;
             if let Some(canvas) = canvas_ref.get_untracked() {
-                let _ = canvas.release_pointer_capture(ev.pointer_id());
+                let _ = canvas.release_pointer_capture(ev_pid);
             }
             if trigger_two_finger_undo {
                 undo_on_two_finger();
@@ -4261,8 +4501,21 @@ pub fn WhiteboardView() -> impl IntoView {
                     let taken_active = active_fh_rc.borrow_mut().take();
                     if let Some(active) = taken_active {
                         push();
-                        let convert_shape = draw_to_shape.try_get_untracked().unwrap_or(false);
+                        let convert_shape =
+                            !is_cancel && draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
+                        if let ElementKind::Freehand {
+                            ref mut points,
+                            ref mut pressures,
+                        } = el.kind
+                        {
+                            if let Some(last) = points.last().copied() {
+                                if (active.ema_x - last[0]).hypot(active.ema_y - last[1]) >= 0.25 {
+                                    points.push([active.ema_x, active.ema_y]);
+                                    pressures.push(active.smooth_pressure);
+                                }
+                            }
+                        }
                         let mut was_converted = false;
                         if convert_shape {
                             if let ElementKind::Freehand { ref points, .. } = el.kind {
@@ -4287,9 +4540,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
 
                         if !was_converted {
-                            // Zero-lag O(1) commit: stamp the finalized stroke directly onto the
-                            // main canvas (pixel-identical) and update notebook untracked so
-                            // pointerup never triggers a blocking full-scene re-render.
+                            // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
+                            // the main canvas and the valid scene_cache bitmap so pointerup never
+                            // triggers a blocking full-scene re-render.
                             let dpr = canvas_dpr();
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             let mut did_update = false;
@@ -4304,6 +4557,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                             None,
                                             dark,
                                         );
+                                        if scene_cache_sig.get_value().is_some() {
+                                            pan_cache_canvas.with_value(|cache_opt| {
+                                                if let Some(cache) = cache_opt.as_ref() {
+                                                    render_single_element_overlay(
+                                                        cache, p, &el, dpr, None, dark,
+                                                    );
+                                                }
+                                            });
+                                        }
                                     }
                                     let committed_id = el.id.clone();
                                     p.elements.push(el);
@@ -4592,8 +4854,11 @@ pub fn WhiteboardView() -> impl IntoView {
             }
         }
     };
-    let on_pointer_up = finish_pointer.clone();
-    let on_pointer_cancel = finish_pointer;
+    let on_pointer_up = {
+        let f = finish_pointer.clone();
+        move |ev: web_sys::PointerEvent| f(ev, false)
+    };
+    let on_pointer_cancel = move |ev: web_sys::PointerEvent| finish_pointer(ev, true);
 
     // Double-click to edit existing text element (or create text on blank canvas)
     let on_dblclick = move |ev: web_sys::MouseEvent| {
@@ -6525,20 +6790,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                         for page_idx in target_indices {
                                             crate::pdf_interop::yield_to_ui().await;
                                             let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                .filter(|s| s.starts_with("data:image/png"))
+                                                .or_else(|| {
+                                                    pages_fallback
+                                                        .get(page_idx)
+                                                        .filter(|s| s.starts_with("data:image/png"))
+                                                        .cloned()
+                                                })
                                             {
                                                 Some(u)
                                             } else if let Some(handle) = handle_opt {
-                                                crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                    handle, (page_idx + 1) as u32, 1.5, 1400, 0.82,
-                                                ).await.ok().map(|jpg| {
-                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                    let u = format!("data:image/jpeg;base64,{b64}");
+                                                crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                    handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                ).await.ok().map(|png| {
+                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+                                                    let u = format!("data:image/png;base64,{b64}");
                                                     renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
                                                     u
                                                 })
                                             } else {
-                                                None
+                                                renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                    .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
                                             };
                                             if let Some(u) = url {
                                                 let col = (extracted % 3) as f64;
@@ -6653,20 +6925,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                         for (step_idx, page_idx) in target_indices.into_iter().enumerate() {
                                             crate::pdf_interop::yield_to_ui().await;
                                             let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                .filter(|s| s.starts_with("data:image/png"))
+                                                .or_else(|| {
+                                                    pages_fallback
+                                                        .get(page_idx)
+                                                        .filter(|s| s.starts_with("data:image/png"))
+                                                        .cloned()
+                                                })
                                             {
                                                 Some(u)
                                             } else if let Some(handle) = handle_opt {
-                                                crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                    handle, (page_idx + 1) as u32, 0.95, 760, 0.68,
-                                                ).await.ok().map(|jpg| {
-                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                    let u = format!("data:image/jpeg;base64,{b64}");
+                                                crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                    handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                ).await.ok().map(|png| {
+                                                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+                                                    let u = format!("data:image/png;base64,{b64}");
                                                     renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
                                                     u
                                                 })
                                             } else {
-                                                None
+                                                renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                    .or_else(|| pages_fallback.get(page_idx).filter(|s| !s.is_empty()).cloned())
                                             };
                                             if let Some(u) = url {
                                                 let col = (extracted % 3) as f64;
@@ -8463,20 +8742,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             for page_idx in target_indices {
                                                                 crate::pdf_interop::yield_to_ui().await;
                                                                 let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                                    .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                                    .filter(|s| s.starts_with("data:image/png"))
+                                                                    .or_else(|| {
+                                                                        pages_fb
+                                                                            .get(page_idx)
+                                                                            .filter(|s| s.starts_with("data:image/png"))
+                                                                            .cloned()
+                                                                    })
                                                                 {
                                                                     Some(u)
                                                                 } else if let Some(handle) = handle_opt {
-                                                                    crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                                        handle, (page_idx + 1) as u32, 1.5, 1400, 0.82,
-                                                                    ).await.ok().map(|jpg| {
-                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                                        let u = format!("data:image/jpeg;base64,{b64}");
+                                                                    crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                                        handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                                    ).await.ok().map(|png| {
+                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+                                                                        let u = format!("data:image/png;base64,{b64}");
                                                                         renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
                                                                         u
                                                                     })
                                                                 } else {
-                                                                    None
+                                                                    renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                        .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
                                                                 };
                                                                 if let Some(u) = url {
                                                                     let col = (extracted % 3) as f64;
@@ -8588,20 +8874,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             for (step_idx, page_idx) in target_indices.into_iter().enumerate() {
                                                                 crate::pdf_interop::yield_to_ui().await;
                                                                 let url = if let Some(u) = renderer::get_cached_pdf_page_url(&eid, page_idx)
-                                                                    .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
+                                                                    .filter(|s| s.starts_with("data:image/png"))
+                                                                    .or_else(|| {
+                                                                        pages_fb
+                                                                            .get(page_idx)
+                                                                            .filter(|s| s.starts_with("data:image/png"))
+                                                                            .cloned()
+                                                                    })
                                                                 {
                                                                     Some(u)
                                                                 } else if let Some(handle) = handle_opt {
-                                                                    crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                                                        handle, (page_idx + 1) as u32, 0.95, 760, 0.68,
-                                                                    ).await.ok().map(|jpg| {
-                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg);
-                                                                        let u = format!("data:image/jpeg;base64,{b64}");
+                                                                    crate::pdf_interop::render_pdf_page_png_bytes_capped(
+                                                                        handle, (page_idx + 1) as u32, 2.5, 2800,
+                                                                    ).await.ok().map(|png| {
+                                                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+                                                                        let u = format!("data:image/png;base64,{b64}");
                                                                         renderer::cache_pdf_page_url(&eid, page_idx, u.clone());
                                                                         u
                                                                     })
                                                                 } else {
-                                                                    None
+                                                                    renderer::get_cached_pdf_page_url(&eid, page_idx)
+                                                                        .or_else(|| pages_fb.get(page_idx).filter(|s| !s.is_empty()).cloned())
                                                                 };
                                                                 if let Some(u) = url {
                                                                     let col = (extracted % 3) as f64;

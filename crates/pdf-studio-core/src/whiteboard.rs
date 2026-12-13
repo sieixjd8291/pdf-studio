@@ -696,8 +696,27 @@ pub fn merge_notebooks(
         }
         match merged_map.get(&page.id) {
             Some(existing) if existing.updated_at >= page.updated_at => {}
-            Some(_) => {
-                merged_map.insert(page.id.clone(), page.clone());
+            Some(existing) => {
+                // Preserve any unsynced local elements strictly newer than the incoming cloud page
+                // so a slightly newer remote snapshot never wipes out freshly drawn local strokes.
+                let mut merged_page = page.clone();
+                let mut max_ts = merged_page.updated_at;
+                for loc_el in &existing.elements {
+                    if loc_el.updated_at > page.updated_at {
+                        max_ts = max_ts.max(loc_el.updated_at);
+                        if let Some(slot) =
+                            merged_page.elements.iter_mut().find(|e| e.id == loc_el.id)
+                        {
+                            if loc_el.updated_at >= slot.updated_at {
+                                *slot = loc_el.clone();
+                            }
+                        } else {
+                            merged_page.elements.push(loc_el.clone());
+                        }
+                    }
+                }
+                merged_page.updated_at = max_ts;
+                merged_map.insert(page.id.clone(), merged_page);
             }
             None => {
                 order.push(page.id.clone());
