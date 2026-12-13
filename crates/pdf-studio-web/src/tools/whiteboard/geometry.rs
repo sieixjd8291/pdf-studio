@@ -1958,12 +1958,12 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let bw = (max_x - min_x).max(0.0);
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
-    if axis_reversals < 4 || path_len < 90.0 || bw.max(bh) < 18.0 || diag < 20.0 {
+    if axis_reversals < 4 || path_len < 85.0 || bw.max(bh) < 18.0 || diag < 20.0 {
         return false;
     }
-    // Tight ink density: normal letters/words ~1.3..3.1, deliberate 5+ pass scratches >= 3.4
+    // Tight ink density: normal letters/words ~1.3..2.9, deliberate scratches >= 3.2
     let density = path_len / diag;
-    if density < 3.4 {
+    if density < 3.2 {
         return false;
     }
 
@@ -1986,15 +1986,11 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     }
     let u_span = (u_max - u_min).max(1.0);
     let v_span = (v_max - v_min).max(1.0);
-
-    // Reject progressive multi-letter cursive words (which oscillate vertically along `u`
-    // while marching steadily across `v`, creating `v_span > u_span * 1.15`).
-    if v_span > u_span * 1.15 {
-        return false;
-    }
+    let is_wide_zigzag = v_span > u_span * 1.15;
 
     // Count back-and-forth oscillation passes along the dominant axis with hysteresis,
-    // recording each pass's [u_lo, u_hi] interval and mean `v` so progressive writing is rejected.
+    // recording each pass's [u_lo, u_hi] interval and mean `v` so normal cursive writing is rejected
+    // while both compact scratch-outs and dense zig-zag scratches across words are accepted.
     let first = points[0];
     let min_swing = (u_span * 0.28).max(9.0);
     let mut passes: Vec<(f64, f64, f64)> = Vec::new();
@@ -2059,32 +2055,15 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             pass_v_sum / (pass_v_cnt as f64),
         ));
     }
-    // Need at least 5 deliberate passes (4 reversals) back-and-forth over the same band
-    if passes.len() < 5 {
+    // Need at least 5 deliberate passes (4 sharp reversals); wide zig-zags over a word need >= 6
+    let min_passes = if is_wide_zigzag { 6 } else { 5 };
+    if passes.len() < min_passes {
         return false;
     }
     let avg_swing =
         passes.iter().map(|&(a, b, _)| b - a).sum::<f64>() / (passes.len() as f64);
-    if avg_swing < u_span * 0.48 {
-        return false;
-    }
-
-    // Reject monotonic left-to-right / top-to-bottom progression along `v` (normal handwriting)
-    let mut v_pos_steps = 0usize;
-    let mut v_neg_steps = 0usize;
-    for w in passes.windows(2) {
-        let dv = w[1].2 - w[0].2;
-        if dv > 2.5 {
-            v_pos_steps += 1;
-        } else if dv < -2.5 {
-            v_neg_steps += 1;
-        }
-    }
-    let v_total_steps = v_pos_steps + v_neg_steps;
-    if v_total_steps >= 3
-        && (v_pos_steps == v_total_steps || v_neg_steps == v_total_steps)
-        && v_span > u_span * 0.65
-    {
+    let req_swing = if is_wide_zigzag { 0.58 } else { 0.48 };
+    if avg_swing < u_span * req_swing {
         return false;
     }
 
@@ -2104,7 +2083,31 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     } else {
         0.0
     };
-    if avg_overlap < 0.65 {
+    let req_overlap = if is_wide_zigzag { 0.72 } else { 0.65 };
+    if avg_overlap < req_overlap {
+        return false;
+    }
+
+    // Reject monotonic handwriting progression unless it's a genuinely dense wide zig-zag scratch
+    if !is_wide_zigzag {
+        let mut v_pos_steps = 0usize;
+        let mut v_neg_steps = 0usize;
+        for w in passes.windows(2) {
+            let dv = w[1].2 - w[0].2;
+            if dv > 2.5 {
+                v_pos_steps += 1;
+            } else if dv < -2.5 {
+                v_neg_steps += 1;
+            }
+        }
+        let v_total_steps = v_pos_steps + v_neg_steps;
+        if v_total_steps >= 3
+            && (v_pos_steps == v_total_steps || v_neg_steps == v_total_steps)
+            && v_span > u_span * 0.65
+        {
+            return false;
+        }
+    } else if density < 3.6 {
         return false;
     }
 
@@ -2188,7 +2191,11 @@ fn segments_intersect_2d(
         || dist_to_segment(bx, by, cx, cy, dx, dy) <= 4.0
 }
 
-fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardElement) -> bool {
+fn polyline_intersects_element(
+    scribble_pts: &[(f64, f64)],
+    scribble_stroke_w: f64,
+    el: &WhiteboardElement,
+) -> bool {
     let (cx, cy) = el.center();
     let local: Vec<(f64, f64)> = if el.angle.abs() > 1e-4 {
         scribble_pts
@@ -2198,7 +2205,7 @@ fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardEleme
     } else {
         scribble_pts.to_vec()
     };
-    let tol = (el.style.stroke_width * 0.5 + 4.0).max(5.0);
+    let tol = ((el.style.stroke_width + scribble_stroke_w) * 0.5 + 6.0).max(8.0);
     let seg_hits_poly = |poly: &[(f64, f64)]| -> bool {
         if poly.len() < 2 {
             return poly.first().is_some_and(|&(px, py)| {
@@ -2212,6 +2219,8 @@ fn polyline_intersects_element(scribble_pts: &[(f64, f64)], el: &WhiteboardEleme
                 if segments_intersect_2d(
                     s[0].0, s[0].1, s[1].0, s[1].1, t[0].0, t[0].1, t[1].0, t[1].1,
                 ) || dist_to_segment(s[0].0, s[0].1, t[0].0, t[0].1, t[1].0, t[1].1) <= tol
+                    || dist_to_segment(t[0].0, t[0].1, s[0].0, s[0].1, s[1].0, s[1].1) <= tol
+                    || dist_to_segment(t[1].0, t[1].1, s[0].0, s[0].1, s[1].0, s[1].1) <= tol
                 {
                     return true;
                 }
@@ -2293,7 +2302,7 @@ pub fn find_scribble_erase_targets(
     if points.len() < 2 {
         return targets;
     }
-    let pad = (scribble.style.stroke_width * 0.5).max(6.0);
+    let pad = (scribble.style.stroke_width * 0.5 + 8.0).max(10.0);
     let (sx1, sy1, sx2, sy2) = rotated_aabb(scribble);
     let ex1 = sx1 - pad;
     let ey1 = sy1 - pad;
@@ -2313,7 +2322,7 @@ pub fn find_scribble_erase_targets(
         if tx2 < ex1 || tx1 > ex2 || ty2 < ey1 || ty1 > ey2 {
             continue;
         }
-        if polyline_intersects_element(&world_pts, el) {
+        if polyline_intersects_element(&world_pts, scribble.style.stroke_width, el) {
             targets.insert(el.id.clone());
         }
     }

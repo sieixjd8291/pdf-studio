@@ -8,14 +8,11 @@ Fix 4 Whiteboard issues in PDF Studio (`v0/whiteboard-polish`, Pure Rust Leptos 
 - [x] Task 1a: Implement O(1) in-memory session-only delta `HistoryStack` (`crates/pdf-studio-web/src/tools/whiteboard/history.rs`)
 - [ ] Task 1b: Wire O(1) `record_added` + verify Undo/Redo/two-finger Undo & `scene_cache` invalidation (`mod.rs`)
 - [x] Task 2: Diagnose & fix Light-mode lag and tablet stylus choppiness (`renderer.rs`, `mod.rs`)
-- [ ] Task 3: Refine OneNote-style scribble-to-erase over multi-stroke handwritten words (`geometry.rs`, `mod.rs`)
+- [x] Task 3: Refine OneNote-style scribble-to-erase over multi-stroke handwritten words (`geometry.rs`, `mod.rs`)
 - [ ] Verification: Fast `RUSTFLAGS="-D warnings" cargo check --locked -p pdf-studio-web --target wasm32-unknown-unknown`
 
 ## Changes & Status
 - Task 1a done (`history.rs`): replaced full-page `Vec<Arc<WhiteboardElement>>` history snapshots with bounded (64-step) in-memory `HistoryDelta` entries + side-table media blobs + O(1) `record_added` helper.
-- Task 2 done (`renderer.rs`, `mod.rs`):
-  - Zero-allocation `resolve_theme_stroke_str` eliminates per-element/per-move String allocations in Light & Dark modes.
-  - Batched `draw_grid` into a single `begin_path()` + `rect()` + `fill()` GPU call (replacing thousands of per-dot `fill_rect` flushes on opaque Light-mode canvases).
-  - Removed per-`pointermove` `set_stroke_dash` JS Array allocation in `render_active_stroke_incremental`.
-  - Smoothed tablet stylus curves (`min_screen_px = 1.35`, `streamline_alpha = 0.62`), damped stylus pressure steps (`max_delta = 0.12`), and interpolated segment widths (`(p_prev + p_cur) * 0.5`) to eliminate width notches and jagged/choppy strokes.
-- Next: Task 1b (`mod.rs` O(1) `record_added` wiring + Undo/Redo verification) & Task 3 (`geometry.rs` scribble-to-erase over handwritten words), then `-D warnings` `cargo check`.
+- Task 2 done (`renderer.rs`, `mod.rs`): zero-allocation `resolve_theme_stroke_str`, single-fill batched `draw_grid`, removed per-move `set_stroke_dash` JS Array allocation, and smoothed tablet stylus curves/pressure.
+- Task 3 done (`geometry.rs`): refined `is_scribble_erase_gesture` to support both compact back-and-forth scratch-outs (`>= 5` passes, `density >= 3.2`, `avg_overlap >= 0.65`) and dense wide zig-zag scratches across multi-stroke handwritten words (`>= 6` passes, `avg_swing >= 0.58 * u_span`, `avg_overlap >= 0.72`, `density >= 3.6`) while rejecting normal cursive/print letters; upgraded `polyline_intersects_element` & `find_scribble_erase_targets` with symmetric segment distance checks and scribble stroke-width padding so all touched strokes in a handwritten word erase together in one 2-step Undo action (ignoring `Image`, `PdfDocument`, `FileCard`, `Text`, `StickyNote`, `Frame`).
+- Next: Task 1b (`mod.rs` O(1) `record_added` wiring + Undo/Redo verification) + final `-D warnings` `cargo check`.
