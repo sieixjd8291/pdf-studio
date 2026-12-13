@@ -48,7 +48,7 @@ use pdf_studio_core::whiteboard::{
 };
 use renderer::{
     clear_overlay_canvas, minimap_viewport_rect, preload_whiteboard_image,
-    render_active_stroke_incremental, render_active_stroke_to_overlay, render_cursor_to_overlay,
+    render_active_stroke_to_overlay, render_cursor_to_overlay,
     render_eraser_overlay,
     render_minimap, render_page_to_canvas, render_pan_preview_from_cache,
     render_single_element_overlay, snapshot_canvas_to_cache, sync_text_element_bounds,
@@ -147,7 +147,6 @@ struct ActiveFreehandStroke {
     smooth_pressure: f64,
     ema_x: f64,
     ema_y: f64,
-    drawn_count: usize,
     hold_converted: bool,
     hold_anchor_sx: f64,
     hold_anchor_sy: f64,
@@ -998,6 +997,8 @@ pub fn WhiteboardView() -> impl IntoView {
         last_known_element_ids.set_value(ids);
     };
 
+    let upload_in_flight = StoredValue::new(false);
+
     // Fast coalescing local + cloud persistence: short 250ms debounce so edits flush rapidly
     // without stalling behind requestIdleCallback, and cloud_status only reports "synced"
     // after a confirmed 2xx Supabase Storage upload.
@@ -1008,6 +1009,7 @@ pub fn WhiteboardView() -> impl IntoView {
             if let Some(u) = auth.user.try_get_untracked().flatten() {
                 let uid = u.uid.clone();
                 let tombs = page_tombstones.get_value();
+                upload_in_flight.set_value(true);
                 let _ = cloud_status.try_set("syncing");
                 enqueue_cloud_notebook_save_with_callback(
                     uid.clone(),
@@ -1020,6 +1022,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             .flatten()
                             .is_some_and(|cur| cur.uid == uid)
                         {
+                            upload_in_flight.set_value(false);
                             return;
                         }
                         match res {
@@ -1041,11 +1044,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }
                                 if local_dirty_rev.get_value() == expected_rev {
+                                    upload_in_flight.set_value(false);
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
+                                } else {
+                                    upload_in_flight.set_value(false);
                                 }
                             }
                             Err(err) => {
+                                upload_in_flight.set_value(false);
                                 local_dirty.set_value(true);
                                 let _ = cloud_status.try_set("error");
                                 if show_error_toast {
@@ -1056,6 +1063,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     },
                 );
             } else {
+                upload_in_flight.set_value(false);
                 if local_dirty_rev.get_value() == expected_rev {
                     local_dirty.set_value(false);
                 }
@@ -1103,15 +1111,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 let cb = Closure::once(move || {
                     persist_timer.set_value(None);
-                    // If the user started another stroke, defer briefly until idle.
+                    // If the user is mid-stroke, wait briefly; even if still drawing after the
+                    // grace window, flush anyway so cloud_status never gets stranded on "syncing".
                     if is_drawing_freehand.get_value() {
                         if let Some(w) = web_sys::window() {
                             let flush_retry = flush_now.clone();
                             let retry_cb = Closure::once(move || {
                                 persist_timer.set_value(None);
-                                if is_drawing_freehand.get_value() {
-                                    return;
-                                }
                                 flush_retry(local_dirty_rev.get_value(), false);
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -1247,19 +1253,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                         .or_insert(v);
                                 }
                                 let mut changed = false;
+                                let is_untouched_fresh_local = !local_dirty.get_value()
+                                    && local_dirty_rev.get_value() == 0
+                                    && !cloud_nb.pages.is_empty();
                                 let _ = notebook.try_update(|local| {
-                                    let prev_updated = local.updated_at;
-                                    let prev_pages = local.pages.len();
-                                    let prev_elems: usize =
-                                        local.pages.iter().map(|p| p.elements.len()).sum();
-                                    let merged = merge_notebooks(local, &cloud_nb, &cloud_tombs);
-                                    let next_elems: usize =
-                                        merged.pages.iter().map(|p| p.elements.len()).sum();
-                                    if merged.updated_at != prev_updated
-                                        || merged.pages.len() != prev_pages
-                                        || next_elems != prev_elems
-                                        || show_syncing
-                                    {
+                                    let prev_json = serde_json::to_string(local).ok();
+                                    let local_is_blank_default = is_untouched_fresh_local
+                                        && local.pages.len() == 1
+                                        && local.pages[0].elements.is_empty()
+                                        && local.folders.is_empty()
+                                        && local.notebooks.len() <= 1
+                                        && local.deleted_pages.is_empty()
+                                        && local.quick_notes.is_empty();
+                                    let merged = if local_is_blank_default {
+                                        let mut adopted = cloud_nb.clone();
+                                        adopted.normalize_hierarchy(&cloud_tombs);
+                                        adopted
+                                    } else {
+                                        merge_notebooks(local, &cloud_nb, &cloud_tombs)
+                                    };
+                                    let next_json = serde_json::to_string(&merged).ok();
+                                    if next_json != prev_json || show_syncing {
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
                                         save_local_notebook(&merged);
@@ -1324,13 +1338,22 @@ pub fn WhiteboardView() -> impl IntoView {
 
         if let Some(win) = web_sys::window() {
             let pull_interval = pull_cloud_now.clone();
+            let flush_interval = flush_persist_now.clone();
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
                     .map(|d| !d.hidden())
                     .unwrap_or(true);
                 if visible {
-                    pull_interval(false);
+                    if local_dirty.get_value()
+                        && persist_timer.get_value().is_none()
+                        && !upload_in_flight.get_value()
+                        && !is_drawing_freehand.get_value()
+                    {
+                        flush_interval(local_dirty_rev.get_value(), false);
+                    } else {
+                        pull_interval(false);
+                    }
                 }
             });
             let interval_id = win
@@ -1341,8 +1364,16 @@ pub fn WhiteboardView() -> impl IntoView {
                 .ok();
 
             let pull_focus = pull_cloud_now.clone();
+            let flush_focus = flush_persist_now.clone();
             let focus_cb = Closure::<dyn FnMut()>::new(move || {
-                pull_focus(false);
+                if local_dirty.get_value()
+                    && persist_timer.get_value().is_none()
+                    && !upload_in_flight.get_value()
+                {
+                    flush_focus(local_dirty_rev.get_value(), false);
+                } else {
+                    pull_focus(false);
+                }
             });
             let _ = win.add_event_listener_with_callback("focus", focus_cb.as_ref().unchecked_ref());
 
@@ -1368,13 +1399,21 @@ pub fn WhiteboardView() -> impl IntoView {
 
             let doc_opt = win.document();
             let pull_vis = pull_cloud_now.clone();
+            let flush_vis = flush_persist_now.clone();
             let vis_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
                     .map(|d| !d.hidden())
                     .unwrap_or(false);
                 if visible {
-                    pull_vis(false);
+                    if local_dirty.get_value()
+                        && persist_timer.get_value().is_none()
+                        && !upload_in_flight.get_value()
+                    {
+                        flush_vis(local_dirty_rev.get_value(), false);
+                    } else {
+                        pull_vis(false);
+                    }
                 } else {
                     flush_before_unload();
                 }
@@ -1452,7 +1491,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let Some(page) = nb.active_page() else {
                     return;
                 };
-                if let Some(active_stroke) = active_fh_rc.borrow_mut().as_mut() {
+                if let Some(active_stroke) = active_fh_rc.borrow().as_ref() {
                     let live_pt = if !is_space && !is_panning {
                         hover_pt.or_else(|| {
                             if let ElementKind::Freehand { points, .. } = &active_stroke.element.kind {
@@ -1482,31 +1521,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         brush_cursor
                     };
-                    if active_stroke.hold_converted {
-                        render_active_stroke_to_overlay(
-                            &overlay_canvas,
-                            page,
-                            &active_stroke.element,
-                            css_w,
-                            css_h,
-                            dpr,
-                            stroke_cursor,
-                            dark,
-                        );
-                    } else {
-                        let next_drawn = render_active_stroke_incremental(
-                            &overlay_canvas,
-                            page,
-                            &active_stroke.element,
-                            active_stroke.drawn_count,
-                            css_w,
-                            css_h,
-                            dpr,
-                            stroke_cursor,
-                            dark,
-                        );
-                        active_stroke.drawn_count = next_drawn;
-                    }
+                    // Clear and redraw only the single active stroke on the transparent overlay
+                    // canvas using the exact same smooth quadratic Bézier midpoint / tapered
+                    // ribbon curve math as committed Freehand strokes (1:1 parity on pointerup).
+                    render_active_stroke_to_overlay(
+                        &overlay_canvas,
+                        page,
+                        &active_stroke.element,
+                        css_w,
+                        css_h,
+                        dpr,
+                        stroke_cursor,
+                        dark,
+                    );
                     if let Some(ref cursor_canvas) = cursor_canvas_opt {
                         render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
                     }
@@ -3575,10 +3602,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         is_pen,
                         last_sample_ms: ev.time_stamp(),
                         smooth_pressure: init_p,
-                        ema_x: 0.0,
-                        ema_y: 0.0,
-                        drawn_count: 0,
-                        hold_converted: false,
+                            ema_x: 0.0,
+                            ema_y: 0.0,
+                            hold_converted: false,
                         hold_anchor_sx: sx,
                         hold_anchor_sy: sy,
                     });
@@ -4173,7 +4199,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 smooth_pressure: init_p,
                 ema_x: 0.0,
                 ema_y: 0.0,
-                drawn_count: 0,
                 hold_converted: false,
                 hold_anchor_sx: sx,
                 hold_anchor_sy: sy,

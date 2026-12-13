@@ -804,6 +804,68 @@ fn gzip_compress_fast(content: &str) -> Vec<u8> {
     content.as_bytes().to_vec()
 }
 
+/// Runs `window.fetch(req)` with an `AbortController` timeout so a stalled upload or
+/// download can never lock a single-flight sync queue on "Syncing…" forever.
+async fn fetch_with_timeout(
+    win: &web_sys::Window,
+    url: &str,
+    opts: &web_sys::RequestInit,
+    timeout_ms: i32,
+) -> Result<web_sys::Response, String> {
+    let mut timeout_handle: Option<i32> = None;
+    let mut abort_closure: Option<wasm_bindgen::closure::Closure<dyn FnMut()>> = None;
+
+    if let Ok(ctor_val) = js_sys::Reflect::get(win.as_ref(), &wasm_bindgen::JsValue::from_str("AbortController")) {
+        if let Ok(ctor) = ctor_val.dyn_into::<js_sys::Function>() {
+            if let Ok(controller) = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()) {
+                if let Ok(signal) = js_sys::Reflect::get(&controller, &wasm_bindgen::JsValue::from_str("signal")) {
+                    let _ = js_sys::Reflect::set(
+                        opts.as_ref(),
+                        &wasm_bindgen::JsValue::from_str("signal"),
+                        &signal,
+                    );
+                    let ctrl_for_abort = controller.clone();
+                    let cb = wasm_bindgen::closure::Closure::once(move || {
+                        if let Ok(abort_fn_val) = js_sys::Reflect::get(
+                            &ctrl_for_abort,
+                            &wasm_bindgen::JsValue::from_str("abort"),
+                        ) {
+                            if let Ok(abort_fn) = abort_fn_val.dyn_into::<js_sys::Function>() {
+                                let _ = abort_fn.call0(&ctrl_for_abort);
+                            }
+                        }
+                    });
+                    if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        timeout_ms,
+                    ) {
+                        timeout_handle = Some(id);
+                        abort_closure = Some(cb);
+                    }
+                }
+            }
+        }
+    }
+
+    let req = web_sys::Request::new_with_str_and_init(url, opts)
+        .map_err(|_| "Request init failed".to_string());
+    let result = match req {
+        Ok(req) => match JsFuture::from(win.fetch_with_request(&req)).await {
+            Ok(resp_val) => resp_val
+                .dyn_into::<web_sys::Response>()
+                .map_err(|_| "Invalid response".to_string()),
+            Err(_) => Err("Network timeout or connection error".to_string()),
+        },
+        Err(e) => Err(e),
+    };
+
+    if let Some(id) = timeout_handle {
+        win.clear_timeout_with_handle(id);
+    }
+    drop(abort_closure);
+    result
+}
+
 async fn upload_storage_file_with_etag(
     uid: &str,
     file_id: &str,
@@ -849,16 +911,13 @@ async fn upload_storage_file_with_etag(
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
         let _ = headers.set("Content-Type", "application/gzip");
         let _ = headers.set("x-upsert", "true");
-        let _ = headers.set("cache-control", "no-cache, no-store, max-age=0");
+        let _ = headers.set("cache-control", "0");
         opts.set_headers(&headers);
         opts.set_body(&u8_arr.into());
 
-        let req = web_sys::Request::new_with_str_and_init(&url, &opts)
-            .map_err(|_| "Request init failed")?;
-        let resp_val = JsFuture::from(win.fetch_with_request(&req))
+        let resp = fetch_with_timeout(&win, &url, &opts, 45_000)
             .await
-            .map_err(|_| "Storage upload network error")?;
-        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "Invalid response")?;
+            .map_err(|_| "Storage upload timed out or failed".to_string())?;
         let status = resp.status();
         if resp.ok() {
             let etag = resp.headers().get("etag").ok().flatten();
@@ -867,9 +926,12 @@ async fn upload_storage_file_with_etag(
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
-            && matches!(refresh_supabase_session().await, Ok(Some(_)))
         {
-            continue;
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
         }
         return Err(format!("Could not save workspace file (HTTP {status})."));
     }
@@ -891,7 +953,10 @@ async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
         let _ = refresh_supabase_session().await;
     }
     let win = web_sys::window()?;
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{file_id}");
+    let url = format!(
+        "{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{file_id}?t={}",
+        now_ms()
+    );
 
     for attempt in 0..2 {
         let opts = web_sys::RequestInit::new();
@@ -906,7 +971,6 @@ async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
         let _ = headers.set("apikey", &anon_key);
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
-        let _ = headers.set("Cache-Control", "no-cache");
         opts.set_headers(&headers);
 
         let req = web_sys::Request::new_with_str_and_init(&url, &opts).ok()?;
@@ -922,9 +986,12 @@ async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
-            && matches!(refresh_supabase_session().await, Ok(Some(_)))
         {
-            continue;
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
         }
         break;
     }
@@ -1139,8 +1206,10 @@ pub async fn load_cloud_notebook_conditional(
     let Some(win) = web_sys::window() else {
         return CloudNotebookFetch::Error("Window unavailable".into());
     };
-    let url =
-        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{CLOUD_NOTEBOOK_FILE_ID}");
+    let url = format!(
+        "{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{CLOUD_NOTEBOOK_FILE_ID}?t={}",
+        now_ms()
+    );
 
     for attempt in 0..2 {
         let opts = web_sys::RequestInit::new();
@@ -1157,22 +1226,14 @@ pub async fn load_cloud_notebook_conditional(
         let _ = headers.set("apikey", &anon_key);
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
-        let _ = headers.set("Cache-Control", "no-cache");
-        if let Some(etag) = known_etag {
-            if !etag.is_empty() {
-                let _ = headers.set("If-None-Match", etag);
-            }
+        if let Some(etag) = known_etag.filter(|s| !s.is_empty()) {
+            let _ = headers.set("If-None-Match", etag);
         }
         opts.set_headers(&headers);
 
-        let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) else {
-            return CloudNotebookFetch::Error("Request init failed".into());
-        };
-        let Ok(resp_val) = JsFuture::from(win.fetch_with_request(&req)).await else {
-            return CloudNotebookFetch::Error("Network error".into());
-        };
-        let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
-            return CloudNotebookFetch::Error("Invalid response".into());
+        let resp = match fetch_with_timeout(&win, &url, &opts, 20_000).await {
+            Ok(r) => r,
+            Err(e) => return CloudNotebookFetch::Error(e),
         };
         let status = resp.status();
         if status == 304 {
@@ -1183,6 +1244,11 @@ pub async fn load_cloud_notebook_conditional(
         }
         if resp.ok() {
             let etag = resp.headers().get("etag").ok().flatten();
+            if let (Some(known), Some(remote)) = (known_etag.filter(|s| !s.is_empty()), etag.as_deref()) {
+                if known == remote {
+                    return CloudNotebookFetch::NotModified;
+                }
+            }
             let Ok(buf_promise) = resp.array_buffer() else {
                 return CloudNotebookFetch::Error("Failed to read body".into());
             };
@@ -1208,9 +1274,12 @@ pub async fn load_cloud_notebook_conditional(
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
-            && matches!(refresh_supabase_session().await, Ok(Some(_)))
         {
-            continue;
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
         }
         return CloudNotebookFetch::Error(format!("Cloud fetch failed (HTTP {status})."));
     }
@@ -1273,7 +1342,7 @@ pub fn flush_cloud_notebook_keepalive(
     let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
     let _ = headers.set("Content-Type", "application/gzip");
     let _ = headers.set("x-upsert", "true");
-    let _ = headers.set("cache-control", "no-cache, no-store, max-age=0");
+    let _ = headers.set("cache-control", "0");
     opts.set_headers(&headers);
     opts.set_body(&u8_arr.into());
 
@@ -1379,7 +1448,10 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                     )
                 }
                 CloudNotebookFetch::NotModified | CloudNotebookFetch::NotFound => (payload, None),
-                CloudNotebookFetch::Error(_) => (payload, None),
+                CloudNotebookFetch::Error(err) => {
+                    cb(Err(err));
+                    continue;
+                }
             };
             let uploaded_ts = to_upload.notebook.updated_at;
             match serde_json::to_string(&to_upload) {
