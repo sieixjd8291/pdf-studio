@@ -1749,7 +1749,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             })),
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                        let is_clean_scene = sel.is_empty()
+                        let is_clean_scene = !is_panning
+                            && wheel_sync_timer.get_value().is_none()
+                            && sel.is_empty()
                             && marquee.is_none()
                             && lasso_snap.is_none()
                             && laser_snap.is_empty()
@@ -3321,8 +3323,15 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
 
-                // Stylus palm rejection: ignore single-touch drawing if a pen was used recently
-                if ptype == "touch" && ts.saturating_sub(tr.last_pen_ms) < 550 {
+                // Stylus palm rejection: ignore single-touch drawing right after pen lift,
+                // and ignore palm-sized contacts in pen mode; allow clean 1-finger touch pan
+                // in pen/stylus mode immediately once the pen is lifted.
+                let pen_mode_now = pen_mode.try_get_untracked().unwrap_or(false);
+                if ptype == "touch"
+                    && (has_pen_pointer
+                        || (ts.saturating_sub(tr.last_pen_ms) < 550
+                            && (!pen_mode_now || is_palm_contact)))
+                {
                     return;
                 }
             }
@@ -3410,30 +3419,76 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             }
 
-            let Some(mut nb) = notebook.try_get_untracked() else {
-                return;
-            };
-            let is_pan = nb.view_mode
+            let is_view_mode = notebook
+                .try_with_untracked(|nb| nb.view_mode)
+                .unwrap_or(false);
+            let is_pan = is_view_mode
                 || tool == WhiteboardTool::Hand
                 || (pen_active && ptype == "touch")
                 || ev.button() == 1
                 || ev.button() == 2
                 || is_space;
-            if nb.active_page().is_none() {
-                let creates_content = !is_pan
-                    && matches!(
-                        tool,
-                        WhiteboardTool::Rectangle
-                            | WhiteboardTool::Diamond
-                            | WhiteboardTool::Ellipse
-                            | WhiteboardTool::Arrow
-                            | WhiteboardTool::Line
-                            | WhiteboardTool::Pencil
-                            | WhiteboardTool::Text
-                            | WhiteboardTool::Image
-                            | WhiteboardTool::Frame
-                            | WhiteboardTool::StickyNote
+            if is_pan {
+                let pan_info = notebook
+                    .try_with_untracked(|nb| {
+                        let page = nb.active_page()?;
+                        Some((page.id.clone(), page.camera.x, page.camera.y, page.camera.zoom))
+                    })
+                    .flatten();
+                let Some((page_id, cam_x, cam_y, cam_zoom)) = pan_info else {
+                    return;
+                };
+                let _ = is_panning_ui.try_set(true);
+                if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                    clear_overlay_canvas(&ov);
+                }
+                if let Some(main_canvas) = canvas_ref.get_untracked() {
+                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                    let want_sig = (
+                        page_id,
+                        (cam_x * 100.0).round() as i64,
+                        (cam_y * 100.0).round() as i64,
+                        (cam_zoom * 1000.0).round() as i64,
+                        main_canvas.width(),
+                        main_canvas.height(),
+                        dark,
                     );
+                    if scene_cache_sig.get_value().as_ref() != Some(&want_sig) {
+                        pan_cache_canvas.update_value(|cache| {
+                            snapshot_canvas_to_cache(&main_canvas, cache);
+                        });
+                        scene_cache_sig.set_value(Some(want_sig));
+                    }
+                    pan_cache_origin.set_value(Some((cam_x, cam_y)));
+                }
+                *drag_rc.borrow_mut() = DragAction::Pan {
+                    start_sx: sx,
+                    start_sy: sy,
+                    orig_cx: cam_x,
+                    orig_cy: cam_y,
+                    is_right_button: ev.button() == 2,
+                    moved: false,
+                };
+                return;
+            }
+
+            let Some(mut nb) = notebook.try_get_untracked() else {
+                return;
+            };
+            if nb.active_page().is_none() {
+                let creates_content = matches!(
+                    tool,
+                    WhiteboardTool::Rectangle
+                        | WhiteboardTool::Diamond
+                        | WhiteboardTool::Ellipse
+                        | WhiteboardTool::Arrow
+                        | WhiteboardTool::Line
+                        | WhiteboardTool::Pencil
+                        | WhiteboardTool::Text
+                        | WhiteboardTool::Image
+                        | WhiteboardTool::Frame
+                        | WhiteboardTool::StickyNote
+                );
                 if !creates_content {
                     return;
                 }
@@ -3451,41 +3506,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let (raw_wx, raw_wy) = screen_to_world(&page.camera, sx, sy);
             let wx = snap_coord(raw_wx, page.snap_to_grid, page.grid_size);
             let wy = snap_coord(raw_wy, page.snap_to_grid, page.grid_size);
-
-            if is_pan {
-                let _ = is_panning_ui.try_set(true);
-                if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                    clear_overlay_canvas(&ov);
-                }
-                if let Some(main_canvas) = canvas_ref.get_untracked() {
-                    let dark = is_dark.try_get_untracked().unwrap_or(false);
-                    let want_sig = (
-                        page.id.clone(),
-                        (page.camera.x * 100.0).round() as i64,
-                        (page.camera.y * 100.0).round() as i64,
-                        (page.camera.zoom * 1000.0).round() as i64,
-                        main_canvas.width(),
-                        main_canvas.height(),
-                        dark,
-                    );
-                    if scene_cache_sig.get_value().as_ref() != Some(&want_sig) {
-                        pan_cache_canvas.update_value(|cache| {
-                            snapshot_canvas_to_cache(&main_canvas, cache);
-                        });
-                        scene_cache_sig.set_value(Some(want_sig));
-                    }
-                    pan_cache_origin.set_value(Some((page.camera.x, page.camera.y)));
-                }
-                *drag_rc.borrow_mut() = DragAction::Pan {
-                    start_sx: sx,
-                    start_sy: sy,
-                    orig_cx: page.camera.x,
-                    orig_cy: page.camera.y,
-                    is_right_button: ev.button() == 2,
-                    moved: false,
-                };
-                return;
-            }
 
             if tool == WhiteboardTool::Laser {
                 let sid = {
@@ -4241,18 +4261,39 @@ pub fn WhiteboardView() -> impl IntoView {
                     clear_overlay_canvas(&ov);
                 }
                 let _ = is_panning_ui.try_set(true);
-                let _ = notebook.try_with_untracked(|nb| {
-                    if let Some(p) = nb.active_page() {
-                        *drag_rc.borrow_mut() = DragAction::Pan {
-                            start_sx: sx,
-                            start_sy: sy,
-                            orig_cx: p.camera.x,
-                            orig_cy: p.camera.y,
-                            is_right_button: false,
-                            moved: true,
-                        };
+                let pan_info = notebook
+                    .try_with_untracked(|nb| {
+                        let p = nb.active_page()?;
+                        Some((p.id.clone(), p.camera.x, p.camera.y, p.camera.zoom))
+                    })
+                    .flatten();
+                if let Some((page_id, cam_x, cam_y, cam_zoom)) = pan_info {
+                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                    let want_sig = (
+                        page_id,
+                        (cam_x * 100.0).round() as i64,
+                        (cam_y * 100.0).round() as i64,
+                        (cam_zoom * 1000.0).round() as i64,
+                        canvas.width(),
+                        canvas.height(),
+                        dark,
+                    );
+                    if scene_cache_sig.get_value().as_ref() != Some(&want_sig) {
+                        pan_cache_canvas.update_value(|cache| {
+                            snapshot_canvas_to_cache(&canvas, cache);
+                        });
+                        scene_cache_sig.set_value(Some(want_sig));
                     }
-                });
+                    pan_cache_origin.set_value(Some((cam_x, cam_y)));
+                    *drag_rc.borrow_mut() = DragAction::Pan {
+                        start_sx: sx,
+                        start_sy: sy,
+                        orig_cx: cam_x,
+                        orig_cy: cam_y,
+                        is_right_button: false,
+                        moved: true,
+                    };
+                }
             }
 
             let action = drag_rc.borrow().clone();

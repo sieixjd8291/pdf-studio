@@ -441,7 +441,7 @@ pub fn render_page_to_canvas(
     let _ = js_sys::Reflect::set(
         ctx.as_ref(),
         &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("high"),
+        &wasm_bindgen::JsValue::from_str("medium"),
     );
 
     // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
@@ -1955,16 +1955,21 @@ fn draw_element(
                 el.style.fill_color.as_str()
             };
 
-            // Subtle Excalidraw-style drop shadow + dog-ear folded corner
+            // Fast offset drop shadow (avoids expensive Canvas2D shadowBlur GPU/CPU stalls)
             ctx.save();
-            ctx.set_shadow_color(if is_dark {
-                "rgba(0, 0, 0, 0.45)"
+            ctx.set_fill_style_str(if is_dark {
+                "rgba(0, 0, 0, 0.36)"
             } else {
-                "rgba(15, 23, 42, 0.16)"
+                "rgba(15, 23, 42, 0.11)"
             });
-            ctx.set_shadow_blur(12.0);
-            ctx.set_shadow_offset_x(0.0);
-            ctx.set_shadow_offset_y(4.0);
+            ctx.begin_path();
+            ctx.move_to(x1 + 2.0, y1 + 4.0);
+            ctx.line_to(x2 + 2.0, y1 + 4.0);
+            ctx.line_to(x2 + 2.0, y2 - fold + 4.0);
+            ctx.line_to(x2 - fold + 2.0, y2 + 4.0);
+            ctx.line_to(x1 + 2.0, y2 + 4.0);
+            ctx.close_path();
+            ctx.fill();
 
             ctx.begin_path();
             ctx.move_to(x1, y1);
