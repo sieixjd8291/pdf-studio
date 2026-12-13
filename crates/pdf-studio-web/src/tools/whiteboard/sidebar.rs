@@ -1,89 +1,163 @@
-//! Whiteboard explorer: folders contain notebooks, notebooks contain pages.
+//! Whiteboard explorer: folders -> notebooks -> pages, Recycle Bin, Quick Notes,
+//! 10-second delete Undo banner, and unified ZIP / JSON / Excalidraw import & export.
+use super::export::{
+    export_folder_to_zip_bytes, export_notebook_to_json, export_notebook_to_zip_bytes,
+    export_workspace_to_zip_bytes, import_whiteboard_json, import_workspace_from_zip_bytes,
+    merge_imported_workspace, trigger_download_bytes,
+};
 use crate::components::auth_modal::AuthMode;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::use_auth;
 use leptos::prelude::*;
-use pdf_studio_core::whiteboard::{NotebookFolder, NotebookWorkspace, WhiteboardNotebook, WhiteboardPage};
+use pdf_studio_core::whiteboard::{
+    export_page_to_excalidraw_json, DeletedPageRecord, NotebookFolder, NotebookWorkspace,
+    QuickNoteRecord, WhiteboardNotebook, WhiteboardPage,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind { Folder, Book, Page }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Explorer,
+    Notes,
+    Bin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Folder,
+    Book,
+    Page,
+}
 
 struct Row {
     kind: Kind,
     id: String,
     name: String,
-    parent: Option<String>,
     depth: usize,
     collapsed: bool,
     count: usize,
 }
 
-fn visible_rows(nb: &NotebookWorkspace, query: &str, drafts_only: bool) -> Vec<Row> {
-    if drafts_only {
-        let mut drafts: Vec<_> = nb
-            .pages
-            .iter()
-            .filter(|p| p.is_draft)
-            .filter(|p| query.is_empty() || p.name.to_lowercase().contains(query))
-            .collect();
-        drafts.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.name.cmp(&b.name)));
-        return drafts
-            .into_iter()
-            .map(|p| Row {
-                kind: Kind::Page,
-                id: p.id.clone(),
-                name: p.name.clone(),
-                parent: p.notebook_id.clone(),
-                depth: 0,
-                collapsed: false,
-                count: p.elements.len(),
-            })
-            .collect();
+#[derive(Clone)]
+enum UndoPayload {
+    Page {
+        record: DeletedPageRecord,
+        prev_active_page_id: Option<String>,
+    },
+    Notebook {
+        book: WhiteboardNotebook,
+        records: Vec<DeletedPageRecord>,
+        prev_active_page_id: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+struct UndoBannerState {
+    token: u64,
+    label: String,
+    payload: UndoPayload,
+}
+
+fn is_dark_theme() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .map(|el| {
+            el.get_attribute("data-theme").as_deref() == Some("dark")
+                || el.class_list().contains("dark")
+        })
+        .unwrap_or(false)
+}
+
+fn safe_filename(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(64).collect()
     }
+}
+
+fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut folders: Vec<_> = nb.folders.iter().collect();
     folders.sort_by_key(|&f| (f.order, &f.name, &f.id));
     for folder in folders.into_iter().map(Some).chain([None]) {
         let parent = folder.map(|f| &f.id);
-        let matches_folder = query.is_empty() || folder.is_some_and(|f| f.name.to_lowercase().contains(query));
-        let mut books: Vec<_> = nb.notebooks.iter().filter(|b| b.folder_id.as_ref() == parent).collect();
+        let matches_folder =
+            query.is_empty() || folder.is_some_and(|f| f.name.to_lowercase().contains(query));
+        let mut books: Vec<_> = nb
+            .notebooks
+            .iter()
+            .filter(|b| b.folder_id.as_ref() == parent)
+            .collect();
         books.sort_by_key(|&b| (b.order, &b.name, &b.id));
         let mut children = Vec::new();
         let mut count = 0;
         for book in books {
             let matches_book = matches_folder || book.name.to_lowercase().contains(query);
-            let mut pages: Vec<_> = nb.pages.iter()
-                .filter(|p| !p.is_draft && p.notebook_id.as_ref() == Some(&book.id))
-                .filter(|p| matches_book || p.name.to_lowercase().contains(query)).collect();
-            if !matches_book && pages.is_empty() { continue; }
+            let mut pages: Vec<_> = nb
+                .pages
+                .iter()
+                .filter(|p| p.notebook_id.as_ref() == Some(&book.id))
+                .filter(|p| matches_book || p.name.to_lowercase().contains(query))
+                .collect();
+            if !matches_book && pages.is_empty() {
+                continue;
+            }
             count += 1;
             let depth = usize::from(folder.is_some());
             let collapsed = book.collapsed && query.is_empty();
             children.push(Row {
-                kind: Kind::Book, id: book.id.clone(), name: book.name.clone(),
-                parent: book.folder_id.clone(), depth, collapsed, count: pages.len(),
+                kind: Kind::Book,
+                id: book.id.clone(),
+                name: book.name.clone(),
+                depth,
+                collapsed,
+                count: pages.len(),
             });
             if !collapsed {
                 pages.sort_by_key(|&p| (p.order, &p.name));
                 children.extend(pages.into_iter().map(|p| Row {
-                    kind: Kind::Page, id: p.id.clone(), name: p.name.clone(),
-                    parent: p.notebook_id.clone(), depth: depth + 1, collapsed: false,
+                    kind: Kind::Page,
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    depth: depth + 1,
+                    collapsed: false,
                     count: p.elements.len(),
                 }));
             }
         }
         if let Some(f) = folder {
-            if !matches_folder && children.is_empty() { continue; }
+            if !matches_folder && children.is_empty() {
+                continue;
+            }
             let collapsed = f.collapsed && query.is_empty();
             rows.push(Row {
-                kind: Kind::Folder, id: f.id.clone(), name: f.name.clone(), parent: None,
-                depth: 0, collapsed, count,
+                kind: Kind::Folder,
+                id: f.id.clone(),
+                name: f.name.clone(),
+                depth: 0,
+                collapsed,
+                count,
             });
-            if collapsed { continue; }
+            if collapsed {
+                continue;
+            }
         }
         rows.extend(children);
     }
@@ -92,10 +166,8 @@ fn visible_rows(nb: &NotebookWorkspace, query: &str, drafts_only: bool) -> Vec<R
 
 enum Action {
     Add(Kind, Option<String>),
-    AddDraft,
     Open(Kind, String),
     Rename(Kind, String, String),
-    Move(Kind, String, String),
     DropMove {
         src_kind: Kind,
         src_id: String,
@@ -103,27 +175,49 @@ enum Action {
         dst_id: String,
         position: &'static str,
     },
-    DropToDrafts(String),
     Delete(Kind, String),
+    RestoreDeleted(String),
+    PermanentDelete(String),
+    EmptyBin,
+    AddQuickNote,
+    UpdateQuickNote {
+        id: String,
+        title: String,
+        body: String,
+    },
+    TogglePinQuickNote(String),
+    DeleteQuickNote(String),
 }
 
 fn expand_folder(nb: &mut NotebookWorkspace, parent: Option<&String>, ts: u64) {
-    if let Some(f) = nb.folders.iter_mut().find(|f| Some(&f.id) == parent && f.collapsed) {
+    if let Some(f) = nb
+        .folders
+        .iter_mut()
+        .find(|f| Some(&f.id) == parent && f.collapsed)
+    {
         f.collapsed = false;
         f.updated_at = ts;
     }
 }
 
 fn place_page(nb: &mut NotebookWorkspace, pid: String, target: String, ts: u64) {
-    let Some(book) = nb.notebooks.iter_mut().find(|b| b.id == target) else { return };
+    let Some(book) = nb.notebooks.iter_mut().find(|b| b.id == target) else {
+        return;
+    };
     let folder = book.folder_id.clone();
     if book.collapsed {
         book.collapsed = false;
         book.updated_at = ts;
     }
     expand_folder(nb, folder.as_ref(), ts);
-    let order = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&target))
-        .map(|p| p.order).max().unwrap_or(-1).saturating_add(1);
+    let order = nb
+        .pages
+        .iter()
+        .filter(|p| p.notebook_id.as_ref() == Some(&target))
+        .map(|p| p.order)
+        .max()
+        .unwrap_or(-1)
+        .saturating_add(1);
     if let Some(p) = nb.pages.iter_mut().find(|p| p.id == pid) {
         p.folder_id = folder;
         p.notebook_id = Some(target);
@@ -131,6 +225,88 @@ fn place_page(nb: &mut NotebookWorkspace, pid: String, target: String, ts: u64) 
         p.order = order;
         p.updated_at = ts;
     }
+}
+
+fn build_deleted_record(nb: &NotebookWorkspace, page: WhiteboardPage, ts: u64) -> DeletedPageRecord {
+    let orig_book = page
+        .notebook_id
+        .as_ref()
+        .and_then(|bid| nb.notebooks.iter().find(|b| &b.id == bid));
+    let orig_folder_id = orig_book
+        .and_then(|b| b.folder_id.clone())
+        .or_else(|| page.folder_id.clone());
+    let orig_folder_name = orig_folder_id
+        .as_ref()
+        .and_then(|fid| nb.folders.iter().find(|f| &f.id == fid))
+        .map(|f| f.name.clone());
+    DeletedPageRecord {
+        original_notebook_id: page.notebook_id.clone(),
+        original_notebook_name: orig_book.map(|b| b.name.clone()),
+        original_folder_id: orig_folder_id,
+        original_folder_name: orig_folder_name,
+        deleted_at: ts,
+        page,
+    }
+}
+
+fn restore_record_into_workspace(
+    nb: &mut NotebookWorkspace,
+    rec: DeletedPageRecord,
+    ts: u64,
+    tombstones: &HashMap<String, u64>,
+) {
+    let mut page = rec.page;
+    page.is_draft = false;
+    page.updated_at = ts;
+    if let Some(fid) = rec.original_folder_id.as_ref() {
+        if !nb.folders.iter().any(|f| &f.id == fid) {
+            if let Some(fname) = rec.original_folder_name.as_ref() {
+                let order = nb
+                    .folders
+                    .iter()
+                    .map(|f| f.order)
+                    .max()
+                    .unwrap_or(-1)
+                    .saturating_add(1);
+                nb.folders
+                    .push(NotebookFolder::new(fid.clone(), fname.clone(), None, order, ts));
+            }
+        }
+    }
+    if let Some(bid) = rec.original_notebook_id.as_ref() {
+        if !nb.notebooks.iter().any(|b| &b.id == bid) {
+            let folder_id = rec
+                .original_folder_id
+                .as_ref()
+                .filter(|fid| nb.folders.iter().any(|f| &f.id == *fid))
+                .cloned();
+            let order = nb
+                .notebooks
+                .iter()
+                .map(|b| b.order)
+                .max()
+                .unwrap_or(-1)
+                .saturating_add(1);
+            nb.notebooks.push(WhiteboardNotebook {
+                id: bid.clone(),
+                name: rec
+                    .original_notebook_name
+                    .unwrap_or_else(|| "Notes".to_string()),
+                folder_id,
+                order,
+                collapsed: false,
+                updated_at: ts,
+            });
+        }
+        page.notebook_id = Some(bid.clone());
+    }
+    let restored_id = page.id.clone();
+    nb.deleted_pages.retain(|d| d.page.id != restored_id);
+    if !nb.pages.iter().any(|p| p.id == restored_id) {
+        nb.pages.push(page);
+    }
+    nb.active_page_id = Some(restored_id);
+    nb.normalize_hierarchy(tombstones);
 }
 
 #[component]
@@ -145,60 +321,183 @@ pub fn NotebookSidebar(
     on_open_auth: Callback<AuthMode>,
 ) -> impl IntoView {
     let auth = use_auth();
+    let active_tab = RwSignal::new(SidebarTab::Explorer);
     let search = RwSignal::new(String::new());
-    let show_drafts = RwSignal::new(false);
     let editing = RwSignal::new(None::<String>);
     let draft = RwSignal::new(String::new());
     let drag_item = RwSignal::new(None::<(Kind, String)>);
     let drop_target = RwSignal::new(None::<(Kind, String, &'static str)>);
-    let drafts_drop_hover = RwSignal::new(false);
+    let io_menu_open = RwSignal::new(false);
+    let status_note = RwSignal::new(None::<String>);
+    let import_input_ref = NodeRef::<leptos::html::Input>::new();
+
+    // 10-second Undo delete banner state
+    let undo_banner = RwSignal::new(None::<UndoBannerState>);
+    let undo_seq = StoredValue::new(0u64);
+
+    let show_undo_banner = move |label: String, payload: UndoPayload| {
+        let mut token = 0u64;
+        undo_seq.update_value(|seq| {
+            *seq = seq.saturating_add(1);
+            token = *seq;
+        });
+        undo_banner.set(Some(UndoBannerState {
+            token,
+            label,
+            payload,
+        }));
+        if let Some(win) = web_sys::window() {
+            let cb = Closure::once_into_js(move || {
+                let _ = undo_banner.try_update(|slot| {
+                    if slot.as_ref().is_some_and(|s| s.token == token) {
+                        *slot = None;
+                    }
+                });
+            });
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                10_000,
+            );
+        }
+    };
+
+    let show_status = move |msg: String| {
+        status_note.set(Some(msg.clone()));
+        if let Some(win) = web_sys::window() {
+            let expected = msg;
+            let cb = Closure::once_into_js(move || {
+                let _ = status_note.try_update(|slot| {
+                    if slot.as_deref() == Some(expected.as_str()) {
+                        *slot = None;
+                    }
+                });
+            });
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                3_200,
+            );
+        }
+    };
+
     let start_rename = move |id: String, name: String| {
         draft.set(name);
         editing.set(Some(id));
     };
+
+    let persist_for_undo = Arc::clone(&persist_notebook);
+    let on_undo_delete = move |_| {
+        let Some(state) = undo_banner.get_untracked() else {
+            return;
+        };
+        undo_banner.set(None);
+        let ts = now_ms();
+        notebook.update(|nb| {
+            match state.payload {
+                UndoPayload::Page {
+                    record,
+                    prev_active_page_id,
+                } => {
+                    let restored_id = record.page.id.clone();
+                    page_tombstones.with_value(|t| {
+                        restore_record_into_workspace(nb, record, ts, t);
+                    });
+                    if let Some(prev) = prev_active_page_id {
+                        if nb.pages.iter().any(|p| p.id == prev) {
+                            nb.active_page_id = Some(prev);
+                        } else {
+                            nb.active_page_id = Some(restored_id);
+                        }
+                    }
+                }
+                UndoPayload::Notebook {
+                    mut book,
+                    records,
+                    prev_active_page_id,
+                } => {
+                    book.updated_at = ts;
+                    if !nb.notebooks.iter().any(|b| b.id == book.id) {
+                        nb.notebooks.push(book);
+                    }
+                    page_tombstones.with_value(|t| {
+                        for rec in records {
+                            restore_record_into_workspace(nb, rec, ts, t);
+                        }
+                    });
+                    if let Some(prev) = prev_active_page_id {
+                        if nb.pages.iter().any(|p| p.id == prev) {
+                            nb.active_page_id = Some(prev);
+                        }
+                    }
+                }
+            }
+            nb.updated_at = ts;
+        });
+        selected_ids.set(HashSet::new());
+        notebook.with_untracked(|nb| persist_for_undo(nb));
+    };
+
+    let persist_for_dispatch = Arc::clone(&persist_notebook);
     let dispatch = Callback::new(move |action: Action| {
         let ts = now_ms();
+        let mut pending_undo: Option<(String, UndoPayload)> = None;
         notebook.update(|nb| {
             let previous = nb.active_page_id.clone();
             match action {
                 Action::Add(kind, parent) => {
                     search.set(String::new());
+                    active_tab.set(SidebarTab::Explorer);
                     if kind == Kind::Folder {
                         let id = next_uid("fld");
                         let name = format!("Folder {}", nb.folders.len() + 1);
-                        let order = nb.folders.iter().map(|f| f.order).max().unwrap_or(-1).saturating_add(1);
-                        nb.folders.push(NotebookFolder::new(id.clone(), name.clone(), None, order, ts));
+                        let order = nb
+                            .folders
+                            .iter()
+                            .map(|f| f.order)
+                            .max()
+                            .unwrap_or(-1)
+                            .saturating_add(1);
+                        nb.folders
+                            .push(NotebookFolder::new(id.clone(), name.clone(), None, order, ts));
                         start_rename(id, name);
                     } else {
                         let target = if kind == Kind::Book {
                             let id = next_uid("book");
                             let name = format!("Notebook {}", nb.notebooks.len() + 1);
-                            let order = nb.notebooks.iter().filter(|b| b.folder_id == parent)
-                                .map(|b| b.order).max().unwrap_or(-1).saturating_add(1);
+                            let order = nb
+                                .notebooks
+                                .iter()
+                                .filter(|b| b.folder_id == parent)
+                                .map(|b| b.order)
+                                .max()
+                                .unwrap_or(-1)
+                                .saturating_add(1);
                             nb.notebooks.push(WhiteboardNotebook {
-                                id: id.clone(), name: name.clone(), folder_id: parent,
-                                order, collapsed: false, updated_at: ts,
+                                id: id.clone(),
+                                name: name.clone(),
+                                folder_id: parent,
+                                order,
+                                collapsed: false,
+                                updated_at: ts,
                             });
                             start_rename(id.clone(), name);
                             id
-                        } else if let Some(id) = parent { id } else { return };
+                        } else if let Some(id) = parent {
+                            id
+                        } else {
+                            return;
+                        };
                         let id = next_uid("page");
-                        let num = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&target)).count() + 1;
-                        nb.pages.push(WhiteboardPage::new(id.clone(), format!("Page {num}"), ts));
+                        let num = nb
+                            .pages
+                            .iter()
+                            .filter(|p| p.notebook_id.as_ref() == Some(&target))
+                            .count()
+                            + 1;
+                        nb.pages
+                            .push(WhiteboardPage::new(id.clone(), format!("Page {num}"), ts));
                         nb.active_page_id = Some(id.clone());
                         place_page(nb, id, target, ts);
                     }
-                }
-                Action::AddDraft => {
-                    search.set(String::new());
-                    show_drafts.set(true);
-                    let id = next_uid("draft");
-                    let num = nb.pages.iter().filter(|p| p.is_draft).count() + 1;
-                    let mut page = WhiteboardPage::new(id.clone(), format!("Draft {num}"), ts);
-                    page.is_draft = true;
-                    page.notebook_id = None;
-                    nb.pages.push(page);
-                    nb.active_page_id = Some(id);
                 }
                 Action::Open(Kind::Page, id) => nb.active_page_id = Some(id),
                 Action::Open(Kind::Folder, id) => {
@@ -215,36 +514,26 @@ pub fn NotebookSidebar(
                 }
                 Action::Rename(kind, id, name) => {
                     let fields = match kind {
-                        Kind::Folder => nb.folders.iter_mut().find(|f| f.id == id).map(|f| (&mut f.name, &mut f.updated_at)),
-                        Kind::Book => nb.notebooks.iter_mut().find(|b| b.id == id).map(|b| (&mut b.name, &mut b.updated_at)),
-                        Kind::Page => nb.pages.iter_mut().find(|p| p.id == id).map(|p| (&mut p.name, &mut p.updated_at)),
+                        Kind::Folder => nb
+                            .folders
+                            .iter_mut()
+                            .find(|f| f.id == id)
+                            .map(|f| (&mut f.name, &mut f.updated_at)),
+                        Kind::Book => nb
+                            .notebooks
+                            .iter_mut()
+                            .find(|b| b.id == id)
+                            .map(|b| (&mut b.name, &mut b.updated_at)),
+                        Kind::Page => nb
+                            .pages
+                            .iter_mut()
+                            .find(|p| p.id == id)
+                            .map(|p| (&mut p.name, &mut p.updated_at)),
                     };
                     if let Some((label, modified)) = fields {
                         *label = name;
                         *modified = ts;
                     }
-                }
-                Action::Move(Kind::Page, id, target) => place_page(nb, id, target, ts),
-                Action::Move(Kind::Book, id, target) => {
-                    let parent = (!target.is_empty()).then_some(target);
-                    expand_folder(nb, parent.as_ref(), ts);
-                    if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == id) {
-                        b.folder_id = parent.clone();
-                        b.updated_at = ts;
-                        for p in nb.pages.iter_mut().filter(|p| p.notebook_id.as_ref() == Some(&id)) {
-                            p.folder_id.clone_from(&parent);
-                        }
-                    }
-                }
-                Action::Move(Kind::Folder, ..) => return,
-                Action::DropToDrafts(pid) => {
-                    if let Some(p) = nb.pages.iter_mut().find(|p| p.id == pid) {
-                        p.is_draft = true;
-                        p.notebook_id = None;
-                        p.folder_id = None;
-                        p.updated_at = ts;
-                    }
-                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
                 }
                 Action::DropMove {
                     src_kind,
@@ -261,11 +550,11 @@ pub fn NotebookSidebar(
                             place_page(nb, src_id, dst_id, ts);
                         }
                         (Kind::Page, Kind::Page) => {
-                            let Some((target_book, target_folder, target_draft)) = nb
+                            let Some((target_book, target_folder)) = nb
                                 .pages
                                 .iter()
                                 .find(|p| p.id == dst_id)
-                                .map(|p| (p.notebook_id.clone(), p.folder_id.clone(), p.is_draft))
+                                .map(|p| (p.notebook_id.clone(), p.folder_id.clone()))
                             else {
                                 return;
                             };
@@ -278,30 +567,19 @@ pub fn NotebookSidebar(
                             if let Some(p) = nb.pages.iter_mut().find(|p| p.id == src_id) {
                                 p.notebook_id = target_book.clone();
                                 p.folder_id = target_folder;
-                                p.is_draft = target_draft;
+                                p.is_draft = false;
                                 p.updated_at = ts;
                             }
-                            let mut siblings: Vec<String> = nb
-                                .pages
-                                .iter()
-                                .filter(|p| {
-                                    p.is_draft == target_draft
-                                        && p.notebook_id == target_book
-                                        && p.id != src_id
-                                })
-                                .map(|p| (p.order, p.name.clone(), p.id.clone()))
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .map(|x| x)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .map(|(_, _, id)| id)
-                                .collect();
-                            // Sort siblings by current order then name before inserting
                             let order_map: HashMap<String, (i64, String)> = nb
                                 .pages
                                 .iter()
                                 .map(|p| (p.id.clone(), (p.order, p.name.clone())))
+                                .collect();
+                            let mut siblings: Vec<String> = nb
+                                .pages
+                                .iter()
+                                .filter(|p| p.notebook_id == target_book && p.id != src_id)
+                                .map(|p| p.id.clone())
                                 .collect();
                             siblings.sort_by(|a, b| order_map.get(a).cmp(&order_map.get(b)));
                             let insert_at = siblings
@@ -391,139 +669,467 @@ pub fn NotebookSidebar(
                     }
                     page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
                 }
-                Action::Delete(kind, id) => {
-                    match kind {
-                        Kind::Folder => {
-                            nb.folders.retain(|f| f.id != id);
-                            for f in nb.folders.iter_mut().filter(|f| f.parent_id.as_ref() == Some(&id)) {
-                                f.parent_id = None;
-                                f.updated_at = ts;
-                            }
-                            for b in nb.notebooks.iter_mut().filter(|b| b.folder_id.as_ref() == Some(&id)) {
-                                b.folder_id = None;
-                                b.updated_at = ts;
-                            }
-                        }
-                        Kind::Book => {
-                            nb.notebooks.retain(|b| b.id != id);
-                            for p in nb.pages.iter_mut().filter(|p| p.notebook_id.as_ref() == Some(&id)) {
-                                p.notebook_id = None;
-                                p.updated_at = ts;
-                            }
-                        }
-                        Kind::Page => {
-                            nb.pages.retain(|p| p.id != id);
-                            if nb.active_page_id.as_ref() == Some(&id) {
-                                nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
-                            }
-                        }
+                Action::Delete(Kind::Folder, id) => {
+                    nb.folders.retain(|f| f.id != id);
+                    for f in nb
+                        .folders
+                        .iter_mut()
+                        .filter(|f| f.parent_id.as_ref() == Some(&id))
+                    {
+                        f.parent_id = None;
+                        f.updated_at = ts;
+                    }
+                    for b in nb
+                        .notebooks
+                        .iter_mut()
+                        .filter(|b| b.folder_id.as_ref() == Some(&id))
+                    {
+                        b.folder_id = None;
+                        b.updated_at = ts;
                     }
                     page_tombstones.update_value(|t| {
                         t.insert(id, ts);
                         nb.normalize_hierarchy(t);
                     });
                 }
+                Action::Delete(Kind::Book, id) => {
+                    let Some(book) = nb.notebooks.iter().find(|b| b.id == id).cloned() else {
+                        return;
+                    };
+                    let book_pages: Vec<WhiteboardPage> = nb
+                        .pages
+                        .iter()
+                        .filter(|p| p.notebook_id.as_ref() == Some(&id))
+                        .cloned()
+                        .collect();
+                    let records: Vec<DeletedPageRecord> = book_pages
+                        .into_iter()
+                        .map(|p| build_deleted_record(nb, p, ts))
+                        .collect();
+                    nb.pages.retain(|p| p.notebook_id.as_ref() != Some(&id));
+                    nb.notebooks.retain(|b| b.id != id);
+                    for rec in &records {
+                        nb.deleted_pages.retain(|d| d.page.id != rec.page.id);
+                        nb.deleted_pages.insert(0, rec.clone());
+                    }
+                    if nb
+                        .active_page_id
+                        .as_deref()
+                        .is_some_and(|aid| !nb.pages.iter().any(|p| p.id == aid))
+                    {
+                        nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
+                    }
+                    let count = records.len();
+                    let label = if count == 0 {
+                        format!("Deleted \"{}\"", book.name)
+                    } else if count == 1 {
+                        format!("Moved \"{}\" (1 page) to Bin", book.name)
+                    } else {
+                        format!("Moved \"{}\" ({count} pages) to Bin", book.name)
+                    };
+                    pending_undo = Some((
+                        label,
+                        UndoPayload::Notebook {
+                            book,
+                            records,
+                            prev_active_page_id: previous.clone(),
+                        },
+                    ));
+                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
+                }
+                Action::Delete(Kind::Page, id) => {
+                    let Some(pos) = nb.pages.iter().position(|p| p.id == id) else {
+                        return;
+                    };
+                    let page = nb.pages.remove(pos);
+                    let page_name = page.name.clone();
+                    let record = build_deleted_record(nb, page, ts);
+                    nb.deleted_pages.retain(|d| d.page.id != id);
+                    nb.deleted_pages.insert(0, record.clone());
+                    if nb.active_page_id.as_ref() == Some(&id) {
+                        nb.active_page_id = nb.pages.first().map(|p| p.id.clone());
+                    }
+                    pending_undo = Some((
+                        format!("Moved \"{page_name}\" to Bin"),
+                        UndoPayload::Page {
+                            record,
+                            prev_active_page_id: previous.clone(),
+                        },
+                    ));
+                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
+                }
+                Action::RestoreDeleted(page_id) => {
+                    let Some(pos) = nb
+                        .deleted_pages
+                        .iter()
+                        .position(|d| d.page.id == page_id)
+                    else {
+                        return;
+                    };
+                    let rec = nb.deleted_pages.remove(pos);
+                    page_tombstones.with_value(|t| {
+                        restore_record_into_workspace(nb, rec, ts, t);
+                    });
+                }
+                Action::PermanentDelete(page_id) => {
+                    nb.deleted_pages.retain(|d| d.page.id != page_id);
+                    page_tombstones.update_value(|t| {
+                        t.insert(page_id, ts);
+                    });
+                }
+                Action::EmptyBin => {
+                    let ids: Vec<String> = nb
+                        .deleted_pages
+                        .drain(..)
+                        .map(|d| d.page.id)
+                        .collect();
+                    page_tombstones.update_value(|t| {
+                        for id in ids {
+                            t.insert(id, ts);
+                        }
+                    });
+                }
+                Action::AddQuickNote => {
+                    let id = next_uid("qnote");
+                    nb.quick_notes.insert(
+                        0,
+                        QuickNoteRecord {
+                            id,
+                            title: String::new(),
+                            body: String::new(),
+                            pinned: false,
+                            created_at: ts,
+                            updated_at: ts,
+                        },
+                    );
+                }
+                Action::UpdateQuickNote { id, title, body } => {
+                    if let Some(n) = nb.quick_notes.iter_mut().find(|n| n.id == id) {
+                        n.title = title;
+                        n.body = body;
+                        n.updated_at = ts;
+                    }
+                }
+                Action::TogglePinQuickNote(id) => {
+                    if let Some(n) = nb.quick_notes.iter_mut().find(|n| n.id == id) {
+                        n.pinned = !n.pinned;
+                        n.updated_at = ts;
+                    }
+                    nb.quick_notes.sort_by(|a, b| {
+                        b.pinned
+                            .cmp(&a.pinned)
+                            .then(b.updated_at.cmp(&a.updated_at))
+                    });
+                }
+                Action::DeleteQuickNote(id) => {
+                    nb.quick_notes.retain(|n| n.id != id);
+                    page_tombstones.update_value(|t| {
+                        t.insert(id, ts);
+                    });
+                }
             }
-            if previous != nb.active_page_id { selected_ids.set(HashSet::new()); }
+            if previous != nb.active_page_id {
+                selected_ids.set(HashSet::new());
+            }
             nb.updated_at = ts;
         });
-        notebook.with_untracked(|nb| persist_notebook(nb));
+        if let Some((label, payload)) = pending_undo {
+            show_undo_banner(label, payload);
+        }
+        notebook.with_untracked(|nb| persist_for_dispatch(nb));
     });
+
+    let persist_for_import = Arc::clone(&persist_notebook);
+    let on_import_file = move |ev: web_sys::Event| {
+        let Some(input) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+        else {
+            return;
+        };
+        let Some(files) = input.files() else { return };
+        let Some(file) = files.get(0) else { return };
+        input.set_value("");
+        let filename = file.name();
+        let lower = filename.to_lowercase();
+        let persist_inner = Arc::clone(&persist_for_import);
+        wasm_bindgen_futures::spawn_local(async move {
+            let ts = now_ms();
+            let parsed = if lower.ends_with(".zip") {
+                match JsFuture::from(file.array_buffer()).await {
+                    Ok(buf) => {
+                        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                        page_tombstones
+                            .with_value(|t| import_workspace_from_zip_bytes(&bytes, ts, t))
+                    }
+                    Err(_) => Err("Failed to read ZIP file".to_string()),
+                }
+            } else {
+                match JsFuture::from(file.text()).await {
+                    Ok(val) => {
+                        let raw = val.as_string().unwrap_or_default();
+                        page_tombstones.with_value(|t| import_whiteboard_json(&raw, ts, t))
+                    }
+                    Err(_) => Err("Failed to read JSON file".to_string()),
+                }
+            };
+            match parsed {
+                Ok(incoming) => {
+                    let mut imported_pages = 0usize;
+                    notebook.update(|nb| {
+                        page_tombstones.with_value(|t| {
+                            imported_pages = merge_imported_workspace(nb, incoming, ts, t);
+                        });
+                    });
+                    selected_ids.set(HashSet::new());
+                    active_tab.set(SidebarTab::Explorer);
+                    notebook.with_untracked(|nb| persist_inner(nb));
+                    show_status(format!(
+                        "Imported {imported_pages} page{} from {filename}",
+                        if imported_pages == 1 { "" } else { "s" }
+                    ));
+                }
+                Err(err) => {
+                    show_status(format!("Import error: {err}"));
+                }
+            }
+        });
+    };
 
     view! {
         <aside class="wb-sidebar" aria-label="Notebook Explorer">
+            <input
+                type="file"
+                accept=".zip,.json,.excalidraw,application/zip,application/json"
+                class="wb-hidden-input"
+                node_ref=import_input_ref
+                on:change=on_import_file
+            />
+
             <div class="wb-sidebar-head">
-                <div class="wb-sidebar-title"><Icon kind=IconKind::BookOpen size=15 /><span>"Notebooks"</span></div>
+                <div class="wb-sidebar-title">
+                    <Icon kind=IconKind::BookOpen size=14 />
+                    <span>"Notebooks"</span>
+                </div>
                 <div class="wb-sidebar-actions">
-                    <button type="button" class="wb-icon-btn" title="New quick draft" aria-label="New quick draft"
-                        on:click=move |_| dispatch.run(Action::AddDraft)><Icon kind=IconKind::StickyNote size=14 /></button>
-                    <button type="button" class="wb-icon-btn" title="New notebook" aria-label="New notebook"
-                        on:click=move |_| dispatch.run(Action::Add(Kind::Book, None))><Icon kind=IconKind::Plus size=14 /></button>
-                    <button type="button" class="wb-icon-btn" title="New folder" aria-label="New folder"
-                        on:click=move |_| dispatch.run(Action::Add(Kind::Folder, None))><Icon kind=IconKind::FolderPlus size=14 /></button>
-                    <button type="button" class="wb-icon-btn" title="Export workspace as ZIP" aria-label="Export workspace as ZIP"
+                    <button
+                        type="button"
+                        class="wb-icon-btn"
+                        title="New notebook"
+                        aria-label="New notebook"
                         on:click=move |_| {
-                            let is_dark = web_sys::window()
-                                .and_then(|w| w.document())
-                                .and_then(|d| d.document_element())
-                                .map(|el| {
-                                    el.get_attribute("data-theme").as_deref() == Some("dark")
-                                        || el.class_list().contains("dark")
-                                })
-                                .unwrap_or(false);
-                            notebook.with_untracked(|nb| {
-                                if let Ok(bytes) = super::export::export_workspace_to_zip_bytes(nb, is_dark) {
-                                    super::export::trigger_download_bytes(
-                                        &bytes,
-                                        "application/zip",
-                                        "whiteboard-workspace.zip",
-                                    );
-                                }
-                            });
-                        }><Icon kind=IconKind::FolderArchive size=14 /></button>
-                    <button type="button" class="wb-icon-btn" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar"
-                        on:click=move |_| sidebar_open.set(false)><Icon kind=IconKind::PanelLeft size=14 /></button>
+                            io_menu_open.set(false);
+                            dispatch.run(Action::Add(Kind::Book, None));
+                        }
+                    >
+                        <Icon kind=IconKind::Plus size=14 />
+                    </button>
+                    <button
+                        type="button"
+                        class="wb-icon-btn"
+                        title="New folder"
+                        aria-label="New folder"
+                        on:click=move |_| {
+                            io_menu_open.set(false);
+                            dispatch.run(Action::Add(Kind::Folder, None));
+                        }
+                    >
+                        <Icon kind=IconKind::FolderPlus size=14 />
+                    </button>
+                    <div class="wb-sidebar-io-wrap">
+                        <button
+                            type="button"
+                            class=move || if io_menu_open.get() { "wb-icon-btn active" } else { "wb-icon-btn" }
+                            title="Import & Export (ZIP, JSON, Excalidraw)"
+                            aria-label="Import and export"
+                            aria-expanded=move || io_menu_open.get().to_string()
+                            on:click=move |_| io_menu_open.update(|v| *v = !*v)
+                        >
+                            <Icon kind=IconKind::FolderArchive size=14 />
+                        </button>
+                        {move || io_menu_open.get().then(|| view! {
+                            <div class="wb-menu wb-sidebar-io-menu" role="menu" aria-label="Import and export">
+                                <div class="wb-menu-section-label">"Import"</div>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        io_menu_open.set(false);
+                                        if let Some(inp) = import_input_ref.get_untracked() {
+                                            inp.click();
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::Upload size=13 />
+                                    <span>"Import ZIP / JSON / .excalidraw"</span>
+                                </button>
+                                <div class="wb-menu-sep" />
+                                <div class="wb-menu-section-label">"Export Workspace"</div>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        io_menu_open.set(false);
+                                        let dark = is_dark_theme();
+                                        notebook.with_untracked(|nb| {
+                                            match export_workspace_to_zip_bytes(nb, dark) {
+                                                Ok(bytes) => {
+                                                    trigger_download_bytes(
+                                                        &bytes,
+                                                        "application/zip",
+                                                        "whiteboard-workspace.zip",
+                                                    );
+                                                    show_status("Exported workspace ZIP.".to_string());
+                                                }
+                                                Err(e) => show_status(format!("Export error: {e}")),
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon kind=IconKind::FolderArchive size=13 />
+                                    <span>"Export Workspace (.zip)"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        io_menu_open.set(false);
+                                        notebook.with_untracked(|nb| {
+                                            if let Ok(json) = serde_json::to_string_pretty(nb) {
+                                                trigger_download_bytes(
+                                                    json.as_bytes(),
+                                                    "application/json",
+                                                    "whiteboard-workspace.json",
+                                                );
+                                                show_status("Exported workspace JSON.".to_string());
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon kind=IconKind::Save size=13 />
+                                    <span>"Export Workspace (.json)"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        io_menu_open.set(false);
+                                        notebook.with_untracked(|nb| {
+                                            if let Some(page) = nb.active_page() {
+                                                let json = export_page_to_excalidraw_json(page);
+                                                let fname = format!(
+                                                    "{}.excalidraw",
+                                                    safe_filename(&page.name, "page")
+                                                );
+                                                trigger_download_bytes(
+                                                    json.as_bytes(),
+                                                    "application/json",
+                                                    &fname,
+                                                );
+                                                show_status(format!("Exported {fname}"));
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon kind=IconKind::FileJson size=13 />
+                                    <span>"Export Active Page (.excalidraw)"</span>
+                                </button>
+                            </div>
+                        })}
+                    </div>
+                    <button
+                        type="button"
+                        class="wb-icon-btn"
+                        title="Collapse sidebar (Ctrl+B)"
+                        aria-label="Collapse sidebar"
+                        on:click=move |_| sidebar_open.set(false)
+                    >
+                        <Icon kind=IconKind::PanelLeft size=14 />
+                    </button>
                 </div>
             </div>
-            <div class="wb-sidebar-tabs" role="tablist" aria-label="Explorer view">
+
+            <div class="wb-sidebar-tabs" role="tablist" aria-label="Explorer sections">
                 <button
                     type="button"
                     role="tab"
-                    class=move || if !show_drafts.get() { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
-                    aria-selected=move || (!show_drafts.get()).to_string()
-                    on:click=move |_| show_drafts.set(false)
+                    class=move || if active_tab.get() == SidebarTab::Explorer { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
+                    aria-selected=move || (active_tab.get() == SidebarTab::Explorer).to_string()
+                    on:click=move |_| active_tab.set(SidebarTab::Explorer)
                 >
                     <Icon kind=IconKind::BookOpen size=12 />
-                    <span>"Notebooks"</span>
+                    <span>"Files"</span>
                 </button>
                 <button
                     type="button"
                     role="tab"
-                    class=move || if show_drafts.get() { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
-                    aria-selected=move || show_drafts.get().to_string()
-                    style:box-shadow=move || if drafts_drop_hover.get() { "inset 0 0 0 1.5px var(--accent, #6366f1)" } else { "none" }
-                    on:click=move |_| show_drafts.set(true)
-                    on:dragover=move |ev: web_sys::DragEvent| {
-                        if matches!(drag_item.get_untracked(), Some((Kind::Page, _))) {
-                            ev.prevent_default();
-                            drafts_drop_hover.set(true);
-                        }
-                    }
-                    on:dragleave=move |_| drafts_drop_hover.set(false)
-                    on:drop=move |ev: web_sys::DragEvent| {
-                        ev.prevent_default();
-                        drafts_drop_hover.set(false);
-                        if let Some((Kind::Page, pid)) = drag_item.get_untracked() {
-                            drag_item.set(None);
-                            drop_target.set(None);
-                            dispatch.run(Action::DropToDrafts(pid));
-                        }
-                    }
+                    class=move || if active_tab.get() == SidebarTab::Notes { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
+                    aria-selected=move || (active_tab.get() == SidebarTab::Notes).to_string()
+                    on:click=move |_| active_tab.set(SidebarTab::Notes)
                 >
                     <Icon kind=IconKind::StickyNote size=12 />
-                    <span>"Quick Drafts"</span>
+                    <span>"Notes"</span>
                     {move || {
-                        let count = notebook.with(|nb| nb.pages.iter().filter(|p| p.is_draft).count());
+                        let count = notebook.with(|nb| nb.quick_notes.len());
+                        (count > 0).then(|| view! { <span class="wb-tree-count">{count}</span> })
+                    }}
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    class=move || if active_tab.get() == SidebarTab::Bin { "wb-sidebar-tab active" } else { "wb-sidebar-tab" }
+                    aria-selected=move || (active_tab.get() == SidebarTab::Bin).to_string()
+                    on:click=move |_| active_tab.set(SidebarTab::Bin)
+                >
+                    <Icon kind=IconKind::Trash2 size=12 />
+                    <span>"Bin"</span>
+                    {move || {
+                        let count = notebook.with(|nb| nb.deleted_pages.len());
                         (count > 0).then(|| view! { <span class="wb-tree-count">{count}</span> })
                     }}
                 </button>
             </div>
-            <div
-                class="wb-sidebar-search"
-                style="padding: 8px 10px; border-bottom: 1px solid var(--border);"
-            >
-                <div
-                    class="wb-search-wrap"
-                    style="display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-subtle, var(--surface-alt, transparent));"
-                >
-                    <span style="display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--text-muted); pointer-events: none;">
-                        <Icon kind=IconKind::Search size=13 />
+
+            {move || undo_banner.get().map(|banner| view! {
+                <div class="wb-undo-banner" role="status" aria-live="polite">
+                    <span class="wb-undo-banner-text">{banner.label}</span>
+                    <button
+                        type="button"
+                        class="wb-undo-banner-btn"
+                        on:click=on_undo_delete
+                    >
+                        <Icon kind=IconKind::Undo2 size=12 />
+                        <span>"Undo"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="wb-tree-mini-btn"
+                        title="Dismiss"
+                        aria-label="Dismiss undo notice"
+                        on:click=move |_| undo_banner.set(None)
+                    >
+                        <Icon kind=IconKind::X size=11 />
+                    </button>
+                </div>
+            })}
+
+            {move || status_note.get().map(|msg| view! {
+                <div class="wb-sidebar-status" role="status">{msg}</div>
+            })}
+
+            <div class="wb-sidebar-search">
+                <div class="wb-search-wrap">
+                    <span class="wb-search-icon">
+                        <Icon kind=IconKind::Search size=12 />
                     </span>
                     <input
                         type="text"
-                        placeholder="Search notebooks & pages..."
-                        aria-label="Search folders, notebooks and pages"
-                        style="flex: 1 1 auto; min-width: 0; width: 100%; height: 100%; border: none; outline: none; box-shadow: none; background: transparent; padding: 0; margin: 0; font-size: 12.5px; color: var(--text);"
+                        placeholder=move || match active_tab.get() {
+                            SidebarTab::Explorer => "Filter notebooks & pages...",
+                            SidebarTab::Notes => "Filter quick notes...",
+                            SidebarTab::Bin => "Filter deleted pages...",
+                        }
+                        aria-label="Filter items"
                         prop:value=move || search.get()
                         on:input=move |ev| search.set(event_target_value(&ev))
                     />
@@ -531,225 +1137,212 @@ pub fn NotebookSidebar(
                         <button
                             type="button"
                             class="wb-tree-mini-btn"
-                            title="Clear search"
-                            aria-label="Clear search"
-                            style="display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 18px; height: 18px; padding: 0; border-radius: 4px;"
+                            title="Clear filter"
+                            aria-label="Clear filter"
                             on:click=move |_| search.set(String::new())
                         >
-                            <Icon kind=IconKind::X size=12 />
+                            <Icon kind=IconKind::X size=11 />
                         </button>
                     })}
                 </div>
             </div>
+
             <div class="wb-tree">
-                {move || notebook.with(|nb| {
-                    let drafts_mode = show_drafts.get();
-                    let rows = visible_rows(nb, &search.get().trim().to_lowercase(), drafts_mode);
-                    if rows.is_empty() {
-                        if drafts_mode {
+                {move || match active_tab.get() {
+                    SidebarTab::Explorer => notebook.with(|nb| {
+                        let q = search.get().trim().to_lowercase();
+                        let rows = visible_rows(nb, &q);
+                        if rows.is_empty() {
                             return view! {
                                 <div class="wb-tree-empty">
-                                    <span>"No quick drafts yet."</span>
-                                    <button type="button" class="wb-draft-cta" on:click=move |_| dispatch.run(Action::AddDraft)>
-                                        <Icon kind=IconKind::Plus size=12 />
-                                        <span>"New Quick Draft"</span>
-                                    </button>
+                                    <span>{if q.is_empty() { "No notebooks yet." } else { "No matching items." }}</span>
+                                    {q.is_empty().then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="wb-sidebar-cta"
+                                            on:click=move |_| dispatch.run(Action::Add(Kind::Book, None))
+                                        >
+                                            <Icon kind=IconKind::Plus size=12 />
+                                            <span>"New Notebook"</span>
+                                        </button>
+                                    })}
                                 </div>
                             }.into_any();
                         }
-                        return view! { <div class="wb-tree-empty">"No matching items."</div> }.into_any();
-                    }
-                    rows.into_iter().map(|row| {
-                        let Row { kind, id, name, parent, depth, collapsed, count } = row;
-                        let active = kind == Kind::Page && nb.active_page_id.as_ref() == Some(&id);
-                        let renaming = editing.get().as_ref() == Some(&id);
-                        let icon = match kind {
-                            Kind::Folder if collapsed => IconKind::Folder,
-                            Kind::Folder => IconKind::FolderOpen,
-                            Kind::Book => IconKind::BookOpen,
-                            Kind::Page => IconKind::FileText,
-                        };
-                        let open = { let id = id.clone(); move |_| dispatch.run(Action::Open(kind, id.clone())) };
-                        let toggle = open.clone();
-                        let rename = {
-                            let id = id.clone();
-                            let name = name.clone();
-                            move |_| start_rename(id.clone(), name.clone())
-                        };
-                        let double_click = rename.clone();
-                        let commit = move || {
-                            let Some(key) = editing.get_untracked() else { return };
-                            editing.set(None);
-                            let value = draft.get_untracked().trim().to_owned();
-                            if !value.is_empty() { dispatch.run(Action::Rename(kind, key, value)); }
-                        };
-                        let add_id = id.clone();
-                        let move_id = id.clone();
-                        let drag_id = id.clone();
-                        let over_id = id.clone();
-                        let leave_id = id.clone();
-                        let drop_id = id.clone();
-                        let style_id = id.clone();
-                        let opacity_id = id.clone();
-                        let options: Vec<(String, String)> = match kind {
-                            Kind::Folder => Vec::new(),
-                            Kind::Book => std::iter::once((String::new(), "Root".to_owned()))
-                                .chain(nb.folders.iter().map(|f| (f.id.clone(), f.name.clone()))).collect(),
-                            Kind::Page => nb.notebooks.iter().map(|b| {
-                                let path = nb.folders.iter().find(|f| Some(&f.id) == b.folder_id.as_ref())
-                                    .map_or_else(|| b.name.clone(), |f| format!("{} / {}", f.name, b.name));
-                                (b.id.clone(), path)
-                            }).collect(),
-                        };
-                        let add_title = if kind == Kind::Folder { "New notebook" } else { "New page" };
-                        let move_title = if kind == Kind::Book { "Move to folder" } else { "Move to notebook" };
-                        let delete_title = match kind {
-                            Kind::Folder => "Delete folder and keep notebooks at root",
-                            Kind::Book => "Delete notebook and keep pages in Notes",
-                            Kind::Page => "Delete page",
-                        };
-                        let show_secondary_bar = active && !renaming && options.len() > 1;
-                        let is_draggable = kind != Kind::Folder && !renaming;
-                        let commit_save = commit;
-                        let commit_key = commit;
-                        view! {
-                            <div
-                                class=if active { "wb-tree-row active" } else { "wb-tree-row" }
-                                draggable=if is_draggable { "true" } else { "false" }
-                                style="display: flex; flex-direction: column; align-items: stretch; gap: 4px; height: auto; padding-top: 5px; padding-bottom: 5px;"
-                                style:padding-left=format!("{}px", 6 + depth * 12)
-                                style:cursor=if is_draggable { "grab" } else { "default" }
-                                style:opacity=move || {
-                                    if drag_item.get().as_ref().is_some_and(|(k, did)| *k == kind && *did == opacity_id) {
-                                        "0.45"
-                                    } else {
-                                        "1"
-                                    }
+                        rows.into_iter().map(|row| {
+                            let Row { kind, id, name, depth, collapsed, count } = row;
+                            let active = kind == Kind::Page && nb.active_page_id.as_ref() == Some(&id);
+                            let renaming = editing.get().as_ref() == Some(&id);
+                            let icon = match kind {
+                                Kind::Folder if collapsed => IconKind::Folder,
+                                Kind::Folder => IconKind::FolderOpen,
+                                Kind::Book => IconKind::BookOpen,
+                                Kind::Page => IconKind::FileText,
+                            };
+                            let open = { let id = id.clone(); move |_| dispatch.run(Action::Open(kind, id.clone())) };
+                            let toggle = open.clone();
+                            let rename = {
+                                let id = id.clone();
+                                let name = name.clone();
+                                move |_| start_rename(id.clone(), name.clone())
+                            };
+                            let double_click = rename.clone();
+                            let commit = move || {
+                                let Some(key) = editing.get_untracked() else { return };
+                                editing.set(None);
+                                let value = draft.get_untracked().trim().to_owned();
+                                if !value.is_empty() {
+                                    dispatch.run(Action::Rename(kind, key, value));
                                 }
-                                style:box-shadow=move || {
-                                    match drop_target.get() {
-                                        Some((dk, ref did, "before")) if dk == kind && *did == style_id => {
-                                            "inset 0 2px 0 0 var(--accent, #6366f1)"
-                                        }
-                                        Some((dk, ref did, "after")) if dk == kind && *did == style_id => {
-                                            "inset 0 -2px 0 0 var(--accent, #6366f1)"
-                                        }
-                                        Some((dk, ref did, "inside")) if dk == kind && *did == style_id => {
-                                            "inset 0 0 0 1.5px var(--accent, #6366f1)"
-                                        }
-                                        _ => "none",
-                                    }
-                                }
-                                on:dragstart=move |ev: web_sys::DragEvent| {
-                                    if !is_draggable {
-                                        return;
-                                    }
-                                    drag_item.set(Some((kind, drag_id.clone())));
-                                    if let Some(dt) = ev.data_transfer() {
-                                        let _ = dt.set_data("text/plain", &drag_id);
-                                        dt.set_effect_allowed("move");
-                                    }
-                                }
-                                on:dragend=move |_| {
-                                    drag_item.set(None);
-                                    drop_target.set(None);
-                                    drafts_drop_hover.set(false);
-                                }
-                                on:dragover=move |ev: web_sys::DragEvent| {
-                                    let Some((src_kind, src_id)) = drag_item.get_untracked() else {
-                                        return;
-                                    };
-                                    if src_id == over_id {
-                                        return;
-                                    }
-                                    let valid = matches!(
-                                        (src_kind, kind),
-                                        (Kind::Page, Kind::Page)
-                                            | (Kind::Page, Kind::Book)
-                                            | (Kind::Book, Kind::Book)
-                                            | (Kind::Book, Kind::Folder)
-                                    );
-                                    if !valid {
-                                        return;
-                                    }
-                                    ev.prevent_default();
-                                    let pos = if matches!(
-                                        (src_kind, kind),
-                                        (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
-                                    ) {
-                                        "inside"
-                                    } else if let Some(el) = ev
-                                        .current_target()
-                                        .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
-                                    {
-                                        let rect = el.get_bounding_client_rect();
-                                        if (ev.client_y() as f64) < rect.top() + rect.height() * 0.5 {
-                                            "before"
+                            };
+                            let add_id = id.clone();
+                            let export_id = id.clone();
+                            let export_name = name.clone();
+                            let export_json_id = id.clone();
+                            let export_json_name = name.clone();
+                            let drag_id = id.clone();
+                            let over_id = id.clone();
+                            let leave_id = id.clone();
+                            let drop_id = id.clone();
+                            let style_id = id.clone();
+                            let opacity_id = id.clone();
+                            let add_title = if kind == Kind::Folder { "New notebook" } else { "New page" };
+                            let delete_title = match kind {
+                                Kind::Folder => "Delete folder (keeps notebooks at root)",
+                                Kind::Book => "Move notebook pages to Bin",
+                                Kind::Page => "Move page to Bin",
+                            };
+                            let is_draggable = kind != Kind::Folder && !renaming;
+                            let commit_save = commit;
+                            let commit_key = commit;
+                            view! {
+                                <div
+                                    class=if active { "wb-tree-row active" } else { "wb-tree-row" }
+                                    draggable=if is_draggable { "true" } else { "false" }
+                                    style:padding-left=format!("{}px", 6 + depth * 12)
+                                    style:cursor=if is_draggable { "grab" } else { "default" }
+                                    style:opacity=move || {
+                                        if drag_item.get().as_ref().is_some_and(|(k, did)| *k == kind && *did == opacity_id) {
+                                            "0.45"
                                         } else {
-                                            "after"
+                                            "1"
                                         }
-                                    } else {
-                                        "after"
-                                    };
-                                    drop_target.set(Some((kind, over_id.clone(), pos)));
-                                }
-                                on:dragleave=move |_| {
-                                    if drop_target
-                                        .get_untracked()
-                                        .as_ref()
-                                        .is_some_and(|(dk, did, _)| *dk == kind && *did == leave_id)
-                                    {
+                                    }
+                                    style:box-shadow=move || {
+                                        match drop_target.get() {
+                                            Some((dk, ref did, "before")) if dk == kind && *did == style_id => {
+                                                "inset 0 2px 0 0 var(--accent, #6366f1)"
+                                            }
+                                            Some((dk, ref did, "after")) if dk == kind && *did == style_id => {
+                                                "inset 0 -2px 0 0 var(--accent, #6366f1)"
+                                            }
+                                            Some((dk, ref did, "inside")) if dk == kind && *did == style_id => {
+                                                "inset 0 0 0 1.5px var(--accent, #6366f1)"
+                                            }
+                                            _ => "none",
+                                        }
+                                    }
+                                    on:dragstart=move |ev: web_sys::DragEvent| {
+                                        if !is_draggable { return; }
+                                        drag_item.set(Some((kind, drag_id.clone())));
+                                        if let Some(dt) = ev.data_transfer() {
+                                            let _ = dt.set_data("text/plain", &drag_id);
+                                            dt.set_effect_allowed("move");
+                                        }
+                                    }
+                                    on:dragend=move |_| {
+                                        drag_item.set(None);
                                         drop_target.set(None);
                                     }
-                                }
-                                on:drop=move |ev: web_sys::DragEvent| {
-                                    ev.prevent_default();
-                                    let dragged = drag_item.get_untracked();
-                                    let target = drop_target.get_untracked();
-                                    drag_item.set(None);
-                                    drop_target.set(None);
-                                    drafts_drop_hover.set(false);
-                                    let Some((src_kind, src_id)) = dragged else {
-                                        return;
-                                    };
-                                    let pos = target
-                                        .filter(|(dk, did, _)| *dk == kind && *did == drop_id)
-                                        .map(|(_, _, p)| p)
-                                        .unwrap_or(if matches!(
+                                    on:dragover=move |ev: web_sys::DragEvent| {
+                                        let Some((src_kind, src_id)) = drag_item.get_untracked() else { return };
+                                        if src_id == over_id { return; }
+                                        let valid = matches!(
+                                            (src_kind, kind),
+                                            (Kind::Page, Kind::Page)
+                                                | (Kind::Page, Kind::Book)
+                                                | (Kind::Book, Kind::Book)
+                                                | (Kind::Book, Kind::Folder)
+                                        );
+                                        if !valid { return; }
+                                        ev.prevent_default();
+                                        let pos = if matches!(
                                             (src_kind, kind),
                                             (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
                                         ) {
                                             "inside"
+                                        } else if let Some(el) = ev
+                                            .current_target()
+                                            .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                        {
+                                            let rect = el.get_bounding_client_rect();
+                                            if (ev.client_y() as f64) < rect.top() + rect.height() * 0.5 {
+                                                "before"
+                                            } else {
+                                                "after"
+                                            }
                                         } else {
                                             "after"
+                                        };
+                                        drop_target.set(Some((kind, over_id.clone(), pos)));
+                                    }
+                                    on:dragleave=move |_| {
+                                        if drop_target
+                                            .get_untracked()
+                                            .as_ref()
+                                            .is_some_and(|(dk, did, _)| *dk == kind && *did == leave_id)
+                                        {
+                                            drop_target.set(None);
+                                        }
+                                    }
+                                    on:drop=move |ev: web_sys::DragEvent| {
+                                        ev.prevent_default();
+                                        let dragged = drag_item.get_untracked();
+                                        let target = drop_target.get_untracked();
+                                        drag_item.set(None);
+                                        drop_target.set(None);
+                                        let Some((src_kind, src_id)) = dragged else { return };
+                                        let pos = target
+                                            .filter(|(dk, did, _)| *dk == kind && *did == drop_id)
+                                            .map(|(_, _, p)| p)
+                                            .unwrap_or(if matches!(
+                                                (src_kind, kind),
+                                                (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
+                                            ) {
+                                                "inside"
+                                            } else {
+                                                "after"
+                                            });
+                                        dispatch.run(Action::DropMove {
+                                            src_kind,
+                                            src_id,
+                                            dst_kind: kind,
+                                            dst_id: drop_id.clone(),
+                                            position: pos,
                                         });
-                                    dispatch.run(Action::DropMove {
-                                        src_kind,
-                                        src_id,
-                                        dst_kind: kind,
-                                        dst_id: drop_id.clone(),
-                                        position: pos,
-                                    });
-                                }
-                            >
-                                <div style="display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%;">
+                                    }
+                                >
                                     {(kind != Kind::Page).then(|| view! {
-                                        <button type="button" class="wb-tree-mini-btn" style="flex-shrink: 0;" aria-label=if collapsed { "Expand" } else { "Collapse" }
-                                            aria-expanded=(!collapsed).to_string() on:click=toggle>
-                                            <Icon kind=if collapsed { IconKind::ChevronRight } else { IconKind::ChevronDown } size=12 />
+                                        <button
+                                            type="button"
+                                            class="wb-tree-mini-btn"
+                                            aria-label=if collapsed { "Expand" } else { "Collapse" }
+                                            aria-expanded=(!collapsed).to_string()
+                                            on:click=toggle
+                                        >
+                                            <Icon kind=if collapsed { IconKind::ChevronRight } else { IconKind::ChevronDown } size=11 />
                                         </button>
                                     })}
-                                    <span style="display: inline-flex; flex-shrink: 0;">
+                                    <span class="wb-tree-icon">
                                         <Icon kind=icon size=13 />
                                     </span>
                                     {if renaming {
                                         view! {
-                                            <div style="display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0;">
+                                            <div class="wb-tree-rename-wrap">
                                                 <input
                                                     class="wb-tree-input"
                                                     aria-label="Rename item"
                                                     autofocus=true
-                                                    style="flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 6px; font-size: 12.5px; border-radius: 5px;"
                                                     prop:value=move || draft.get()
                                                     on:input=move |ev| draft.set(event_target_value(&ev))
                                                     on:blur=move |_| commit()
@@ -767,24 +1360,22 @@ pub fn NotebookSidebar(
                                                 <button
                                                     type="button"
                                                     class="wb-tree-mini-btn"
-                                                    style="flex-shrink: 0;"
-                                                    title="Save name (Enter)"
+                                                    title="Save"
                                                     aria-label="Save name"
                                                     on:mousedown=move |ev| ev.prevent_default()
                                                     on:click=move |_| commit_save()
                                                 >
-                                                    <Icon kind=IconKind::Check size=12 />
+                                                    <Icon kind=IconKind::Check size=11 />
                                                 </button>
                                                 <button
                                                     type="button"
                                                     class="wb-tree-mini-btn"
-                                                    style="flex-shrink: 0;"
-                                                    title="Cancel rename (Esc)"
+                                                    title="Cancel"
                                                     aria-label="Cancel rename"
                                                     on:mousedown=move |ev| ev.prevent_default()
                                                     on:click=move |_| editing.set(None)
                                                 >
-                                                    <Icon kind=IconKind::X size=12 />
+                                                    <Icon kind=IconKind::X size=11 />
                                                 </button>
                                             </div>
                                         }.into_any()
@@ -793,58 +1384,307 @@ pub fn NotebookSidebar(
                                             <button
                                                 type="button"
                                                 class="wb-tree-label"
-                                                style="flex: 1 1 auto; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
-                                                title=format!("{} (double-click to rename)", name)
+                                                title=format!("{name} (double-click to rename)")
                                                 on:click=open
                                                 on:dblclick=double_click
                                             >
                                                 {name.clone()}
                                             </button>
                                             {(kind != Kind::Page).then(|| view! {
-                                                <span class="wb-tree-count" style="flex-shrink: 0;">{count}</span>
+                                                <span class="wb-tree-count">{count}</span>
                                             })}
-                                            <div class="wb-tree-row-actions" style="flex-shrink: 0;">
+                                            <div class="wb-tree-row-actions">
                                                 {(kind != Kind::Page).then(|| {
                                                     let child = if kind == Kind::Folder { Kind::Book } else { Kind::Page };
                                                     view! {
-                                                        <button type="button" class="wb-tree-mini-btn" title=add_title aria-label=add_title
-                                                            on:click=move |_| dispatch.run(Action::Add(child, Some(add_id.clone())))><Icon kind=IconKind::Plus size=11 /></button>
+                                                        <button
+                                                            type="button"
+                                                            class="wb-tree-mini-btn"
+                                                            title=add_title
+                                                            aria-label=add_title
+                                                            on:click=move |_| dispatch.run(Action::Add(child, Some(add_id.clone())))
+                                                        >
+                                                            <Icon kind=IconKind::Plus size=11 />
+                                                        </button>
                                                     }
                                                 })}
-                                                <button type="button" class="wb-tree-mini-btn" title="Rename" aria-label="Rename" on:click=rename><Icon kind=IconKind::Pencil size=11 /></button>
-                                                <button type="button" class="wb-tree-mini-btn danger" title=delete_title aria-label=delete_title
-                                                    on:click=move |_| dispatch.run(Action::Delete(kind, id.clone()))><Icon kind=IconKind::Trash2 size=11 /></button>
+                                                <button
+                                                    type="button"
+                                                    class="wb-tree-mini-btn"
+                                                    title=match kind {
+                                                        Kind::Folder => "Export folder (.zip)",
+                                                        Kind::Book => "Export notebook (.zip)",
+                                                        Kind::Page => "Export page (.excalidraw)",
+                                                    }
+                                                    aria-label="Export item"
+                                                    on:click=move |_| {
+                                                        let dark = is_dark_theme();
+                                                        let stem = safe_filename(&export_name, "export");
+                                                        notebook.with_untracked(|nb| match kind {
+                                                            Kind::Folder => {
+                                                                if let Ok(bytes) = export_folder_to_zip_bytes(nb, &export_id, dark) {
+                                                                    trigger_download_bytes(&bytes, "application/zip", &format!("{stem}.zip"));
+                                                                    show_status(format!("Exported {stem}.zip"));
+                                                                }
+                                                            }
+                                                            Kind::Book => {
+                                                                if let Ok(bytes) = export_notebook_to_zip_bytes(nb, &export_id, dark) {
+                                                                    trigger_download_bytes(&bytes, "application/zip", &format!("{stem}.zip"));
+                                                                    show_status(format!("Exported {stem}.zip"));
+                                                                }
+                                                            }
+                                                            Kind::Page => {
+                                                                if let Some(p) = nb.pages.iter().find(|p| p.id == export_id) {
+                                                                    let json = export_page_to_excalidraw_json(p);
+                                                                    trigger_download_bytes(json.as_bytes(), "application/json", &format!("{stem}.excalidraw"));
+                                                                    show_status(format!("Exported {stem}.excalidraw"));
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                >
+                                                    <Icon kind=if kind == Kind::Page { IconKind::FileJson } else { IconKind::Download } size=11 />
+                                                </button>
+                                                {(kind == Kind::Book).then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-tree-mini-btn"
+                                                        title="Export notebook (.json)"
+                                                        aria-label="Export notebook as JSON"
+                                                        on:click=move |_| {
+                                                            let stem = safe_filename(&export_json_name, "notebook");
+                                                            notebook.with_untracked(|nb| {
+                                                                if let Ok(json) = export_notebook_to_json(nb, &export_json_id) {
+                                                                    trigger_download_bytes(json.as_bytes(), "application/json", &format!("{stem}.json"));
+                                                                    show_status(format!("Exported {stem}.json"));
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::FileJson size=11 />
+                                                    </button>
+                                                })}
+                                                <button
+                                                    type="button"
+                                                    class="wb-tree-mini-btn"
+                                                    title="Rename"
+                                                    aria-label="Rename"
+                                                    on:click=rename
+                                                >
+                                                    <Icon kind=IconKind::Pencil size=11 />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="wb-tree-mini-btn danger"
+                                                    title=delete_title
+                                                    aria-label=delete_title
+                                                    on:click=move |_| dispatch.run(Action::Delete(kind, id.clone()))
+                                                >
+                                                    <Icon kind=IconKind::Trash2 size=11 />
+                                                </button>
                                             </div>
                                         }.into_any()
                                     }}
                                 </div>
-                                {show_secondary_bar.then(|| view! {
-                                    <div style="display: flex; align-items: center; gap: 4px; padding-left: 19px; padding-right: 4px;">
-                                        {(options.len() > 1).then(|| view! {
-                                            <select
-                                                class="wb-tree-select"
-                                                style="flex: 1 1 auto; min-width: 0; max-width: 100%; height: 22px; font-size: 11px;"
-                                                title=move_title
-                                                aria-label=move_title
-                                                on:change=move |ev| dispatch.run(Action::Move(kind, move_id.clone(), event_target_value(&ev)))
-                                            >
-                                                {options.into_iter().map(|(value, label)| {
-                                                    let current = parent.as_deref().unwrap_or_default() == value;
-                                                    view! { <option value=value selected=current>{label}</option> }
-                                                }).collect_view()}
-                                            </select>
-                                        })}
-                                    </div>
-                                })}
+                            }
+                        }).collect_view().into_any()
+                    }),
+
+                    SidebarTab::Notes => notebook.with(|nb| {
+                        let q = search.get().trim().to_lowercase();
+                        let notes: Vec<QuickNoteRecord> = nb
+                            .quick_notes
+                            .iter()
+                            .filter(|n| {
+                                q.is_empty()
+                                    || n.title.to_lowercase().contains(&q)
+                                    || n.body.to_lowercase().contains(&q)
+                            })
+                            .cloned()
+                            .collect();
+                        view! {
+                            <div class="wb-notes-panel">
+                                <div class="wb-section-bar">
+                                    <span>"Quick Notes"</span>
+                                    <button
+                                        type="button"
+                                        class="wb-section-btn"
+                                        on:click=move |_| dispatch.run(Action::AddQuickNote)
+                                    >
+                                        <Icon kind=IconKind::Plus size=11 />
+                                        <span>"New"</span>
+                                    </button>
+                                </div>
+                                {if notes.is_empty() {
+                                    view! {
+                                        <div class="wb-tree-empty">
+                                            <span>{if q.is_empty() { "Capture fast notes alongside your boards." } else { "No matching quick notes." }}</span>
+                                            {q.is_empty().then(|| view! {
+                                                <button
+                                                    type="button"
+                                                    class="wb-sidebar-cta"
+                                                    on:click=move |_| dispatch.run(Action::AddQuickNote)
+                                                >
+                                                    <Icon kind=IconKind::Plus size=12 />
+                                                    <span>"New Quick Note"</span>
+                                                </button>
+                                            })}
+                                        </div>
+                                    }.into_any()
+                                } else {
+                                    notes.into_iter().map(|note| {
+                                        let id_title = note.id.clone();
+                                        let id_body = note.id.clone();
+                                        let id_pin = note.id.clone();
+                                        let id_del = note.id.clone();
+                                        let body_for_title = note.body.clone();
+                                        let title_for_body = note.title.clone();
+                                        let pinned = note.pinned;
+                                        view! {
+                                            <div class=if pinned { "wb-qnote-card pinned" } else { "wb-qnote-card" }>
+                                                <div class="wb-qnote-head">
+                                                    <input
+                                                        type="text"
+                                                        class="wb-qnote-title"
+                                                        placeholder="Note title..."
+                                                        aria-label="Quick note title"
+                                                        prop:value=note.title.clone()
+                                                        on:change=move |ev| {
+                                                            dispatch.run(Action::UpdateQuickNote {
+                                                                id: id_title.clone(),
+                                                                title: event_target_value(&ev),
+                                                                body: body_for_title.clone(),
+                                                            });
+                                                        }
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        class=if pinned { "wb-tree-mini-btn active" } else { "wb-tree-mini-btn" }
+                                                        title=if pinned { "Unpin note" } else { "Pin note" }
+                                                        aria-label=if pinned { "Unpin note" } else { "Pin note" }
+                                                        on:click=move |_| dispatch.run(Action::TogglePinQuickNote(id_pin.clone()))
+                                                    >
+                                                        <Icon kind=IconKind::Sparkles size=11 />
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="wb-tree-mini-btn danger"
+                                                        title="Delete note"
+                                                        aria-label="Delete quick note"
+                                                        on:click=move |_| dispatch.run(Action::DeleteQuickNote(id_del.clone()))
+                                                    >
+                                                        <Icon kind=IconKind::Trash2 size=11 />
+                                                    </button>
+                                                </div>
+                                                <textarea
+                                                    class="wb-qnote-body"
+                                                    rows="3"
+                                                    placeholder="Write a quick note..."
+                                                    aria-label="Quick note content"
+                                                    prop:value=note.body.clone()
+                                                    on:change=move |ev| {
+                                                        dispatch.run(Action::UpdateQuickNote {
+                                                            id: id_body.clone(),
+                                                            title: title_for_body.clone(),
+                                                            body: event_target_value(&ev),
+                                                        });
+                                                    }
+                                                />
+                                            </div>
+                                        }
+                                    }).collect_view().into_any()
+                                }}
                             </div>
-                        }
-                    }).collect_view().into_any()
-                })}
+                        }.into_any()
+                    }),
+
+                    SidebarTab::Bin => notebook.with(|nb| {
+                        let q = search.get().trim().to_lowercase();
+                        let items: Vec<DeletedPageRecord> = nb
+                            .deleted_pages
+                            .iter()
+                            .filter(|d| {
+                                q.is_empty()
+                                    || d.page.name.to_lowercase().contains(&q)
+                                    || d.original_notebook_name
+                                        .as_deref()
+                                        .is_some_and(|n| n.to_lowercase().contains(&q))
+                            })
+                            .cloned()
+                            .collect();
+                        let has_any = !nb.deleted_pages.is_empty();
+                        view! {
+                            <div class="wb-bin-panel">
+                                <div class="wb-section-bar">
+                                    <span>"Recycle Bin"</span>
+                                    {has_any.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="wb-section-btn danger"
+                                            title="Permanently delete all pages in Bin"
+                                            on:click=move |_| dispatch.run(Action::EmptyBin)
+                                        >
+                                            <Icon kind=IconKind::Trash2 size=11 />
+                                            <span>"Empty"</span>
+                                        </button>
+                                    })}
+                                </div>
+                                {if items.is_empty() {
+                                    view! {
+                                        <div class="wb-tree-empty">
+                                            <span>{if q.is_empty() { "Recycle Bin is empty." } else { "No matching deleted pages." }}</span>
+                                        </div>
+                                    }.into_any()
+                                } else {
+                                    items.into_iter().map(|rec| {
+                                        let pid_restore = rec.page.id.clone();
+                                        let pid_purge = rec.page.id.clone();
+                                        let origin = match (
+                                            rec.original_folder_name.as_deref(),
+                                            rec.original_notebook_name.as_deref(),
+                                        ) {
+                                            (Some(f), Some(b)) => format!("{f} / {b}"),
+                                            (None, Some(b)) => b.to_string(),
+                                            (Some(f), None) => f.to_string(),
+                                            (None, None) => "Notes".to_string(),
+                                        };
+                                        view! {
+                                            <div class="wb-bin-row">
+                                                <div class="wb-bin-info">
+                                                    <span class="wb-bin-name">{rec.page.name}</span>
+                                                    <span class="wb-bin-origin">{origin}</span>
+                                                </div>
+                                                <div class="wb-bin-actions">
+                                                    <button
+                                                        type="button"
+                                                        class="wb-tree-mini-btn"
+                                                        title="Restore page"
+                                                        aria-label="Restore page"
+                                                        on:click=move |_| dispatch.run(Action::RestoreDeleted(pid_restore.clone()))
+                                                    >
+                                                        <Icon kind=IconKind::RotateCcw size=12 />
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="wb-tree-mini-btn danger"
+                                                        title="Delete permanently"
+                                                        aria-label="Delete permanently"
+                                                        on:click=move |_| dispatch.run(Action::PermanentDelete(pid_purge.clone()))
+                                                    >
+                                                        <Icon kind=IconKind::Trash2 size=12 />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        }
+                                    }).collect_view().into_any()
+                                }}
+                            </div>
+                        }.into_any()
+                    }),
+                }}
             </div>
-            <div
-                class="wb-sidebar-foot"
-                style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-muted, var(--secondary)); flex-shrink: 0;"
-            >
+
+            <div class="wb-sidebar-foot">
                 {move || if auth.user.get().is_some() {
                     let status = cloud_status.get();
                     let label = match status {
@@ -857,8 +1697,7 @@ pub fn NotebookSidebar(
                     view! {
                         <button
                             type="button"
-                            class="btn quiet btn-sm"
-                            style="padding: 2px 6px; font-size: 11px; height: auto; display: inline-flex; align-items: center; gap: 5px;"
+                            class="btn quiet btn-sm wb-foot-btn"
                             title="Sync whiteboard with Cloud now"
                             on:click=move |_| sync_fn()
                         >
@@ -871,8 +1710,7 @@ pub fn NotebookSidebar(
                         <span>"Local Storage"</span>
                         <button
                             type="button"
-                            class="btn quiet btn-sm"
-                            style="padding: 2px 6px; font-size: 11px; height: auto; display: inline-flex; align-items: center; gap: 4px;"
+                            class="btn quiet btn-sm wb-foot-btn"
                             title="Sign in to sync notebooks to Cloud"
                             on:click=move |_| on_open_auth.run(AuthMode::SignIn)
                         >

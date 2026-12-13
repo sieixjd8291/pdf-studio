@@ -6,7 +6,7 @@ use super::renderer::{
     resolve_theme_stroke,
 };
 use pdf_studio_core::whiteboard::{
-    import_excalidraw_json, ArrowRouting, Arrowhead, ElementKind, NotebookFolder,
+    import_notebook_or_excalidraw_json, ArrowRouting, Arrowhead, ElementKind, NotebookFolder,
     NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardNotebook,
     WhiteboardPage,
 };
@@ -730,7 +730,7 @@ pub fn import_whiteboard_json(
     now: u64,
     tombstones: &HashMap<String, u64>,
 ) -> Result<NotebookWorkspace, String> {
-    if let Ok(mut ws) = import_excalidraw_json(raw, now) {
+    if let Ok(mut ws) = import_notebook_or_excalidraw_json(raw, now) {
         ws.normalize_hierarchy(tombstones);
         return Ok(ws);
     }

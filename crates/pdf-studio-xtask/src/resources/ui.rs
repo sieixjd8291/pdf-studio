@@ -5998,27 +5998,21 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   opacity: 0.65;
   pointer-events: none;
 }
-.wb-dock-btn:hover .wb-tooltip {
-  opacity: 1;
-  transform: translate(-50%, 0);
-}
-.wb-tooltip {
-  position: absolute;
-  top: calc(100% + 7px);
+.wb-tool-toast {
+  position: fixed;
+  top: 60px;
   left: 50%;
-  transform: translate(-50%, -3px);
-  padding: 4px 8px;
-  border-radius: 6px;
+  transform: translateX(-50%);
+  padding: 5px 11px;
+  border-radius: 999px;
   background: var(--ink);
   color: var(--surface);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.12s ease, transform 0.12s ease;
   box-shadow: var(--shadow-md);
-  z-index: 40;
+  z-index: 60;
 }
 
 /* Top-right controls */
@@ -6516,11 +6510,11 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   box-shadow: var(--shadow-xs);
 }
 
-/* Sidebar Quick Drafts tabs & CTA */
+/* Sidebar Explorer Tabs, Undo Banner, Quick Notes, Recycle Bin, & I/O Menu */
 .wb-sidebar-tabs {
   display: flex;
-  gap: 4px;
-  padding: 6px 10px;
+  gap: 3px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--line);
 }
 .wb-sidebar-tab {
@@ -6528,13 +6522,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 28px;
+  gap: 4px;
+  height: 27px;
+  padding: 0 6px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--secondary);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -6547,24 +6542,225 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
-.wb-draft-cta {
+.wb-sidebar-io-wrap {
+  position: relative;
+}
+.wb-sidebar-io-menu {
+  top: calc(100% + 6px);
+  right: 0;
+  width: 224px;
+  z-index: 50;
+}
+.wb-undo-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 8px 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 11px;
+}
+.wb-undo-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-undo-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wb-sidebar-status {
+  margin: 6px 8px 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--muted);
+  color: var(--ink);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-tree-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+.wb-tree-rename-wrap {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.wb-sidebar-cta {
   margin-top: 8px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 8px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
   border: 1px solid var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
 }
-.wb-draft-cta:hover {
+.wb-sidebar-cta:hover {
   background: var(--accent);
-  color: #fff;
+  color: #ffffff;
+}
+.wb-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+.wb-section-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.wb-section-btn:hover {
+  background: var(--muted);
+}
+.wb-section-btn.danger {
+  color: var(--danger, #dc2626);
+}
+.wb-notes-panel,
+.wb-bin-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-qnote-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.wb-qnote-card.pinned {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 40%, var(--surface));
+}
+.wb-qnote-head {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.wb-qnote-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+}
+.wb-qnote-body {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 3px 4px;
+  outline: none;
+}
+.wb-qnote-body:focus {
+  border-color: var(--line);
+  background: var(--muted);
+}
+.wb-bin-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.wb-bin-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.wb-bin-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-bin-origin {
+  font-size: 10.5px;
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-bin-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.wb-sidebar-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--secondary);
+  flex-shrink: 0;
+}
+.wb-foot-btn {
+  padding: 2px 6px;
+  font-size: 11px;
+  height: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 /* More tools dropdown wrapper */
