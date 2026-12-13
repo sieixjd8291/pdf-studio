@@ -23,11 +23,13 @@ use export::{
 use geometry::{
     apply_resize_to_element, apply_resize_to_group, center_camera_on_element, elements_in_lasso,
     elements_in_marquee, erase_freehand_along_sweep, erase_freehand_points,
-    find_arrow_endpoint_for_element, find_bindable_target, fit_camera_to_bounds,
+    find_arrow_endpoint_for_element, find_bindable_target, find_scribble_erase_targets,
+    fit_camera_to_bounds,
     fit_camera_to_page, frame_contained_element_ids, group_should_lock_aspect,
     reset_camera_to_last_stroke,
     has_visible_elements_in_viewport, hit_test_erasable_page, hit_test_handle,
-    hit_test_linear_handle, hit_test_page, is_eraser_protected, is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
+    hit_test_linear_handle, hit_test_page, is_eraser_protected, is_scribble_erase_gesture,
+    is_straight_two_point_linear, latest_written_element, normalize_element_bounds, rotate_point,
     rotated_aabb, screen_to_world, selection_bounds, snap_coord, try_recognize_drawn_shape,
     update_bound_arrows, world_to_screen, wrap_text_lines, LinearHandle, ResizeHandle,
     SnapBindingCandidate,
@@ -35,7 +37,7 @@ use geometry::{
 use history::HistoryStack;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{
-    export_page_to_excalidraw_json, import_notebook_or_excalidraw_json, merge_notebooks,
+    import_notebook_or_excalidraw_json, merge_notebooks,
     ArrowBinding, ArrowRouting, Arrowhead, ElementKind, ElementStyle, EraserMode, FillStyle,
     FontFamily, NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardPage,
     WhiteboardTool,
@@ -621,22 +623,72 @@ pub fn WhiteboardView() -> impl IntoView {
     let sidebar_open = RwSignal::new(true);
     let active_tool = RwSignal::new(WhiteboardTool::Select);
     let last_tool = RwSignal::new(WhiteboardTool::Select);
+    let active_tool_tip = RwSignal::new(Option::<String>::None);
+    let tool_tip_seq = StoredValue::new(0u64);
+    let show_tool_tip = move |label: String| {
+        let mut token = 0u64;
+        tool_tip_seq.update_value(|seq| {
+            *seq = seq.saturating_add(1);
+            token = *seq;
+        });
+        let _ = active_tool_tip.try_set(Some(label));
+        if let Some(win) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                let is_current = tool_tip_seq
+                    .try_with_value(|seq| *seq == token)
+                    .unwrap_or(false);
+                if is_current {
+                    let _ = active_tool_tip.try_set(None);
+                }
+            });
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                2_000,
+            );
+        }
+    };
+    let tool_tip_label = |tool: &WhiteboardTool| -> &'static str {
+        match tool {
+            WhiteboardTool::Hand => "Hand (Pan) — H",
+            WhiteboardTool::Select => "Selection — V",
+            WhiteboardTool::Lasso => "Lasso Selection — S",
+            WhiteboardTool::Rectangle => "Rectangle — R",
+            WhiteboardTool::Diamond => "Diamond — D",
+            WhiteboardTool::Ellipse => "Ellipse — O",
+            WhiteboardTool::Arrow => "Arrow — A",
+            WhiteboardTool::Line => "Line — L",
+            WhiteboardTool::Pencil => "Pencil — P",
+            WhiteboardTool::Text => "Text — T",
+            WhiteboardTool::Eraser => "Eraser — E",
+            WhiteboardTool::Image => "Insert Image",
+            WhiteboardTool::Frame => "Frame — F",
+            WhiteboardTool::StickyNote => "Sticky Note — N",
+            WhiteboardTool::Laser => "Laser Pointer — K",
+            WhiteboardTool::BucketFill => "Bucket Fill — G",
+            WhiteboardTool::Custom(_) => "Custom Tool",
+        }
+    };
     let switch_tool = move |target: WhiteboardTool| {
         let cur = active_tool
             .try_get_untracked()
             .unwrap_or(WhiteboardTool::Select);
-        if cur == target {
+        let next = if cur == target {
             let prev = last_tool
                 .try_get_untracked()
                 .unwrap_or(WhiteboardTool::Select);
             if prev != cur {
                 let _ = last_tool.try_set(cur);
-                let _ = active_tool.try_set(prev);
+                let _ = active_tool.try_set(prev.clone());
+                prev
+            } else {
+                cur
             }
         } else {
             let _ = last_tool.try_set(cur);
-            let _ = active_tool.try_set(target);
-        }
+            let _ = active_tool.try_set(target.clone());
+            target
+        };
+        show_tool_tip(tool_tip_label(&next).to_string());
     };
     let tool_locked = RwSignal::new(false);
     let selected_ids = RwSignal::new(HashSet::<String>::new());
@@ -657,8 +709,76 @@ pub fn WhiteboardView() -> impl IntoView {
     let copied_style = RwSignal::new(Option::<ElementStyle>::None);
     let ctx_toast = RwSignal::new(Option::<String>::None);
     let open_color_popover = RwSignal::new(Option::<&'static str>::None);
-    let draw_to_shape = RwSignal::new(false);
-    let hold_to_shape = RwSignal::new(false);
+    const WB_PREFS_STORAGE_KEY: &str = "pdf-studio-whiteboard-prefs-v1";
+    fn default_true() -> bool {
+        true
+    }
+    fn default_eraser_radius() -> f64 {
+        14.0
+    }
+    fn default_laser_color() -> String {
+        "#ef4444".to_string()
+    }
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    struct WhiteboardPrefs {
+        #[serde(default)]
+        draw_to_shape: bool,
+        #[serde(default)]
+        hold_to_shape: bool,
+        #[serde(default = "default_true")]
+        scribble_to_erase: bool,
+        #[serde(default)]
+        pen_mode: bool,
+        #[serde(default)]
+        pressure_enabled: bool,
+        #[serde(default = "default_true")]
+        two_finger_tap_undo: bool,
+        #[serde(default)]
+        eraser_point_mode: bool,
+        #[serde(default = "default_eraser_radius")]
+        eraser_radius: f64,
+        #[serde(default = "default_laser_color")]
+        laser_color: String,
+        #[serde(default)]
+        minimap_open: bool,
+        #[serde(default)]
+        snap_to_objects: bool,
+        #[serde(default = "default_true")]
+        arrow_binding_enabled: bool,
+        #[serde(default = "default_true")]
+        snap_to_midpoints: bool,
+        #[serde(default)]
+        props_panel_pinned: bool,
+    }
+    impl Default for WhiteboardPrefs {
+        fn default() -> Self {
+            Self {
+                draw_to_shape: false,
+                hold_to_shape: false,
+                scribble_to_erase: true,
+                pen_mode: false,
+                pressure_enabled: false,
+                two_finger_tap_undo: true,
+                eraser_point_mode: false,
+                eraser_radius: 14.0,
+                laser_color: "#ef4444".to_string(),
+                minimap_open: false,
+                snap_to_objects: false,
+                arrow_binding_enabled: true,
+                snap_to_midpoints: true,
+                props_panel_pinned: false,
+            }
+        }
+    }
+    let saved_prefs: WhiteboardPrefs = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(WB_PREFS_STORAGE_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<WhiteboardPrefs>(&raw).ok())
+        .unwrap_or_default();
+
+    let draw_to_shape = RwSignal::new(saved_prefs.draw_to_shape);
+    let hold_to_shape = RwSignal::new(saved_prefs.hold_to_shape);
+    let scribble_to_erase = RwSignal::new(saved_prefs.scribble_to_erase);
     let hold_shape_timer: StoredValue<Option<i32>> = StoredValue::new(None);
     let live_zoom_pct = RwSignal::new(
         notebook.with_untracked(|nb| {
@@ -669,20 +789,49 @@ pub fn WhiteboardView() -> impl IntoView {
     );
     let menu_scroll_ref = NodeRef::<leptos::html::Div>::new();
     let menu_can_scroll_down = RwSignal::new(false);
-    let pen_mode = RwSignal::new(false);
-    let pressure_enabled = RwSignal::new(false);
-    let two_finger_tap_undo = RwSignal::new(true);
+    let pen_mode = RwSignal::new(saved_prefs.pen_mode);
+    let pressure_enabled = RwSignal::new(saved_prefs.pressure_enabled);
+    let two_finger_tap_undo = RwSignal::new(saved_prefs.two_finger_tap_undo);
     let show_scroll_back = RwSignal::new(false);
     let last_written_element_id = RwSignal::new(Option::<String>::None);
-    let eraser_mode = RwSignal::new(EraserMode::Stroke);
-    let eraser_radius = RwSignal::new(14.0f64);
-    let laser_color = RwSignal::new("#ef4444".to_string());
+    let eraser_mode = RwSignal::new(if saved_prefs.eraser_point_mode {
+        EraserMode::Point
+    } else {
+        EraserMode::Stroke
+    });
+    let eraser_radius = RwSignal::new(saved_prefs.eraser_radius.clamp(6.0, 60.0));
+    let laser_color = RwSignal::new(saved_prefs.laser_color);
     let laser_style = RwSignal::new(LaserStyle::Beam);
-    let minimap_open = RwSignal::new(false);
-    let snap_to_objects = RwSignal::new(false);
-    let arrow_binding_enabled = RwSignal::new(true);
-    let snap_to_midpoints = RwSignal::new(true);
-    let props_panel_pinned = RwSignal::new(false);
+    let minimap_open = RwSignal::new(saved_prefs.minimap_open);
+    let snap_to_objects = RwSignal::new(saved_prefs.snap_to_objects);
+    let arrow_binding_enabled = RwSignal::new(saved_prefs.arrow_binding_enabled);
+    let snap_to_midpoints = RwSignal::new(saved_prefs.snap_to_midpoints);
+    let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
+
+    Effect::new(move |_| {
+        let prefs = WhiteboardPrefs {
+            draw_to_shape: draw_to_shape.get(),
+            hold_to_shape: hold_to_shape.get(),
+            scribble_to_erase: scribble_to_erase.get(),
+            pen_mode: pen_mode.get(),
+            pressure_enabled: pressure_enabled.get(),
+            two_finger_tap_undo: two_finger_tap_undo.get(),
+            eraser_point_mode: eraser_mode.get() == EraserMode::Point,
+            eraser_radius: eraser_radius.get(),
+            laser_color: laser_color.get(),
+            minimap_open: minimap_open.get(),
+            snap_to_objects: snap_to_objects.get(),
+            arrow_binding_enabled: arrow_binding_enabled.get(),
+            snap_to_midpoints: snap_to_midpoints.get(),
+            props_panel_pinned: props_panel_pinned.get(),
+        };
+        if let Ok(json) = serde_json::to_string(&prefs) {
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+            {
+                let _ = storage.set_item(WB_PREFS_STORAGE_KEY, &json);
+            }
+        }
+    });
     let drop_active = RwSignal::new(false);
     let editing_text = RwSignal::new(Option::<TextEditState>::None);
     let cropping_image_id = RwSignal::new(Option::<String>::None);
@@ -779,11 +928,11 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let overlay_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let cursor_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let minimap_ref = NodeRef::<leptos::html::Canvas>::new();
     let stage_ref = NodeRef::<leptos::html::Div>::new();
     let image_input_ref = NodeRef::<leptos::html::Input>::new();
     let file_input_ref = NodeRef::<leptos::html::Input>::new();
-    let json_input_ref = NodeRef::<leptos::html::Input>::new();
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
     let cloud_status = RwSignal::new(if auth.user.get_untracked().is_some() {
         "synced"
@@ -1114,6 +1263,7 @@ pub fn WhiteboardView() -> impl IntoView {
     // canvas for near-zero input-to-pixel latency on mouse, touch, and stylus.
     let draw_active_stroke_now = {
         let active_fh_rc = active_freehand.clone();
+        let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         move || {
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
@@ -1122,27 +1272,53 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
+            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
             let rect = main_canvas.get_bounding_client_rect();
             let css_w = rect.width().max(1.0);
             let css_h = rect.height().max(1.0);
             let dpr = canvas_dpr();
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let def_style = default_style.try_get_untracked().unwrap_or_default();
+            let is_space = space_down.try_get_untracked().unwrap_or(false);
+            let is_panning = matches!(
+                &*drag_rc.borrow(),
+                DragAction::Pan { .. } | DragAction::Pinch { .. }
+            );
             let hover_pt = *hover_rc.borrow();
             let _ = notebook.try_with_untracked(|nb| {
                 let Some(page) = nb.active_page() else {
                     return;
                 };
                 if let Some(active_stroke) = active_fh_rc.borrow_mut().as_mut() {
-                    let brush_cursor = hover_pt.map(|(hx, hy, is_sty)| BrushCursorOverlay {
+                    let live_pt = if !is_space && !is_panning {
+                        hover_pt.or_else(|| {
+                            if let ElementKind::Freehand { points, .. } = &active_stroke.element.kind {
+                                points.last().map(|p| {
+                                    let sx = page.camera.x + (active_stroke.element.x + p[0]) * page.camera.zoom;
+                                    let sy = page.camera.y + (active_stroke.element.y + p[1]) * page.camera.zoom;
+                                    (sx, sy, false)
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let brush_cursor = live_pt.map(|(hx, hy, is_sty)| BrushCursorOverlay {
                         screen_x: hx,
                         screen_y: hy,
-                        radius_px: (def_style.stroke_width * 0.5 * page.camera.zoom).max(2.0),
+                        radius_px: (def_style.stroke_width * 0.5 * page.camera.zoom).clamp(2.0, 64.0),
                         color: &def_style.stroke_color,
                         is_eraser: false,
                         is_laser: false,
                         is_stylus: is_sty,
                     });
+                    let stroke_cursor = if cursor_canvas_opt.is_some() {
+                        None
+                    } else {
+                        brush_cursor
+                    };
                     if active_stroke.hold_converted {
                         render_active_stroke_to_overlay(
                             &overlay_canvas,
@@ -1151,7 +1327,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             css_w,
                             css_h,
                             dpr,
-                            brush_cursor,
+                            stroke_cursor,
                             dark,
                         );
                     } else {
@@ -1163,17 +1339,20 @@ pub fn WhiteboardView() -> impl IntoView {
                             css_w,
                             css_h,
                             dpr,
-                            brush_cursor,
+                            stroke_cursor,
                             dark,
                         );
                         active_stroke.drawn_count = next_drawn;
+                    }
+                    if let Some(ref cursor_canvas) = cursor_canvas_opt {
+                        render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
                     }
                 }
             });
         }
     };
 
-    // O(1) hover-cursor-only renderer onto the dedicated transparent overlay canvas.
+    // O(1) hover-cursor-only renderer onto the dedicated transparent cursor overlay canvas.
     // Never touches the main scene canvas so hovering never triggers full-scene redraws
     // and never bakes a cursor dot into the main canvas before pointerdown.
     let draw_hover_cursor_now = {
@@ -1184,7 +1363,10 @@ pub fn WhiteboardView() -> impl IntoView {
             if active_fh_rc.borrow().is_some() {
                 return;
             }
-            let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
+            let Some(target_canvas) = cursor_canvas_ref
+                .get_untracked()
+                .or_else(|| overlay_canvas_ref.get_untracked())
+            else {
                 return;
             };
             let Some(main_canvas) = canvas_ref.get_untracked() else {
@@ -1248,7 +1430,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } else {
                     None
                 };
-                render_cursor_to_overlay(&overlay_canvas, css_w, css_h, dpr, brush_cursor, dark);
+                render_cursor_to_overlay(&target_canvas, css_w, css_h, dpr, brush_cursor, dark);
             });
         }
     };
@@ -1594,6 +1776,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = show_scroll_back.try_set(want_scroll_back);
                         }
                         if let Some(ov) = overlay_canvas_opt {
+                            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
+                            let ov_cursor = if cursor_canvas_opt.is_some() {
+                                None
+                            } else {
+                                brush_cursor
+                            };
                             if !eraser_snap.is_empty() {
                                 render_eraser_overlay(
                                     &ov,
@@ -1603,11 +1791,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                     dpr,
                                     &eraser_snap,
                                     now,
-                                    brush_cursor,
+                                    ov_cursor,
                                     dark,
                                 );
                             } else {
-                                render_cursor_to_overlay(&ov, css_w, css_h, dpr, brush_cursor, dark);
+                                render_cursor_to_overlay(&ov, css_w, css_h, dpr, ov_cursor, dark);
+                            }
+                            if let Some(cc) = cursor_canvas_opt {
+                                render_cursor_to_overlay(&cc, css_w, css_h, dpr, brush_cursor, dark);
                             }
                         }
                         if minimap_open.try_get_untracked().unwrap_or(false) {
@@ -4185,12 +4376,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     }
                                 }
+                                let anchor_drift = (sx - active.hold_anchor_sx)
+                                    .hypot(sy - active.hold_anchor_sy);
                                 if hold_enabled
                                     && points.len() >= 6
-                                    && (changed
-                                        || (sx - active.hold_anchor_sx)
-                                            .hypot(sy - active.hold_anchor_sy)
-                                            > 6.0)
+                                    && (hold_shape_timer.get_value().is_none()
+                                        || anchor_drift > 7.5)
                                 {
                                     active.hold_anchor_sx = sx;
                                     active.hold_anchor_sy = sy;
@@ -4244,7 +4435,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 });
                                 if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                                     cb.as_ref().unchecked_ref(),
-                                    2500,
+                                    1400,
                                 ) {
                                     hold_shape_timer.set_value(Some(h));
                                 }
@@ -5048,7 +5239,66 @@ pub fn WhiteboardView() -> impl IntoView {
                         let ts = now_ms();
                         el.updated_at = ts;
 
-                        if !was_converted {
+                        // OneNote-style "Scribble to erase" with 2-step HistoryStack commit:
+                        // State 0 (already pushed above) = original drawings without scribble
+                        // State 1 (pushed below) = original drawings + scribble stroke
+                        // State 2 (current) = overlapped drawn elements & scribble removed
+                        // => 1st Undo restores scribble + erased drawings; 2nd Undo removes scribble.
+                        let scribble_targets: HashSet<String> = if !is_cancel
+                            && !was_converted
+                            && scribble_to_erase.try_get_untracked().unwrap_or(true)
+                        {
+                            let is_scribble = match &el.kind {
+                                ElementKind::Freehand { points, .. } => {
+                                    is_scribble_erase_gesture(points)
+                                }
+                                _ => false,
+                            };
+                            if is_scribble {
+                                notebook
+                                    .try_with_untracked(|nb| {
+                                        nb.active_page()
+                                            .map(|p| find_scribble_erase_targets(p, &el))
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                HashSet::new()
+                            }
+                        } else {
+                            HashSet::new()
+                        };
+
+                        if !scribble_targets.is_empty() {
+                            let scribble_id = el.id.clone();
+                            notebook.update_untracked(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    p.elements.push(el);
+                                    p.updated_at = ts;
+                                    nb.updated_at = ts;
+                                }
+                            });
+                            // Step 2 snapshot: State 1 (original drawings + scribble stroke)
+                            push();
+                            notebook.update_untracked(|nb| {
+                                if let Some(p) = nb.active_page_mut() {
+                                    p.elements.retain(|e| {
+                                        e.id != scribble_id && !scribble_targets.contains(&e.id)
+                                    });
+                                    p.updated_at = ts;
+                                    nb.updated_at = ts;
+                                }
+                            });
+                            let _ = selected_ids.try_update(|sel| {
+                                sel.retain(|id| !scribble_targets.contains(id));
+                            });
+                            scene_cache_sig.set_value(None);
+                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&ov);
+                            }
+                            let _ = notebook.try_with_untracked(|nb| persist(nb));
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        } else if !was_converted {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
                             // the main canvas and the valid scene_cache bitmap BEFORE clearing
                             // the overlay so pointerup never flickers or triggers a full redraw.
@@ -5645,46 +5895,6 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
-    // Scene JSON (.excalidraw or native notebook) import
-    let on_json_import = {
-        let persist = persist_notebook.clone();
-        move |ev: web_sys::Event| {
-            let Some(input) = ev
-                .target()
-                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
-            else {
-                return;
-            };
-            let Some(files) = input.files() else {
-                return;
-            };
-            let Some(file) = files.get(0) else {
-                return;
-            };
-            input.set_value("");
-            let persist_inner = persist.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let Ok(txt_val) = JsFuture::from(file.text()).await else {
-                    return;
-                };
-                let Some(raw) = txt_val.as_string() else {
-                    return;
-                };
-                match import_notebook_or_excalidraw_json(&raw, now_ms()) {
-                    Ok(imported) => {
-                        let _ = notebook.try_set(imported.clone());
-                        let _ = selected_ids.try_set(HashSet::new());
-                        persist_inner(&imported);
-                        toast.success("Imported whiteboard scene.");
-                    }
-                    Err(e) => {
-                        toast.error(format!("Import failed: {e}"));
-                    }
-                }
-            });
-        }
-    };
-
     // Universal file / PDF picker handler
     let on_file_selected = {
         let imp = import_file.clone();
@@ -6010,13 +6220,6 @@ pub fn WhiteboardView() -> impl IntoView {
                     node_ref=file_input_ref
                     on:change=on_file_selected
                 />
-                <input
-                    type="file"
-                    accept=".json,.excalidraw,application/json"
-                    class="wb-hidden-input"
-                    node_ref=json_input_ref
-                    on:change=on_json_import
-                />
 
                 {move || drop_active.get().then(|| view! {
                     <div class="wb-drop-overlay">
@@ -6133,6 +6336,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 <canvas
                     node_ref=overlay_canvas_ref
                     class="wb-canvas wb-overlay-canvas"
+                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
+                />
+                <canvas
+                    node_ref=cursor_canvas_ref
+                    class="wb-canvas wb-cursor-canvas"
+                    aria-hidden="true"
                     style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
                 />
 
@@ -7660,34 +7869,47 @@ pub fn WhiteboardView() -> impl IntoView {
                                 <button
                                     type="button"
                                     class=move || if tool_locked.get() { "wb-dock-btn locked-on" } else { "wb-dock-btn" }
-                                    title="Keep selected tool active after drawing (Q)"
                                     aria-label="Lock tool (Q)"
                                     on:click=move |_| {
-                                        let _ = tool_locked.try_update(|v| *v = !*v);
+                                        let mut now_locked = false;
+                                        let _ = tool_locked.try_update(|v| {
+                                            *v = !*v;
+                                            now_locked = *v;
+                                        });
+                                        show_tool_tip(if now_locked {
+                                            "Tool locked — Q".to_string()
+                                        } else {
+                                            "Tool unlocked — Q".to_string()
+                                        });
                                     }
                                 >
                                     <Icon kind=IconKind::LockKeyhole size=15 />
                                     <span class="wb-dock-kbd">"Q"</span>
-                                    <span class="wb-tooltip">"Keep tool active — Q"</span>
                                 </button>
                                 <button
                                     type="button"
                                     class=move || if pen_mode.get() { "wb-dock-btn active" } else { "wb-dock-btn" }
-                                    title="Pen mode: stylus draws while finger touch pans (auto-detects stylus)"
                                     aria-label="Toggle pen mode"
                                     on:click=move |_| {
-                                        let _ = pen_mode.try_update(|v| *v = !*v);
+                                        let mut now_pen = false;
+                                        let _ = pen_mode.try_update(|v| {
+                                            *v = !*v;
+                                            now_pen = *v;
+                                        });
+                                        show_tool_tip(if now_pen {
+                                            "Pen mode on (stylus draws, touch pans)".to_string()
+                                        } else {
+                                            "Pen mode off".to_string()
+                                        });
                                     }
                                 >
                                     <Icon kind=IconKind::PenTool size=15 />
-                                    <span class="wb-tooltip">"Pen mode (stylus auto-detected)"</span>
                                 </button>
                                 <div class="wb-dock-sep" />
                                 {tools.into_iter().map(|(tool, label, badge, shortcut_hint, icon)| {
                                     let t_check = tool.clone();
                                     let t_click = tool.clone();
                                     let t_icon = tool.clone();
-                                    let t_tip = tool.clone();
                                     view! {
                                         <button
                                             type="button"
@@ -7700,7 +7922,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 };
                                                 if is_active { "wb-dock-btn active" } else { "wb-dock-btn" }
                                             }
-                                            title=format!("{label} ({shortcut_hint})")
                                             aria-label=format!("{label} ({shortcut_hint})")
                                             on:click=move |_| {
                                                 if t_click == WhiteboardTool::Select {
@@ -7711,7 +7932,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         WhiteboardTool::Select
                                                     };
                                                     let _ = last_tool.try_set(cur);
-                                                    let _ = active_tool.try_set(next);
+                                                    let _ = active_tool.try_set(next.clone());
+                                                    show_tool_tip(tool_tip_label(&next).to_string());
                                                 } else {
                                                     switch_tool(t_click.clone());
                                                 }
@@ -7728,17 +7950,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! { <Icon kind=effective_icon size=16 /> }
                                             }}
                                             <span class="wb-dock-kbd">{badge}</span>
-                                            <span class="wb-tooltip">{move || {
-                                                if t_tip == WhiteboardTool::Select {
-                                                    if active_tool.get() == WhiteboardTool::Lasso {
-                                                        "Lasso selection — click again for Selection (V/1/S)".to_string()
-                                                    } else {
-                                                        "Selection — click again for Lasso (V/1/S)".to_string()
-                                                    }
-                                                } else {
-                                                    format!("{label} — {shortcut_hint}")
-                                                }
-                                            }}</span>
                                         </button>
                                     }
                                 }).collect_view()}
@@ -7761,7 +7972,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 "wb-dock-btn"
                                             }
                                         }
-                                        title="More tools (Insert image, Frame, Sticky note, Laser, Lasso, Fill)"
                                         aria-label="More tools"
                                         on:pointerdown=move |ev: web_sys::PointerEvent| {
                                             ev.stop_propagation();
@@ -7774,8 +7984,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                     >
                                         <Icon kind=IconKind::MoreVertical size=16 />
-                                        <span class="wb-tooltip">"More tools"</span>
                                     </button>
+                                    {move || active_tool_tip.get().map(|tip| view! {
+                                        <div class="wb-tool-toast" role="status" aria-live="polite">{tip}</div>
+                                    })}
                                     {move || show_more_tools.get().then(|| view! {
                                         <div
                                             class="wb-menu wb-more-menu"
@@ -8026,6 +8238,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 <Icon kind=IconKind::Shapes size=14 />
                                                 <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
                                             </button>
+                                            <button
+                                                type="button"
+                                                class=move || if scribble_to_erase.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let _ = scribble_to_erase.try_update(|v| *v = !*v);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Eraser size=14 />
+                                                <span>{move || if scribble_to_erase.get() { "Scribble to erase: On" } else { "Scribble to erase: Off" }}</span>
+                                            </button>
 
                                             <div class="wb-menu-sep" />
                                             <div class="wb-menu-section-label">"Canvas background"</div>
@@ -8157,52 +8379,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             >
                                                 <Icon kind=IconKind::FileText size=14 />
                                                 <span>"Export Notebook as PDF"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="wb-menu-item"
-                                                on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    if let Some(nb_u) = notebook.try_get_untracked() {
-                                                        if let Some(p) = nb_u.active_page() {
-                                                            let json = export_page_to_excalidraw_json(p);
-                                                            trigger_download_bytes(json.as_bytes(), "application/json", &format!("{}.excalidraw", p.name.replace(' ', "_")));
-                                                            toast.success("Saved .excalidraw scene.");
-                                                        }
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::FileJson size=14 />
-                                                <span>"Save .excalidraw scene"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="wb-menu-item"
-                                                on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    if let Some(nb_u) = notebook.try_get_untracked() {
-                                                        if let Ok(json) = serde_json::to_string_pretty(&nb_u) {
-                                                            trigger_download_bytes(json.as_bytes(), "application/json", "notebook.pdfstudio.json");
-                                                            toast.success("Saved full notebook JSON.");
-                                                        }
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Save size=14 />
-                                                <span>"Save Notebook JSON"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="wb-menu-item"
-                                                on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    if let Some(inp) = json_input_ref.get_untracked() {
-                                                        inp.click();
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Upload size=14 />
-                                                <span>"Load .excalidraw / JSON"</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />

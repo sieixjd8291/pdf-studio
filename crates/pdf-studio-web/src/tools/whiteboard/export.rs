@@ -6,8 +6,9 @@ use super::renderer::{
     resolve_theme_stroke,
 };
 use pdf_studio_core::whiteboard::{
-    ArrowRouting, Arrowhead, ElementKind, NotebookWorkspace, StrokeStyle, TextAlign,
-    WhiteboardElement, WhiteboardPage,
+    import_notebook_or_excalidraw_json, ArrowRouting, Arrowhead, ElementKind, NotebookFolder,
+    NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardNotebook,
+    WhiteboardPage,
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
 use pdf_studio_export::zip_writer::ZipBuilder;
@@ -545,8 +546,8 @@ fn unique_zip_stem(used: &mut HashSet<String>, base: &str) -> String {
     }
 }
 
-/// Package the entire Whiteboard workspace into a single `.zip` archive organized into
-/// `<Folder>/<Notebook>/<Page>.{svg,json}` (plus `Drafts/<Page>.{svg,json}` and root `workspace.json`).
+/// Package a Whiteboard workspace (or subset) into a single `.zip` archive organized into
+/// `<Folder>/<Notebook>/<Page>.{svg,json}` plus root `workspace.json`.
 pub fn export_workspace_to_zip_bytes(
     workspace: &NotebookWorkspace,
     is_dark: bool,
@@ -584,9 +585,6 @@ pub fn export_workspace_to_zip_bytes(
     let mut pages: Vec<&WhiteboardPage> = workspace.pages.iter().collect();
     pages.sort_by(|a, b| {
         let key = |p: &WhiteboardPage| {
-            if p.is_draft {
-                return (2u8, i64::MAX, String::new(), i64::MAX, String::new(), p.order, p.name.clone());
-            }
             let book = p.notebook_id.as_deref().and_then(|id| book_map.get(id));
             let folder = book
                 .and_then(|(fid, _, _)| *fid)
@@ -609,9 +607,7 @@ pub fn export_workspace_to_zip_bytes(
     let mut used_stems: HashSet<String> = HashSet::new();
     for page in pages {
         let page_name = sanitize_zip_segment(&page.name, "Page");
-        let dir = if page.is_draft {
-            "Drafts".to_string()
-        } else if let Some((fid, _, book_name)) =
+        let dir = if let Some((fid, _, book_name)) =
             page.notebook_id.as_deref().and_then(|id| book_map.get(id))
         {
             if let Some((_, folder_name)) = fid.and_then(|id| folder_map.get(id)) {
@@ -632,6 +628,413 @@ pub fn export_workspace_to_zip_bytes(
     }
 
     Ok(zip.into_bytes())
+}
+
+/// Export a single folder (its notebooks and pages) as a `.zip` archive preserving `<Folder>/<Notebook>/<Page>`.
+pub fn export_folder_to_zip_bytes(
+    workspace: &NotebookWorkspace,
+    folder_id: &str,
+    is_dark: bool,
+) -> Result<Vec<u8>, String> {
+    let folders: Vec<NotebookFolder> = workspace
+        .folders
+        .iter()
+        .filter(|f| f.id == folder_id)
+        .cloned()
+        .collect();
+    if folders.is_empty() {
+        return Err("Folder not found".to_string());
+    }
+    let notebooks: Vec<WhiteboardNotebook> = workspace
+        .notebooks
+        .iter()
+        .filter(|b| b.folder_id.as_deref() == Some(folder_id))
+        .cloned()
+        .collect();
+    let book_ids: HashSet<&str> = notebooks.iter().map(|b| b.id.as_str()).collect();
+    let pages: Vec<WhiteboardPage> = workspace
+        .pages
+        .iter()
+        .filter(|p| p.notebook_id.as_deref().is_some_and(|id| book_ids.contains(id)))
+        .cloned()
+        .collect();
+    let mut sub = NotebookWorkspace::fresh(workspace.updated_at);
+    sub.folders = folders;
+    sub.notebooks = notebooks;
+    sub.active_page_id = pages.first().map(|p| p.id.clone());
+    sub.pages = pages;
+    export_workspace_to_zip_bytes(&sub, is_dark)
+}
+
+/// Export a single notebook (and its pages) as a `.zip` archive preserving `<Folder>/<Notebook>/<Page>`.
+pub fn export_notebook_to_zip_bytes(
+    workspace: &NotebookWorkspace,
+    notebook_id: &str,
+    is_dark: bool,
+) -> Result<Vec<u8>, String> {
+    let Some(book) = workspace.notebooks.iter().find(|b| b.id == notebook_id).cloned() else {
+        return Err("Notebook not found".to_string());
+    };
+    let folders: Vec<NotebookFolder> = book
+        .folder_id
+        .as_deref()
+        .and_then(|fid| workspace.folders.iter().find(|f| f.id == fid).cloned())
+        .into_iter()
+        .collect();
+    let pages: Vec<WhiteboardPage> = workspace
+        .pages
+        .iter()
+        .filter(|p| p.notebook_id.as_deref() == Some(notebook_id))
+        .cloned()
+        .collect();
+    let mut sub = NotebookWorkspace::fresh(workspace.updated_at);
+    sub.folders = folders;
+    sub.notebooks = vec![book];
+    sub.active_page_id = pages.first().map(|p| p.id.clone());
+    sub.pages = pages;
+    export_workspace_to_zip_bytes(&sub, is_dark)
+}
+
+/// Export a single notebook (and its pages) as a portable JSON backup.
+pub fn export_notebook_to_json(
+    workspace: &NotebookWorkspace,
+    notebook_id: &str,
+) -> Result<String, String> {
+    let Some(book) = workspace.notebooks.iter().find(|b| b.id == notebook_id).cloned() else {
+        return Err("Notebook not found".to_string());
+    };
+    let folders: Vec<NotebookFolder> = book
+        .folder_id
+        .as_deref()
+        .and_then(|fid| workspace.folders.iter().find(|f| f.id == fid).cloned())
+        .into_iter()
+        .collect();
+    let pages: Vec<WhiteboardPage> = workspace
+        .pages
+        .iter()
+        .filter(|p| p.notebook_id.as_deref() == Some(notebook_id))
+        .cloned()
+        .collect();
+    let mut sub = NotebookWorkspace::fresh(workspace.updated_at);
+    sub.folders = folders;
+    sub.notebooks = vec![book];
+    sub.active_page_id = pages.first().map(|p| p.id.clone());
+    sub.pages = pages;
+    serde_json::to_string_pretty(&sub).map_err(|e| format!("Failed to serialize notebook: {e}"))
+}
+
+/// Parse a `.json` or `.excalidraw` payload (workspace, single page, or Excalidraw scene)
+/// and validate its hierarchy.
+pub fn import_whiteboard_json(
+    raw: &str,
+    now: u64,
+    tombstones: &HashMap<String, u64>,
+) -> Result<NotebookWorkspace, String> {
+    if let Ok(mut ws) = import_notebook_or_excalidraw_json(raw, now) {
+        ws.normalize_hierarchy(tombstones);
+        return Ok(ws);
+    }
+    if let Ok(mut page) = serde_json::from_str::<WhiteboardPage>(raw) {
+        if page.id.is_empty() {
+            page.id = format!("page_imp_{now}");
+        }
+        page.is_draft = false;
+        let mut ws = NotebookWorkspace::fresh(now);
+        ws.active_page_id = Some(page.id.clone());
+        ws.pages.push(page);
+        ws.normalize_hierarchy(tombstones);
+        return Ok(ws);
+    }
+    Err("Unrecognized whiteboard or Excalidraw JSON file".to_string())
+}
+
+fn read_le_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Pure-Rust PKZIP (`STORE` method 0) entry reader matching `pdf_studio_export::zip_writer`.
+fn read_stored_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if bytes.len() < 22 {
+        return Err("Invalid ZIP archive (file too small)".to_string());
+    }
+    let min_eocd = bytes.len().saturating_sub(22 + 65535);
+    let mut eocd_pos = None;
+    let mut i = bytes.len() - 22;
+    loop {
+        if bytes.get(i..i + 4) == Some(b"PK\x05\x06") {
+            eocd_pos = Some(i);
+            break;
+        }
+        if i == min_eocd {
+            break;
+        }
+        i -= 1;
+    }
+    let eocd = eocd_pos.ok_or_else(|| "Invalid ZIP archive (missing EOCD)".to_string())?;
+    let total_entries = read_le_u16(bytes, eocd + 10).unwrap_or(0) as usize;
+    let cd_size = read_le_u32(bytes, eocd + 12).unwrap_or(0) as usize;
+    let cd_offset = read_le_u32(bytes, eocd + 16).unwrap_or(0) as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
+
+    let mut out = Vec::with_capacity(total_entries);
+    let mut cursor = cd_offset;
+    for _ in 0..total_entries {
+        if cursor + 46 > cd_end || bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
+            return Err("Corrupt ZIP central directory entry".to_string());
+        }
+        let method = read_le_u16(bytes, cursor + 10).unwrap_or(0);
+        let comp_size = read_le_u32(bytes, cursor + 20).unwrap_or(0) as usize;
+        let name_len = read_le_u16(bytes, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_le_u16(bytes, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_le_u16(bytes, cursor + 32).unwrap_or(0) as usize;
+        let local_off = read_le_u32(bytes, cursor + 42).unwrap_or(0) as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        let name_bytes = bytes
+            .get(name_start..name_end)
+            .ok_or_else(|| "Truncated ZIP filename".to_string())?;
+        let name = String::from_utf8_lossy(name_bytes)
+            .trim_start_matches('/')
+            .replace('\\', "/");
+        cursor = name_end + extra_len + comment_len;
+
+        if name.is_empty() || name.ends_with('/') {
+            continue;
+        }
+        if method != 0 {
+            return Err(format!(
+                "ZIP entry '{name}' uses compression method {method}; only uncompressed PDF Studio ZIP exports are supported"
+            ));
+        }
+        if bytes.get(local_off..local_off + 4) != Some(b"PK\x03\x04") {
+            return Err("Corrupt ZIP local file header".to_string());
+        }
+        let local_name_len = read_le_u16(bytes, local_off + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_le_u16(bytes, local_off + 28).unwrap_or(0) as usize;
+        let data_start = local_off + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| "Truncated ZIP entry payload".to_string())?;
+        out.push((name, bytes[data_start..data_end].to_vec()));
+    }
+    Ok(out)
+}
+
+/// Import a Whiteboard workspace or `<Folder>/<Notebook>/<Page>.{json,excalidraw}` tree from `.zip` bytes.
+pub fn import_workspace_from_zip_bytes(
+    bytes: &[u8],
+    now: u64,
+    tombstones: &HashMap<String, u64>,
+) -> Result<NotebookWorkspace, String> {
+    let entries = read_stored_zip_entries(bytes)?;
+    if let Some((_, manifest)) = entries
+        .iter()
+        .find(|(path, _)| path.eq_ignore_ascii_case("workspace.json"))
+    {
+        let raw = std::str::from_utf8(manifest)
+            .map_err(|_| "workspace.json is not valid UTF-8".to_string())?;
+        return import_whiteboard_json(raw, now, tombstones);
+    }
+
+    let mut ws = NotebookWorkspace::fresh(now);
+    let mut folder_by_name: HashMap<String, String> = HashMap::new();
+    let mut book_by_key: HashMap<(Option<String>, String), String> = HashMap::new();
+    let mut seq = 0u64;
+
+    for (path, data) in entries {
+        let lower = path.to_lowercase();
+        if !lower.ends_with(".json") && !lower.ends_with(".excalidraw") {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&data) else {
+            continue;
+        };
+        let Ok(parsed) = import_whiteboard_json(raw, now.saturating_add(seq), tombstones) else {
+            continue;
+        };
+
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let (folder_name, book_name, file_stem) = match parts.as_slice() {
+            [file] => (None, "Imported".to_string(), *file),
+            [book, file] => (None, (*book).to_string(), *file),
+            [folder, book, .., file] => (Some((*folder).to_string()), (*book).to_string(), *file),
+            _ => continue,
+        };
+        let fallback_title = file_stem
+            .strip_suffix(".excalidraw")
+            .or_else(|| file_stem.strip_suffix(".json"))
+            .unwrap_or(file_stem);
+
+        let folder_id = folder_name.map(|fname| {
+            folder_by_name
+                .entry(fname.clone())
+                .or_insert_with(|| {
+                    seq += 1;
+                    let id = format!("fld_zip_{now}_{seq}");
+                    let order = ws.folders.len() as i64;
+                    ws.folders
+                        .push(NotebookFolder::new(id.clone(), fname, None, order, now));
+                    id
+                })
+                .clone()
+        });
+        let book_id = book_by_key
+            .entry((folder_id.clone(), book_name.clone()))
+            .or_insert_with(|| {
+                seq += 1;
+                let id = format!("book_zip_{now}_{seq}");
+                let order = ws.notebooks.len() as i64;
+                ws.notebooks.push(WhiteboardNotebook {
+                    id: id.clone(),
+                    name: book_name,
+                    folder_id: folder_id.clone(),
+                    order,
+                    collapsed: false,
+                    updated_at: now,
+                });
+                id
+            })
+            .clone();
+
+        for mut page in parsed.pages {
+            seq += 1;
+            if page.name.trim().is_empty() || page.name == "Imported Sketch" {
+                page.name = fallback_title.to_string();
+            }
+            page.notebook_id = Some(book_id.clone());
+            page.folder_id.clone_from(&folder_id);
+            page.is_draft = false;
+            page.order = ws.pages.len() as i64;
+            page.updated_at = now;
+            if ws.active_page_id.is_none() {
+                ws.active_page_id = Some(page.id.clone());
+            }
+            ws.pages.push(page);
+        }
+    }
+
+    if ws.pages.is_empty() {
+        return Err("No whiteboard pages found inside ZIP archive".to_string());
+    }
+    ws.normalize_hierarchy(tombstones);
+    Ok(ws)
+}
+
+/// Merge an imported workspace (from `.zip`, `.json`, or `.excalidraw`) into an existing workspace
+/// without clobbering unrelated user notebooks or pages. Returns the number of pages imported.
+pub fn merge_imported_workspace(
+    target: &mut NotebookWorkspace,
+    incoming: NotebookWorkspace,
+    now: u64,
+    tombstones: &HashMap<String, u64>,
+) -> usize {
+    let mut folder_remap: HashMap<String, String> = HashMap::new();
+    for mut folder in incoming.folders {
+        if let Some(existing) = target
+            .folders
+            .iter()
+            .find(|f| f.id == folder.id || f.name.eq_ignore_ascii_case(&folder.name))
+        {
+            folder_remap.insert(folder.id, existing.id.clone());
+        } else {
+            folder.order = target
+                .folders
+                .iter()
+                .map(|f| f.order)
+                .max()
+                .unwrap_or(-1)
+                .saturating_add(1);
+            folder.updated_at = now;
+            folder_remap.insert(folder.id.clone(), folder.id.clone());
+            target.folders.push(folder);
+        }
+    }
+
+    let mut book_remap: HashMap<String, String> = HashMap::new();
+    for mut book in incoming.notebooks {
+        let mapped_folder = book
+            .folder_id
+            .as_ref()
+            .and_then(|fid| folder_remap.get(fid).cloned())
+            .or(book.folder_id);
+        if let Some(existing) = target.notebooks.iter().find(|b| {
+            b.id == book.id
+                || (b.folder_id == mapped_folder && b.name.eq_ignore_ascii_case(&book.name))
+        }) {
+            book_remap.insert(book.id, existing.id.clone());
+        } else {
+            book.folder_id = mapped_folder;
+            book.order = target
+                .notebooks
+                .iter()
+                .map(|b| b.order)
+                .max()
+                .unwrap_or(-1)
+                .saturating_add(1);
+            book.updated_at = now;
+            book_remap.insert(book.id.clone(), book.id.clone());
+            target.notebooks.push(book);
+        }
+    }
+
+    let mut first_imported: Option<String> = None;
+    let mut count = 0usize;
+    for (idx, mut page) in incoming.pages.into_iter().enumerate() {
+        let mapped_book = page
+            .notebook_id
+            .as_ref()
+            .and_then(|bid| book_remap.get(bid).cloned())
+            .or(page.notebook_id);
+        let mapped_folder = mapped_book
+            .as_ref()
+            .and_then(|bid| target.notebooks.iter().find(|b| &b.id == bid))
+            .and_then(|b| b.folder_id.clone());
+        if target.pages.iter().any(|p| p.id == page.id) {
+            page.id = format!("{}_imp_{now}_{idx}", page.id);
+        }
+        page.notebook_id = mapped_book;
+        page.folder_id = mapped_folder;
+        page.is_draft = false;
+        page.order = target
+            .pages
+            .iter()
+            .filter(|p| p.notebook_id == page.notebook_id)
+            .map(|p| p.order)
+            .max()
+            .unwrap_or(-1)
+            .saturating_add(1);
+        page.updated_at = now;
+        if first_imported.is_none() {
+            first_imported = Some(page.id.clone());
+        }
+        target.pages.push(page);
+        count += 1;
+    }
+
+    for mut note in incoming.quick_notes {
+        if !target.quick_notes.iter().any(|n| n.id == note.id) {
+            note.updated_at = now;
+            target.quick_notes.push(note);
+        }
+    }
+
+    if let Some(pid) = first_imported {
+        target.active_page_id = Some(pid);
+    }
+    target.updated_at = now;
+    target.normalize_hierarchy(tombstones);
+    count
 }
 
 pub fn trigger_download_bytes(bytes: &[u8], mime: &str, filename: &str) {
