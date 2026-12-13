@@ -555,6 +555,38 @@ impl WhiteboardPage {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeletedPageRecord {
+    pub page: WhiteboardPage,
+    #[serde(default)]
+    pub original_notebook_id: Option<String>,
+    #[serde(default)]
+    pub original_notebook_name: Option<String>,
+    #[serde(default)]
+    pub original_folder_id: Option<String>,
+    #[serde(default)]
+    pub original_folder_name: Option<String>,
+    #[serde(default)]
+    pub deleted_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickNoteRecord {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NotebookWorkspace {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -564,6 +596,10 @@ pub struct NotebookWorkspace {
     pub notebooks: Vec<WhiteboardNotebook>,
     #[serde(default)]
     pub pages: Vec<WhiteboardPage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_pages: Vec<DeletedPageRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_notes: Vec<QuickNoteRecord>,
     #[serde(default)]
     pub active_page_id: Option<String>,
     #[serde(default)]
@@ -589,6 +625,8 @@ impl NotebookWorkspace {
             notebooks: Vec::new(),
             active_page_id: None,
             pages: Vec::new(),
+            deleted_pages: Vec::new(),
+            quick_notes: Vec::new(),
             view_mode: false,
             zen_mode: false,
             updated_at: now,
@@ -596,15 +634,31 @@ impl NotebookWorkspace {
         }
     }
 
-    /// Lazily materializes a Quick Draft page on first draw/edit/import when the workspace has no pages.
+    /// Lazily materializes a page inside a default notebook when the workspace has no pages.
     pub fn ensure_active_page_mut(&mut self, now: u64) -> &mut WhiteboardPage {
         if self.pages.is_empty() {
-            let draft_num = self.pages.iter().filter(|p| p.is_draft).count() + 1;
-            let page = WhiteboardPage::new_draft(
-                format!("draft_{now}"),
-                format!("Draft {draft_num}"),
-                now,
-            );
+            let book_id = if let Some(book) = self.notebooks.first() {
+                book.id.clone()
+            } else {
+                let id = "book_root".to_string();
+                self.notebooks.push(WhiteboardNotebook {
+                    id: id.clone(),
+                    name: "Notes".to_owned(),
+                    folder_id: None,
+                    order: 0,
+                    collapsed: false,
+                    updated_at: now,
+                });
+                id
+            };
+            let folder_id = self
+                .notebooks
+                .iter()
+                .find(|b| b.id == book_id)
+                .and_then(|b| b.folder_id.clone());
+            let mut page = WhiteboardPage::new(format!("page_{now}"), "Page 1".to_string(), now);
+            page.notebook_id = Some(book_id);
+            page.folder_id = folder_id;
             self.active_page_id = Some(page.id.clone());
             self.pages.push(page);
             self.updated_at = now;
@@ -625,9 +679,8 @@ impl NotebookWorkspace {
             }
         }
         for page in &mut self.pages {
-            if page.is_draft && page.notebook_id.is_none() {
-                page.folder_id = None;
-                continue;
+            if page.is_draft {
+                page.is_draft = false;
             }
             if let Some(book) = self.notebooks.iter().find(|b| Some(&b.id) == page.notebook_id.as_ref()) {
                 page.folder_id.clone_from(&book.folder_id);
@@ -798,6 +851,61 @@ pub fn merge_notebooks(
     let mut notebooks: Vec<_> = by_id.values().copied().cloned().collect();
     notebooks.sort_by_key(|book| book.order);
 
+    let mut deleted_map: HashMap<String, DeletedPageRecord> = HashMap::new();
+    for rec in local.deleted_pages.iter().chain(&cloud.deleted_pages) {
+        if tombstones.get(&rec.page.id).copied().unwrap_or(0) >= rec.deleted_at {
+            continue;
+        }
+        match deleted_map.get(&rec.page.id) {
+            Some(existing) if existing.deleted_at >= rec.deleted_at => {}
+            _ => {
+                deleted_map.insert(rec.page.id.clone(), rec.clone());
+            }
+        }
+    }
+    pages.retain(|p| {
+        !deleted_map
+            .get(&p.id)
+            .is_some_and(|d| d.deleted_at > p.updated_at)
+    });
+    let live_pages: HashMap<&str, u64> = pages
+        .iter()
+        .map(|p| (p.id.as_str(), p.updated_at))
+        .collect();
+    let mut deleted_pages: Vec<DeletedPageRecord> = deleted_map
+        .into_values()
+        .filter(|d| {
+            !live_pages
+                .get(d.page.id.as_str())
+                .is_some_and(|&live_ts| live_ts >= d.deleted_at)
+        })
+        .collect();
+    deleted_pages.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.page.id.cmp(&b.page.id)));
+
+    let mut note_map: HashMap<String, QuickNoteRecord> = HashMap::new();
+    for note in local.quick_notes.iter().chain(&cloud.quick_notes) {
+        if tombstones.get(&note.id).copied().unwrap_or(0) >= note.updated_at {
+            continue;
+        }
+        match note_map.get(&note.id) {
+            Some(existing) if existing.updated_at >= note.updated_at => {}
+            _ => {
+                note_map.insert(note.id.clone(), note.clone());
+            }
+        }
+    }
+    let mut quick_notes: Vec<QuickNoteRecord> = note_map.into_values().collect();
+    quick_notes.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.updated_at.cmp(&a.updated_at))
+            .then(a.id.cmp(&b.id))
+    });
+
+    let active_page_id = active_page_id
+        .filter(|id| pages.iter().any(|p| p.id == *id))
+        .or_else(|| pages.first().map(|p| p.id.clone()));
+
     let mut extensions = cloud.extensions.clone();
     for (k, v) in &local.extensions {
         extensions.insert(k.clone(), v.clone());
@@ -808,6 +916,8 @@ pub fn merge_notebooks(
         folders,
         notebooks,
         pages,
+        deleted_pages,
+        quick_notes,
         active_page_id,
         view_mode: local.view_mode,
         zen_mode: local.zen_mode,
@@ -1474,9 +1584,9 @@ pub fn import_notebook_or_excalidraw_json(
         }
 
         let mut ws = NotebookWorkspace::fresh(now);
-        page.notebook_id.clone_from(&ws.pages[0].notebook_id);
         ws.active_page_id = Some(page.id.clone());
         ws.pages = vec![page];
+        ws.normalize_hierarchy(&HashMap::new());
         return Ok(ws);
     }
 
