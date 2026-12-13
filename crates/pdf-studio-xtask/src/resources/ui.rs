@@ -5655,15 +5655,18 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   min-height: 0;
   background: var(--surface);
   border-right: 1px solid var(--line);
+  overflow: visible;
   z-index: 25;
 }
 .wb-sidebar-head {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
   padding: 8px 8px 7px;
   border-bottom: 1px solid var(--line);
+  overflow: visible;
 }
 .wb-sidebar-title {
   display: flex;
@@ -6616,13 +6619,27 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .wb-sidebar-io-wrap {
-  position: relative;
+  position: static;
+  overflow: visible;
 }
 .wb-sidebar-io-menu {
-  top: calc(100% + 6px);
-  right: 0;
-  width: 224px;
-  z-index: 50;
+  top: calc(100% + 4px);
+  left: 8px;
+  right: 8px;
+  width: auto;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  z-index: 90;
+  box-sizing: border-box;
+}
+.wb-sidebar-io-menu .wb-menu-section-label {
+  padding: 4px 8px 2px;
+}
+.wb-sidebar-io-menu .wb-menu-item {
+  padding: 6px 8px;
+  gap: 7px;
+  font-size: 12px;
 }
 .wb-undo-banner {
   display: flex;
