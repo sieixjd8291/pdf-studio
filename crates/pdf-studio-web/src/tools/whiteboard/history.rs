@@ -22,6 +22,7 @@ pub struct HistoryStack {
     past: VecDeque<Vec<Arc<WhiteboardElement>>>,
     future: Vec<Vec<Arc<WhiteboardElement>>>,
     blobs: HashMap<String, StoredBlob>,
+    arc_cache: HashMap<String, (u64, Arc<WhiteboardElement>)>,
 }
 
 impl HistoryStack {
@@ -31,7 +32,7 @@ impl HistoryStack {
         }
         match self.blobs.get_mut(id) {
             Some(StoredBlob::Image(existing)) => {
-                if existing != data_url {
+                if existing.len() != data_url.len() || existing != data_url {
                     *existing = data_url.to_string();
                 }
             }
@@ -52,7 +53,9 @@ impl HistoryStack {
                     existing.resize(pages.len(), String::new());
                 }
                 for (idx, slot) in pages.iter().enumerate() {
-                    if !slot.is_empty() {
+                    if !slot.is_empty()
+                        && (existing[idx].is_empty() || existing[idx].len() != slot.len())
+                    {
                         existing[idx] = slot.clone();
                     }
                 }
@@ -67,6 +70,14 @@ impl HistoryStack {
     fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Arc<WhiteboardElement>> {
         let mut out = Vec::with_capacity(elements.len());
         for el in elements {
+            if el.updated_at != 0 {
+                if let Some((cached_ts, cached_arc)) = self.arc_cache.get(&el.id) {
+                    if *cached_ts == el.updated_at {
+                        out.push(Arc::clone(cached_arc));
+                        continue;
+                    }
+                }
+            }
             let stripped = match &el.kind {
                 ElementKind::Image {
                     data_url,
@@ -130,7 +141,12 @@ impl HistoryStack {
                 }
                 _ => el.clone(),
             };
-            out.push(Arc::new(stripped));
+            let arc = Arc::new(stripped);
+            if el.updated_at != 0 {
+                self.arc_cache
+                    .insert(el.id.clone(), (el.updated_at, Arc::clone(&arc)));
+            }
+            out.push(arc);
         }
         out
     }
@@ -206,5 +222,6 @@ impl HistoryStack {
         self.past.clear();
         self.future.clear();
         self.blobs.clear();
+        self.arc_cache.clear();
     }
 }
