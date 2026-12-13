@@ -1247,19 +1247,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                         .or_insert(v);
                                 }
                                 let mut changed = false;
+                                let is_untouched_fresh_local = !local_dirty.get_value()
+                                    && local_dirty_rev.get_value() == 0
+                                    && !cloud_nb.pages.is_empty();
                                 let _ = notebook.try_update(|local| {
-                                    let prev_updated = local.updated_at;
-                                    let prev_pages = local.pages.len();
-                                    let prev_elems: usize =
-                                        local.pages.iter().map(|p| p.elements.len()).sum();
-                                    let merged = merge_notebooks(local, &cloud_nb, &cloud_tombs);
-                                    let next_elems: usize =
-                                        merged.pages.iter().map(|p| p.elements.len()).sum();
-                                    if merged.updated_at != prev_updated
-                                        || merged.pages.len() != prev_pages
-                                        || next_elems != prev_elems
-                                        || show_syncing
-                                    {
+                                    let prev_json = serde_json::to_string(local).ok();
+                                    let local_is_blank_default = is_untouched_fresh_local
+                                        && local.pages.len() == 1
+                                        && local.pages[0].elements.is_empty()
+                                        && local.folders.is_empty()
+                                        && local.notebooks.len() <= 1
+                                        && local.deleted_pages.is_empty()
+                                        && local.quick_notes.is_empty();
+                                    let merged = if local_is_blank_default {
+                                        let mut adopted = cloud_nb.clone();
+                                        adopted.normalize_hierarchy(&cloud_tombs);
+                                        adopted
+                                    } else {
+                                        merge_notebooks(local, &cloud_nb, &cloud_tombs)
+                                    };
+                                    let next_json = serde_json::to_string(&merged).ok();
+                                    if next_json != prev_json || show_syncing {
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
                                         save_local_notebook(&merged);

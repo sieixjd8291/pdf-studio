@@ -849,7 +849,7 @@ async fn upload_storage_file_with_etag(
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
         let _ = headers.set("Content-Type", "application/gzip");
         let _ = headers.set("x-upsert", "true");
-        let _ = headers.set("cache-control", "no-cache, no-store, max-age=0");
+        let _ = headers.set("cache-control", "0");
         opts.set_headers(&headers);
         opts.set_body(&u8_arr.into());
 
@@ -867,9 +867,12 @@ async fn upload_storage_file_with_etag(
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
-            && matches!(refresh_supabase_session().await, Ok(Some(_)))
         {
-            continue;
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
         }
         return Err(format!("Could not save workspace file (HTTP {status})."));
     }
@@ -891,7 +894,10 @@ async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
         let _ = refresh_supabase_session().await;
     }
     let win = web_sys::window()?;
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{file_id}");
+    let url = format!(
+        "{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{file_id}?t={}",
+        now_ms()
+    );
 
     for attempt in 0..2 {
         let opts = web_sys::RequestInit::new();
@@ -906,7 +912,6 @@ async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
         let _ = headers.set("apikey", &anon_key);
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
-        let _ = headers.set("Cache-Control", "no-cache");
         opts.set_headers(&headers);
 
         let req = web_sys::Request::new_with_str_and_init(&url, &opts).ok()?;
@@ -922,9 +927,12 @@ async fn download_storage_file(uid: &str, file_id: &str) -> Option<String> {
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
-            && matches!(refresh_supabase_session().await, Ok(Some(_)))
         {
-            continue;
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
         }
         break;
     }
@@ -1139,8 +1147,10 @@ pub async fn load_cloud_notebook_conditional(
     let Some(win) = web_sys::window() else {
         return CloudNotebookFetch::Error("Window unavailable".into());
     };
-    let url =
-        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{CLOUD_NOTEBOOK_FILE_ID}");
+    let url = format!(
+        "{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{CLOUD_NOTEBOOK_FILE_ID}?t={}",
+        now_ms()
+    );
 
     for attempt in 0..2 {
         let opts = web_sys::RequestInit::new();
@@ -1157,12 +1167,6 @@ pub async fn load_cloud_notebook_conditional(
         let _ = headers.set("apikey", &anon_key);
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
-        let _ = headers.set("Cache-Control", "no-cache");
-        if let Some(etag) = known_etag {
-            if !etag.is_empty() {
-                let _ = headers.set("If-None-Match", etag);
-            }
-        }
         opts.set_headers(&headers);
 
         let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) else {
@@ -1183,6 +1187,11 @@ pub async fn load_cloud_notebook_conditional(
         }
         if resp.ok() {
             let etag = resp.headers().get("etag").ok().flatten();
+            if let (Some(known), Some(remote)) = (known_etag.filter(|s| !s.is_empty()), etag.as_deref()) {
+                if known == remote {
+                    return CloudNotebookFetch::NotModified;
+                }
+            }
             let Ok(buf_promise) = resp.array_buffer() else {
                 return CloudNotebookFetch::Error("Failed to read body".into());
             };
@@ -1208,9 +1217,12 @@ pub async fn load_cloud_notebook_conditional(
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
-            && matches!(refresh_supabase_session().await, Ok(Some(_)))
         {
-            continue;
+            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
+            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
+            if refreshed || token_changed {
+                continue;
+            }
         }
         return CloudNotebookFetch::Error(format!("Cloud fetch failed (HTTP {status})."));
     }
@@ -1273,7 +1285,7 @@ pub fn flush_cloud_notebook_keepalive(
     let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
     let _ = headers.set("Content-Type", "application/gzip");
     let _ = headers.set("x-upsert", "true");
-    let _ = headers.set("cache-control", "no-cache, no-store, max-age=0");
+    let _ = headers.set("cache-control", "0");
     opts.set_headers(&headers);
     opts.set_body(&u8_arr.into());
 
@@ -1379,7 +1391,10 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                     )
                 }
                 CloudNotebookFetch::NotModified | CloudNotebookFetch::NotFound => (payload, None),
-                CloudNotebookFetch::Error(_) => (payload, None),
+                CloudNotebookFetch::Error(err) => {
+                    cb(Err(err));
+                    continue;
+                }
             };
             let uploaded_ts = to_upload.notebook.updated_at;
             match serde_json::to_string(&to_upload) {
