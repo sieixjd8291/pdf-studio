@@ -2868,6 +2868,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let slider_drag_pushed: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let inspector_preview_tick = RwSignal::new(0u32);
     let preview_selected_elements = {
         let push = push_history;
         let pushed_flag = slider_drag_pushed.clone();
@@ -2895,6 +2896,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     nb.updated_at = ts;
                 }
             });
+            let _ = inspector_preview_tick.try_update(|t| *t = t.wrapping_add(1));
             redraw();
         }
     };
@@ -8412,151 +8414,352 @@ pub fn WhiteboardView() -> impl IntoView {
                         )
                     });
 
+                    // Effective inspector values: reflect active selection when non-empty,
+                    // otherwise fall back to future drawing defaults.
+                    #[derive(Clone, PartialEq)]
+                    struct InspectorValues {
+                        stroke_color: String,
+                        fill_color: String,
+                        fill_style: FillStyle,
+                        stroke_width: f64,
+                        stroke_style: StrokeStyle,
+                        simulate_pressure: bool,
+                        roughness: u8,
+                        roundness: f64,
+                        opacity: f64,
+                        routing: ArrowRouting,
+                        start_head: Arrowhead,
+                        end_head: Arrowhead,
+                        font_size: f64,
+                        font_family: FontFamily,
+                        text_align: TextAlign,
+                    }
+
+                    let inspector_vals = Memo::new(move |_| {
+                        let _ = inspector_preview_tick.get();
+                        let sel = selected_ids.get();
+                        let def_style = default_style.get();
+                        let mut vals = InspectorValues {
+                            stroke_color: def_style.stroke_color,
+                            fill_color: def_style.fill_color,
+                            fill_style: def_style.fill_style,
+                            stroke_width: def_style.stroke_width,
+                            stroke_style: def_style.stroke_style,
+                            simulate_pressure: pressure_enabled.get(),
+                            roughness: def_style.roughness,
+                            roundness: def_style.roundness,
+                            opacity: def_style.opacity,
+                            routing: default_routing.get(),
+                            start_head: default_start_head.get(),
+                            end_head: default_end_head.get(),
+                            font_size: default_font_size.get(),
+                            font_family: default_font_family.get(),
+                            text_align: default_text_align.get(),
+                        };
+                        if !sel.is_empty() {
+                            let nb_now = notebook.get();
+                            if let Some(p) = nb_now.active_page() {
+                                let selected: Vec<&WhiteboardElement> = p
+                                    .elements
+                                    .iter()
+                                    .filter(|e| sel.contains(&e.id))
+                                    .collect();
+                                if let Some(first) = selected.first() {
+                                    vals.opacity = first.style.opacity;
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Freehand { .. }
+                                                | ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::Line { .. }
+                                                | ElementKind::Arrow { .. }
+                                                | ElementKind::Text { .. }
+                                                | ElementKind::StickyNote { .. }
+                                        )
+                                    }) {
+                                        vals.stroke_color = el.style.stroke_color.clone();
+                                    } else {
+                                        vals.stroke_color = first.style.stroke_color.clone();
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Freehand { .. }
+                                                | ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::Line { .. }
+                                                | ElementKind::Arrow { .. }
+                                        )
+                                    }) {
+                                        vals.stroke_width = el.style.stroke_width;
+                                        vals.stroke_style = el.style.stroke_style;
+                                    }
+                                    if let Some(el) = selected
+                                        .iter()
+                                        .find(|e| matches!(e.kind, ElementKind::Freehand { .. }))
+                                    {
+                                        vals.simulate_pressure = el.style.simulate_pressure;
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::StickyNote { .. }
+                                        )
+                                    }) {
+                                        vals.fill_color = el.style.fill_color.clone();
+                                        vals.fill_style = el.style.fill_style;
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                                | ElementKind::Line { .. }
+                                                | ElementKind::Arrow { .. }
+                                        )
+                                    }) {
+                                        vals.roughness = el.style.roughness;
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. }
+                                        )
+                                    }) {
+                                        vals.roundness = el.style.roundness;
+                                    }
+                                    if let Some(el) = selected
+                                        .iter()
+                                        .find(|e| matches!(e.kind, ElementKind::Arrow { .. }))
+                                    {
+                                        if let ElementKind::Arrow {
+                                            routing,
+                                            start_head,
+                                            end_head,
+                                            ..
+                                        } = &el.kind
+                                        {
+                                            vals.routing = *routing;
+                                            vals.start_head = *start_head;
+                                            vals.end_head = *end_head;
+                                        }
+                                    }
+                                    if let Some(el) = selected.iter().find(|e| {
+                                        matches!(
+                                            e.kind,
+                                            ElementKind::Text { .. }
+                                                | ElementKind::StickyNote { .. }
+                                        )
+                                    }) {
+                                        match &el.kind {
+                                            ElementKind::Text {
+                                                font_size,
+                                                font_family,
+                                                align,
+                                                ..
+                                            }
+                                            | ElementKind::StickyNote {
+                                                font_size,
+                                                font_family,
+                                                align,
+                                                ..
+                                            } => {
+                                                vals.font_size = *font_size;
+                                                vals.font_family = *font_family;
+                                                vals.text_align = *align;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        vals
+                    });
+
                     view! {
                         <aside class="wb-props" aria-label="Element properties">
-                            // Stroke Color
-                            <div class="wb-prop-group">
-                                <span class="wb-prop-label">"Stroke"</span>
-                                <div class="wb-swatches">
-                                    {STROKE_SWATCHES.into_iter().map(|c| {
-                                        let u = upd_stroke.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if default_style.get().stroke_color == c { "wb-swatch active" } else { "wb-swatch" }
-                                                style:background-color=c
-                                                title=c
-                                                on:click=move |_| {
-                                                    let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
-                                                    u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
-                                                }
-                                            />
-                                        }
-                                    }).collect_view()}
-                                    <div class="wb-swatch-sep" aria-hidden="true" />
-                                    <button
-                                        type="button"
-                                        class=move || {
-                                            let open = open_color_popover.get() == Some("stroke");
-                                            let is_tr = default_style.get().stroke_color == "transparent";
-                                            match (open, is_tr) {
-                                                (true, true) => "wb-color-trigger transparent open",
-                                                (true, false) => "wb-color-trigger open",
-                                                (false, true) => "wb-color-trigger transparent",
-                                                (false, false) => "wb-color-trigger",
-                                            }
-                                        }
-                                        style:background-color=move || {
-                                            let c = default_style.get().stroke_color;
-                                            if c == "transparent" { String::new() } else { c }
-                                        }
-                                        title="Open stroke color presets, shades & custom wheel"
-                                        aria-label="Open stroke color picker"
-                                        on:click=move |_| {
-                                            let _ = open_color_popover.try_update(|v| {
-                                                *v = if *v == Some("stroke") { None } else { Some("stroke") };
-                                            });
-                                        }
-                                    />
-                                </div>
-                                {move || {
-                                    let u_preset = upd_stroke.clone();
-                                    let u_shade = upd_stroke.clone();
-                                    let u_hex = upd_stroke_pick.clone();
-                                    let u_wheel = upd_stroke_pick.clone();
-                                    (open_color_popover.get() == Some("stroke")).then(move || {
-                                        let active_col = default_style.get().stroke_color;
-                                        let shades = shades_for_color(&active_col);
-                                        view! {
-                                            <div class="wb-color-popover">
-                                                <span class="wb-color-pop-title">"Colors"</span>
-                                                <div class="wb-color-grid">
-                                                    {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
-                                                        let u = u_preset.clone();
-                                                        let is_tr = stroke_hex == "transparent";
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class=move || {
-                                                                    let active = default_style.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
-                                                                    match (active, is_tr) {
-                                                                        (true, true) => "wb-swatch transparent active",
-                                                                        (true, false) => "wb-swatch active",
-                                                                        (false, true) => "wb-swatch transparent",
-                                                                        (false, false) => "wb-swatch",
-                                                                    }
-                                                                }
-                                                                style:background-color=if is_tr { "" } else { stroke_hex }
-                                                                title=name
-                                                                on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
-                                                                    u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
-                                                                }
-                                                            />
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                                <span class="wb-color-pop-title">"Shades"</span>
-                                                <div class="wb-shade-row">
-                                                    {shades.into_iter().enumerate().map(|(idx, sh)| {
-                                                        let u = u_shade.clone();
-                                                        let sh_click = sh.clone();
-                                                        let sh_cls = sh.clone();
-                                                        let sh_bg = sh.clone();
-                                                        let lbl = format!("S{}", idx + 1);
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class=move || if default_style.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
-                                                                style:background-color=sh_bg
-                                                                title=sh
-                                                                on:click=move |_| {
-                                                                    let c = sh_click.clone();
-                                                                    let c2 = c.clone();
-                                                                    let _ = default_style.try_update(|s| s.stroke_color = c);
-                                                                    u(Rc::new(move |el| el.style.stroke_color = c2.clone()));
-                                                                }
-                                                            >{lbl}</button>
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                                <span class="wb-color-pop-title">"Hex code & Custom wheel"</span>
-                                                <div class="wb-hex-row">
-                                                    <input
-                                                        type="text"
-                                                        class="wb-hex-input"
-                                                        aria-label="Stroke hex color"
-                                                        prop:value=move || default_style.get().stroke_color
-                                                        on:change=move |ev| {
-                                                            let raw = event_target_value(&ev).trim().to_string();
-                                                            if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
-                                                                let c2 = raw.clone();
-                                                                let _ = default_style.try_update(|s| s.stroke_color = raw);
-                                                                u_hex(Rc::new(move |el| el.style.stroke_color = c2.clone()));
+                            // Stroke Color (hidden for pure media selections like Image/PDF/FileCard)
+                            {move || {
+                                let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky) = prop_ctx.get();
+                                let show_stroke = has_pen || has_shape || has_line || has_arrow || has_text || has_sticky;
+                                let u_stroke = upd_stroke.clone();
+                                let u_stroke_pick = upd_stroke_pick.clone();
+                                show_stroke.then(move || {
+                                    let u_pop = u_stroke.clone();
+                                    let u_pick_pop = u_stroke_pick.clone();
+                                    view! {
+                                    <div class="wb-prop-group">
+                                        <span class="wb-prop-label">"Stroke"</span>
+                                        <div class="wb-swatches">
+                                            {STROKE_SWATCHES.into_iter().map(|c| {
+                                                let u = u_stroke.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if inspector_vals.get().stroke_color.eq_ignore_ascii_case(c) { "wb-swatch active" } else { "wb-swatch" }
+                                                        style:background-color=c
+                                                        title=c
+                                                        on:click=move |_| {
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
                                                             }
                                                         }
                                                     />
-                                                    <input
-                                                        type="color"
-                                                        class="wb-color-picker"
-                                                        title="Custom color wheel"
-                                                        prop:value=move || {
-                                                            let sc = default_style.get().stroke_color;
-                                                            if sc == "transparent" { "#1e1e1e".to_string() } else { sc }
-                                                        }
-                                                        on:input=move |ev| {
-                                                            let c = event_target_value(&ev);
-                                                            let c2 = c.clone();
-                                                            let _ = default_style.try_update(|s| s.stroke_color = c);
-                                                            u_wheel(Rc::new(move |el| el.style.stroke_color = c2.clone()));
-                                                        }
-                                                    />
-                                                </div>
-                                            </div>
-                                        }
-                                    })
-                                }}
-                            </div>
+                                                }
+                                            }).collect_view()}
+                                            <div class="wb-swatch-sep" aria-hidden="true" />
+                                            <button
+                                                type="button"
+                                                class=move || {
+                                                    let open = open_color_popover.get() == Some("stroke");
+                                                    let is_tr = inspector_vals.get().stroke_color == "transparent";
+                                                    match (open, is_tr) {
+                                                        (true, true) => "wb-color-trigger transparent open",
+                                                        (true, false) => "wb-color-trigger open",
+                                                        (false, true) => "wb-color-trigger transparent",
+                                                        (false, false) => "wb-color-trigger",
+                                                    }
+                                                }
+                                                style:background-color=move || {
+                                                    let c = inspector_vals.get().stroke_color;
+                                                    if c == "transparent" { String::new() } else { c }
+                                                }
+                                                title="Open stroke color presets, shades & custom wheel"
+                                                aria-label="Open stroke color picker"
+                                                on:click=move |_| {
+                                                    let _ = open_color_popover.try_update(|v| {
+                                                        *v = if *v == Some("stroke") { None } else { Some("stroke") };
+                                                    });
+                                                }
+                                            />
+                                        </div>
+                                        {move || {
+                                            let u_preset = u_pop.clone();
+                                            let u_shade = u_pop.clone();
+                                            let u_hex = u_pick_pop.clone();
+                                            let u_wheel = u_pick_pop.clone();
+                                            (open_color_popover.get() == Some("stroke")).then(move || {
+                                                let active_col = inspector_vals.get().stroke_color;
+                                                let shades = shades_for_color(&active_col);
+                                                view! {
+                                                    <div class="wb-color-popover">
+                                                        <span class="wb-color-pop-title">"Colors"</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
+                                                                let u = u_preset.clone();
+                                                                let is_tr = stroke_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = inspector_vals.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { stroke_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                        <span class="wb-color-pop-title">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_shade.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if inspector_vals.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        title=sh
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = c.clone()));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                        <span class="wb-color-pop-title">"Hex code & Custom wheel"</span>
+                                                        <div class="wb-hex-row">
+                                                            <input
+                                                                type="text"
+                                                                class="wb-hex-input"
+                                                                aria-label="Stroke hex color"
+                                                                prop:value=move || inspector_vals.get().stroke_color
+                                                                on:change=move |ev| {
+                                                                    let raw = event_target_value(&ev).trim().to_string();
+                                                                    if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                            let _ = default_style.try_update(|s| s.stroke_color = raw);
+                                                                        } else {
+                                                                            u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            />
+                                                            <input
+                                                                type="color"
+                                                                class="wb-color-picker"
+                                                                title="Custom color wheel"
+                                                                prop:value=move || {
+                                                                    let sc = inspector_vals.get().stroke_color;
+                                                                    if sc == "transparent" { "#1e1e1e".to_string() } else { sc }
+                                                                }
+                                                                on:input=move |ev| {
+                                                                    let c = event_target_value(&ev);
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                    } else {
+                                                                        u_wheel(Rc::new(move |el| el.style.stroke_color = c.clone()));
+                                                                    }
+                                                                }
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })
+                                        }}
+                                    </div>
+                                    }
+                                })
+                            }}
 
                             // Background Fill (+ Fill Style only for shapes)
                             {move || {
@@ -8579,7 +8782,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     <button
                                                         type="button"
                                                         class=move || {
-                                                            let active = default_style.get().fill_color == c;
+                                                            let active = inspector_vals.get().fill_color.eq_ignore_ascii_case(c);
                                                             match (active, is_tr) {
                                                                 (true, true) => "wb-swatch transparent active",
                                                                 (true, false) => "wb-swatch active",
@@ -8590,8 +8793,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         style:background-color=if is_tr { "" } else { c }
                                                         title=c
                                                         on:click=move |_| {
-                                                            let _ = default_style.try_update(|s| s.fill_color = c.to_string());
-                                                            u(Rc::new(move |el| el.style.fill_color = c.to_string()));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.fill_color = c.to_string());
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.fill_color = c.to_string()));
+                                                            }
                                                         }
                                                     />
                                                 }
@@ -8601,7 +8807,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 type="button"
                                                 class=move || {
                                                     let open = open_color_popover.get() == Some("fill");
-                                                    let is_tr = default_style.get().fill_color == "transparent";
+                                                    let is_tr = inspector_vals.get().fill_color == "transparent";
                                                     match (open, is_tr) {
                                                         (true, true) => "wb-color-trigger transparent open",
                                                         (true, false) => "wb-color-trigger open",
@@ -8610,7 +8816,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     }
                                                 }
                                                 style:background-color=move || {
-                                                    let c = default_style.get().fill_color;
+                                                    let c = inspector_vals.get().fill_color;
                                                     if c == "transparent" { String::new() } else { c }
                                                 }
                                                 title="Open background color presets, shades & custom wheel"
@@ -8628,7 +8834,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                             let u_hex = u_fill_pick_pop.clone();
                                             let u_wheel = u_fill_pick_pop.clone();
                                             (open_color_popover.get() == Some("fill")).then(move || {
-                                                let active_col = default_style.get().fill_color;
+                                                let active_col = inspector_vals.get().fill_color;
                                                 let shades = shades_for_color(&active_col);
                                                 view! {
                                                     <div class="wb-color-popover">
@@ -8641,7 +8847,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     <button
                                                                         type="button"
                                                                         class=move || {
-                                                                            let active = default_style.get().fill_color.eq_ignore_ascii_case(fill_hex);
+                                                                            let active = inspector_vals.get().fill_color.eq_ignore_ascii_case(fill_hex);
                                                                             match (active, is_tr) {
                                                                                 (true, true) => "wb-swatch transparent active",
                                                                                 (true, false) => "wb-swatch active",
@@ -8652,8 +8858,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         style:background-color=if is_tr { "" } else { fill_hex }
                                                                         title=name
                                                                         on:click=move |_| {
-                                                                            let _ = default_style.try_update(|s| s.fill_color = fill_hex.to_string());
-                                                                            u(Rc::new(move |el| el.style.fill_color = fill_hex.to_string()));
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.fill_color = fill_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = fill_hex.to_string()));
+                                                                            }
                                                                         }
                                                                     />
                                                                 }
@@ -8670,14 +8879,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 view! {
                                                                     <button
                                                                         type="button"
-                                                                        class=move || if default_style.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        class=move || if inspector_vals.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
                                                                         style:background-color=sh_bg
                                                                         title=sh
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
-                                                                            let c2 = c.clone();
-                                                                            let _ = default_style.try_update(|s| s.fill_color = c);
-                                                                            u(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_style.try_update(|s| s.fill_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = c.clone()));
+                                                                            }
                                                                         }
                                                                     >{lbl}</button>
                                                                 }
@@ -8689,13 +8900,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 type="text"
                                                                 class="wb-hex-input"
                                                                 aria-label="Background hex color"
-                                                                prop:value=move || default_style.get().fill_color
+                                                                prop:value=move || inspector_vals.get().fill_color
                                                                 on:change=move |ev| {
                                                                     let raw = event_target_value(&ev).trim().to_string();
                                                                     if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
-                                                                        let c2 = raw.clone();
-                                                                        let _ = default_style.try_update(|s| s.fill_color = raw);
-                                                                        u_hex(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                            let _ = default_style.try_update(|s| s.fill_color = raw);
+                                                                        } else {
+                                                                            u_hex(Rc::new(move |el| el.style.fill_color = raw.clone()));
+                                                                        }
                                                                     }
                                                                 }
                                                             />
@@ -8704,14 +8917,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 class="wb-color-picker"
                                                                 title="Custom color wheel"
                                                                 prop:value=move || {
-                                                                    let fc = default_style.get().fill_color;
+                                                                    let fc = inspector_vals.get().fill_color;
                                                                     if fc == "transparent" { "#ffffff".to_string() } else { fc }
                                                                 }
                                                                 on:input=move |ev| {
                                                                     let c = event_target_value(&ev);
-                                                                    let c2 = c.clone();
-                                                                    let _ = default_style.try_update(|s| s.fill_color = c);
-                                                                    u_wheel(Rc::new(move |el| el.style.fill_color = c2.clone()));
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.fill_color = c);
+                                                                    } else {
+                                                                        u_wheel(Rc::new(move |el| el.style.fill_color = c.clone()));
+                                                                    }
                                                                 }
                                                             />
                                                         </div>
@@ -8732,12 +8947,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         view! {
                                                             <button
                                                                 type="button"
-                                                                class=move || if default_style.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                                class=move || if inspector_vals.get().fill_style == fs { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                                 title=lbl
                                                                 aria-label=lbl
                                                                 on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.fill_style = fs);
-                                                                    u(Rc::new(move |el| el.style.fill_style = fs));
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.fill_style = fs);
+                                                                    } else {
+                                                                        u(Rc::new(move |el| el.style.fill_style = fs));
+                                                                    }
                                                                 }
                                                             ><Icon kind=icon size=15 /></button>
                                                         }
@@ -8750,19 +8968,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                 })
                             }}
 
-                            // Stroke / Brush Width (Presets + Custom Number & Slider) + Stroke Style (shapes/lines)
+                            // Stroke / Brush Width (Presets + Custom Number & Slider) + Explicit Stroke Style
                             {move || {
                                 let (has_pen, has_shape, has_line, has_arrow, _, _) = prop_ctx.get();
                                 let show_width = has_pen || has_shape || has_line || has_arrow;
-                                let show_stroke_style = has_shape || has_line || has_arrow;
+                                let is_pen_only = has_pen && !(has_shape || has_line || has_arrow);
                                 let u_sw = update_stroke.clone();
                                 let u_sw_num = upd_sw_num.clone();
                                 let u_ss = update_stroke.clone();
                                 show_width.then(move || view! {
                                     <div class="wb-prop-group">
                                         <div class="wb-prop-label">
-                                            <span>{if has_pen && !show_stroke_style { "Brush width" } else { "Stroke width" }}</span>
-                                            <span>{move || format!("{:.1}px", default_style.get().stroke_width)}</span>
+                                            <span>{if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
+                                            <span>{move || format!("{:.1}px", inspector_vals.get().stroke_width)}</span>
                                         </div>
                                         <div class="wb-seg wb-seg-3">
                                             {[(1.5, "Thin", IconKind::StrokeThin), (2.5, "Bold", IconKind::StrokeBold), (4.5, "Extra bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
@@ -8770,12 +8988,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if (default_style.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if (inspector_vals.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         title=lbl
                                                         aria-label=lbl
                                                         on:click=move |_| {
-                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                            u(Rc::new(move |el| el.style.stroke_width = w));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.stroke_width = w));
+                                                            }
                                                         }
                                                     ><Icon kind=icon size=16 /></button>
                                                 }
@@ -8790,7 +9011,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 max="32"
                                                 step="0.5"
                                                 aria-label="Custom brush width slider"
-                                                prop:value=move || format!("{:.1}", default_style.get().stroke_width.clamp(1.0, 32.0))
+                                                prop:value=move || format!("{:.1}", inspector_vals.get().stroke_width.clamp(1.0, 32.0))
                                                 on:pointerdown=move |ev: web_sys::PointerEvent| {
                                                     ev.stop_propagation();
                                                 }
@@ -8800,8 +9021,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 on:input=move |ev| {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
-                                                        let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                        upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
+                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                        } else {
+                                                            upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
+                                                        }
                                                     }
                                                 }
                                                 on:change=move |_| {
@@ -8815,38 +9039,42 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 step="0.5"
                                                 aria-label="Custom brush width value"
                                                 style="width:48px;height:24px;padding:0 4px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:11px;text-align:center;"
-                                                prop:value=move || format!("{}", (default_style.get().stroke_width * 10.0).round() / 10.0)
+                                                prop:value=move || format!("{}", (inspector_vals.get().stroke_width * 10.0).round() / 10.0)
                                                 on:input=move |ev| {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
-                                                        let _ = default_style.try_update(|s| s.stroke_width = w);
-                                                        u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
+                                                        if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                        } else {
+                                                            u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
+                                                        }
                                                     }
                                                 }
                                             />
                                         </div>
-                                        {show_stroke_style.then(move || {
-                                            let u_s = u_ss.clone();
-                                            view! {
-                                                <div class="wb-seg wb-seg-3" style="margin-top:6px;">
-                                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
-                                                        let u = u_s.clone();
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class=move || if default_style.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
-                                                                title=lbl
-                                                                aria-label=lbl
-                                                                on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.stroke_style = ss);
-                                                                    u(Rc::new(move |el| el.style.stroke_style = ss));
-                                                                }
-                                                            ><Icon kind=icon size=16 /></button>
+                                    </div>
+                                    <div class="wb-prop-group">
+                                        <span class="wb-prop-label">"Stroke style"</span>
+                                        <div class="wb-seg wb-seg-3">
+                                            {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, icon)| {
+                                                let u = u_ss.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if inspector_vals.get().stroke_style == ss { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        title=lbl
+                                                        aria-label=lbl
+                                                        on:click=move |_| {
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.stroke_style = ss);
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.stroke_style = ss));
+                                                            }
                                                         }
-                                                    }).collect_view()}
-                                                </div>
-                                            }
-                                        })}
+                                                    ><Icon kind=icon size=16 /></button>
+                                                }
+                                            }).collect_view()}
+                                        </div>
                                     </div>
                                 })
                             }}
@@ -8862,26 +9090,32 @@ pub fn WhiteboardView() -> impl IntoView {
                                         <div class="wb-seg wb-seg-2">
                                             <button
                                                 type="button"
-                                                class=move || if pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                class=move || if inspector_vals.get().simulate_pressure { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                 title="Pressure sensitivity on (variable width)"
                                                 aria-label="Pressure sensitivity on"
                                                 on:click=move |_| {
-                                                    pressure_manual_uniform.set_value(false);
-                                                    let _ = pressure_enabled.try_set(true);
-                                                    let _ = default_style.try_update(|s| s.simulate_pressure = true);
-                                                    u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                        pressure_manual_uniform.set_value(false);
+                                                        let _ = pressure_enabled.try_set(true);
+                                                        let _ = default_style.try_update(|s| s.simulate_pressure = true);
+                                                    } else {
+                                                        u_press_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                    }
                                                 }
                                             ><Icon kind=IconKind::PressureVariable size=16 /></button>
                                             <button
                                                 type="button"
-                                                class=move || if !pressure_enabled.get() { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                class=move || if !inspector_vals.get().simulate_pressure { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                 title="Uniform stroke width (pressure off)"
                                                 aria-label="Uniform stroke width"
                                                 on:click=move |_| {
-                                                    pressure_manual_uniform.set_value(true);
-                                                    let _ = pressure_enabled.try_set(false);
-                                                    let _ = default_style.try_update(|s| s.simulate_pressure = false);
-                                                    u_press_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                        pressure_manual_uniform.set_value(true);
+                                                        let _ = pressure_enabled.try_set(false);
+                                                        let _ = default_style.try_update(|s| s.simulate_pressure = false);
+                                                    } else {
+                                                        u_press_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                    }
                                                 }
                                             ><Icon kind=IconKind::PressureUniform size=16 /></button>
                                         </div>
@@ -8904,12 +9138,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_style.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().roughness == r { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         title=lbl
                                                         aria-label=lbl
                                                         on:click=move |_| {
-                                                            let _ = default_style.try_update(|s| s.roughness = r);
-                                                            u(Rc::new(move |el| el.style.roughness = r));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_style.try_update(|s| s.roughness = r);
+                                                            } else {
+                                                                u(Rc::new(move |el| el.style.roughness = r));
+                                                            }
                                                         }
                                                     ><Icon kind=icon size=16 /></button>
                                                 }
@@ -8924,12 +9161,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         view! {
                                                             <button
                                                                 type="button"
-                                                                class=move || if (default_style.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                                class=move || if (inspector_vals.get().roundness - rd).abs() < 0.5 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                                 title=lbl
                                                                 aria-label=lbl
                                                                 on:click=move |_| {
-                                                                    let _ = default_style.try_update(|s| s.roundness = rd);
-                                                                    u(Rc::new(move |el| el.style.roundness = rd));
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        let _ = default_style.try_update(|s| s.roundness = rd);
+                                                                    } else {
+                                                                        u(Rc::new(move |el| el.style.roundness = rd));
+                                                                    }
                                                                 }
                                                             ><Icon kind=icon size=16 /></button>
                                                         }
@@ -8956,14 +9196,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_routing.get() == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().routing == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_routing.try_set(rt);
-                                                            u(Rc::new(move |el| {
-                                                                if let ElementKind::Arrow { routing, .. } = &mut el.kind {
-                                                                    *routing = rt;
-                                                                }
-                                                            }));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_routing.try_set(rt);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    if let ElementKind::Arrow { routing, .. } = &mut el.kind {
+                                                                        *routing = rt;
+                                                                    }
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8975,14 +9218,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_start_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().start_head == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_start_head.try_set(ah);
-                                                            u(Rc::new(move |el| {
-                                                                if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
-                                                                    *start_head = ah;
-                                                                }
-                                                            }));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_start_head.try_set(ah);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
+                                                                        *start_head = ah;
+                                                                    }
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -8994,14 +9240,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_end_head.get() == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().end_head == ah { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_end_head.try_set(ah);
-                                                            u(Rc::new(move |el| {
-                                                                if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
-                                                                    *end_head = ah;
-                                                                }
-                                                            }));
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_end_head.try_set(ah);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
+                                                                        *end_head = ah;
+                                                                    }
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -9028,25 +9277,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if (default_font_size.get() - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if (inspector_vals.get().font_size - fs).abs() < 1.0 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_font_size.try_set(fs);
-                                                            u(Rc::new(move |el| {
-                                                                let mut is_text = false;
-                                                                match &mut el.kind {
-                                                                    ElementKind::Text { font_size, .. } => {
-                                                                        *font_size = fs;
-                                                                        is_text = true;
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_font_size.try_set(fs);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    let mut is_text = false;
+                                                                    match &mut el.kind {
+                                                                        ElementKind::Text { font_size, .. } => {
+                                                                            *font_size = fs;
+                                                                            is_text = true;
+                                                                        }
+                                                                        ElementKind::StickyNote { font_size, .. } => {
+                                                                            *font_size = fs;
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    ElementKind::StickyNote { font_size, .. } => {
-                                                                        *font_size = fs;
+                                                                    if is_text {
+                                                                        sync_text_element_bounds(el);
                                                                     }
-                                                                    _ => {}
-                                                                }
-                                                                if is_text {
-                                                                    sync_text_element_bounds(el);
-                                                                }
-                                                            }));
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -9058,25 +9310,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_font_family.get() == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().font_family == ff { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_font_family.try_set(ff);
-                                                            u(Rc::new(move |el| {
-                                                                let mut is_text = false;
-                                                                match &mut el.kind {
-                                                                    ElementKind::Text { font_family, .. } => {
-                                                                        *font_family = ff;
-                                                                        is_text = true;
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_font_family.try_set(ff);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    let mut is_text = false;
+                                                                    match &mut el.kind {
+                                                                        ElementKind::Text { font_family, .. } => {
+                                                                            *font_family = ff;
+                                                                            is_text = true;
+                                                                        }
+                                                                        ElementKind::StickyNote { font_family, .. } => {
+                                                                            *font_family = ff;
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    ElementKind::StickyNote { font_family, .. } => {
-                                                                        *font_family = ff;
+                                                                    if is_text {
+                                                                        sync_text_element_bounds(el);
                                                                     }
-                                                                    _ => {}
-                                                                }
-                                                                if is_text {
-                                                                    sync_text_element_bounds(el);
-                                                                }
-                                                            }));
+                                                                }));
+                                                            }
                                                         }
                                                     >{lbl}</button>
                                                 }
@@ -9088,18 +9343,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if default_text_align.get() == al { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if inspector_vals.get().text_align == al { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
-                                                            let _ = default_text_align.try_set(al);
-                                                            u(Rc::new(move |el| {
-                                                                match &mut el.kind {
-                                                                    ElementKind::Text { align, .. }
-                                                                    | ElementKind::StickyNote { align, .. } => {
-                                                                        *align = al;
+                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                let _ = default_text_align.try_set(al);
+                                                            } else {
+                                                                u(Rc::new(move |el| {
+                                                                    match &mut el.kind {
+                                                                        ElementKind::Text { align, .. }
+                                                                        | ElementKind::StickyNote { align, .. } => {
+                                                                            *align = al;
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    _ => {}
-                                                                }
-                                                            }));
+                                                                }));
+                                                            }
                                                         }
                                                     ><Icon kind=ic size=13 /></button>
                                                 }
@@ -9577,14 +9835,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             <div class="wb-prop-group">
                                 <div class="wb-prop-label">
                                     <span>"Opacity"</span>
-                                    <span>{move || format!("{}%", (default_style.get().opacity * 100.0).round() as i32)}</span>
+                                    <span>{move || format!("{}%", (inspector_vals.get().opacity * 100.0).round() as i32)}</span>
                                 </div>
                                 <input
                                     type="range"
                                     class="wb-range"
                                     min="10"
                                     max="100"
-                                    prop:value=move || format!("{}", (default_style.get().opacity * 100.0).round() as i32)
+                                    prop:value=move || format!("{}", (inspector_vals.get().opacity * 100.0).round() as i32)
                                     on:pointerdown=move |ev: web_sys::PointerEvent| {
                                         ev.stop_propagation();
                                     }
@@ -9594,8 +9852,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                     on:input=move |ev| {
                                         if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                             let op = (v / 100.0).clamp(0.1, 1.0);
-                                            let _ = default_style.try_update(|s| s.opacity = op);
-                                            upd_op_preview(Rc::new(move |el| el.style.opacity = op));
+                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                let _ = default_style.try_update(|s| s.opacity = op);
+                                            } else {
+                                                upd_op_preview(Rc::new(move |el| el.style.opacity = op));
+                                            }
                                         }
                                     }
                                     on:change=move |_| {

@@ -102,10 +102,19 @@ fn export_elements_to_svg(
         } else {
             el.style.fill_color.clone()
         };
+        let sw = el.style.stroke_width.max(1.0);
         let dash = match el.style.stroke_style {
-            StrokeStyle::Solid => "",
-            StrokeStyle::Dashed => " stroke-dasharray=\"8 6\"",
-            StrokeStyle::Dotted => " stroke-dasharray=\"2 5\"",
+            StrokeStyle::Solid => String::new(),
+            StrokeStyle::Dashed => format!(
+                " stroke-dasharray=\"{:.1} {:.1}\"",
+                (sw * 4.0).max(8.0),
+                (sw * 3.0).max(6.0)
+            ),
+            StrokeStyle::Dotted => format!(
+                " stroke-dasharray=\"{:.1} {:.1}\"",
+                (sw * 0.15).max(0.5),
+                (sw * 2.2).max(6.0)
+            ),
         };
         let (cx, cy) = el.center();
         let rot = if el.angle.abs() > 1e-4 {
@@ -117,7 +126,6 @@ fn export_elements_to_svg(
             String::new()
         };
         let opacity = el.style.opacity.clamp(0.05, 1.0);
-        let sw = el.style.stroke_width.max(1.0);
         let (x1, y1, x2, y2) = el.bounds();
         let ew = (x2 - x1).max(1.0);
         let eh = (y2 - y1).max(1.0);
@@ -155,7 +163,7 @@ fn export_elements_to_svg(
             }
             ElementKind::Freehand { points, pressures } => {
                 out.push_str(&freehand_to_svg_element(
-                    el, points, pressures, &stroke, opacity, dash, &rot,
+                    el, points, pressures, &stroke, opacity, &dash, &rot,
                 ));
             }
             ElementKind::Arrow {

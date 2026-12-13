@@ -1665,8 +1665,8 @@ fn set_stroke_dash(ctx: &CanvasRenderingContext2d, style: StrokeStyle, width: f6
             arr.push(&JsValue::from_f64((width * 3.0).max(6.0)));
         }
         StrokeStyle::Dotted => {
-            arr.push(&JsValue::from_f64(width.max(1.5)));
-            arr.push(&JsValue::from_f64((width * 2.5).max(5.0)));
+            arr.push(&JsValue::from_f64((width * 0.15).max(0.5)));
+            arr.push(&JsValue::from_f64((width * 2.2).max(6.0)));
         }
     }
     let _ = ctx.set_line_dash(&arr);
@@ -1693,7 +1693,7 @@ fn draw_element(
     ctx.set_line_width(el.style.stroke_width.max(1.0));
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
-    set_stroke_dash(ctx, el.style.stroke_style, el.style.stroke_width);
+    set_stroke_dash(ctx, el.style.stroke_style, el.style.stroke_width.max(1.0));
 
     let mut rng = Rng::new(el.seed);
     let rough_amp = match el.style.roughness {
