@@ -1637,11 +1637,12 @@ pub fn NotebookSidebar(
                                                             </div>
                                                         }.into_any()
                                                     } else {
+                                                        let pname_title = pname.clone();
                                                         view! {
                                                             <button
                                                                 type="button"
                                                                 class="wb-tree-label"
-                                                                title=pname.clone()
+                                                                title=pname_title
                                                                 on:click=move |_| dispatch.run(Action::Open(Kind::Page, open_id.clone()))
                                                                 on:dblclick=move |_| start_rename(dbl_id.clone(), dbl_name.clone())
                                                             >
