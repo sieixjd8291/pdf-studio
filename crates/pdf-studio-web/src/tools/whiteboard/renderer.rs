@@ -685,6 +685,12 @@ pub fn render_pan_preview_from_cache(
     if cache.width() != target_w || cache.height() != target_h {
         return false;
     }
+    if canvas.width() != target_w {
+        canvas.set_width(target_w);
+    }
+    if canvas.height() != target_h {
+        canvas.set_height(target_h);
+    }
     let Ok(Some(raw_ctx)) = canvas.get_context("2d") else {
         return false;
     };
@@ -748,8 +754,11 @@ pub fn render_active_stroke_over_cache(
 
     // Draw only the active freehand stroke in world space
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
     ctx.save();
-    let _ = ctx.translate(page.camera.x, page.camera.y);
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
     draw_element(&ctx, active_el, is_dark, None, false);
     ctx.restore();
@@ -778,6 +787,9 @@ pub fn render_single_element_overlay(
         return;
     };
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
     ctx.save();
     let snap_x = (page.camera.x * dpr).round() / dpr;
     let snap_y = (page.camera.y * dpr).round() / dpr;
@@ -820,6 +832,14 @@ pub fn render_active_stroke_to_overlay(
     ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    let _ = js_sys::Reflect::set(
+        ctx.as_ref(),
+        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
+        &wasm_bindgen::JsValue::from_str("high"),
+    );
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
     ctx.save();
     let snap_x = (page.camera.x * dpr).round() / dpr;
     let snap_y = (page.camera.y * dpr).round() / dpr;
@@ -898,6 +918,12 @@ pub fn render_active_stroke_incremental(
     };
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    let _ = js_sys::Reflect::set(
+        ctx.as_ref(),
+        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
+        &wasm_bindgen::JsValue::from_str("high"),
+    );
     ctx.save();
     let snap_x = (page.camera.x * dpr).round() / dpr;
     let snap_y = (page.camera.y * dpr).round() / dpr;
@@ -914,6 +940,7 @@ pub fn render_active_stroke_incremental(
 
     ctx.begin_path();
     let start_i = prev_count.max(1);
+    let mut started = false;
     for i in start_i..n {
         if i == 1 {
             let p0 = points[0];
@@ -922,6 +949,7 @@ pub fn render_active_stroke_incremental(
             let mid_y = active_el.y + (p0[1] + p1[1]) * 0.5;
             ctx.move_to(active_el.x + p0[0], active_el.y + p0[1]);
             ctx.line_to(mid_x, mid_y);
+            started = true;
         } else {
             let p_prev2 = points[i - 2];
             let p_prev1 = points[i - 1];
@@ -932,7 +960,10 @@ pub fn render_active_stroke_incremental(
             let cy_p = active_el.y + p_prev1[1];
             let m1x = active_el.x + (p_prev1[0] + p_cur[0]) * 0.5;
             let m1y = active_el.y + (p_prev1[1] + p_cur[1]) * 0.5;
-            ctx.move_to(m0x, m0y);
+            if !started {
+                ctx.move_to(m0x, m0y);
+                started = true;
+            }
             ctx.quadratic_curve_to(cx_p, cy_p, m1x, m1y);
         }
     }
@@ -969,6 +1000,9 @@ pub fn render_cursor_to_overlay(
     ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
     if let Some(cur) = brush_cursor {
         let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+        ctx.set_image_smoothing_enabled(true);
+        ctx.set_line_cap("round");
+        ctx.set_line_join("round");
         draw_brush_cursor(&ctx, cur, is_dark);
     }
 }
@@ -2371,6 +2405,7 @@ fn draw_smooth_freehand(
             let last = smooth[n - 1];
             ctx.line_to(el.x + last.0, el.y + last.1);
         }
+        ctx.set_stroke_style_str(stroke_color);
         ctx.set_line_width(base_w);
         ctx.stroke();
         return;
