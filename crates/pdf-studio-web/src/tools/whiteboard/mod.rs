@@ -4662,8 +4662,8 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Minimap click-to-pan navigation
     let mm_tf_sv = StoredValue::new_local(minimap_transform.clone());
+    let mm_redraw_sv = StoredValue::new_local(schedule_redraw.clone());
     let on_minimap_pointer_down = {
-        let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             ev.stop_propagation();
             let Some(mm) = minimap_ref.get_untracked() else {
@@ -4700,12 +4700,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if jumped {
-                redraw();
+                mm_redraw_sv.with_value(|f| f());
             }
         }
     };
     let on_minimap_pointer_move = {
-        let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             let Some((start_mx, start_my, start_cx, start_cy, frozen_scale)) =
                 minimap_drag.get_value()
@@ -4728,11 +4727,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     p.camera.y = start_cy - (dmy / frozen_scale.max(1e-6)) * z;
                 }
             });
-            redraw();
+            mm_redraw_sv.with_value(|f| f());
         }
     };
     let on_minimap_pointer_up = {
-        let redraw = schedule_redraw.clone();
         move |ev: web_sys::PointerEvent| {
             if minimap_drag.get_value().is_some() {
                 minimap_drag.set_value(None);
@@ -4740,7 +4738,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let _ = mm.release_pointer_capture(ev.pointer_id());
                 }
                 let _ = notebook.try_update(|_| {});
-                redraw();
+                mm_redraw_sv.with_value(|f| f());
             }
         }
     };
