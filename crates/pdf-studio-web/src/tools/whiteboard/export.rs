@@ -2,8 +2,8 @@
 
 use super::geometry::rotated_aabb;
 use super::renderer::{
-    freehand_to_svg_element, render_elements_for_export, render_page_for_export,
-    resolve_theme_stroke,
+    compute_page_export_bounds, freehand_to_svg_element, render_elements_for_export,
+    render_page_for_export, render_world_region_for_export, resolve_theme_stroke,
 };
 use pdf_studio_core::whiteboard::{
     import_notebook_or_excalidraw_json, ArrowRouting, Arrowhead, ElementKind, NotebookFolder,
@@ -460,8 +460,61 @@ fn export_elements_to_svg(
     out
 }
 
+fn decode_base64_payload(b64: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in b64.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return Err("Invalid base64 in canvas export".to_string()),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_canvas_jpeg_bytes(canvas: &HtmlCanvasElement, quality: f64) -> Result<Vec<u8>, String> {
+    let data_url = canvas
+        .to_data_url_with_type_and_encoder_options(
+            "image/jpeg",
+            &wasm_bindgen::JsValue::from_f64(quality.clamp(0.5, 1.0)),
+        )
+        .map_err(|_| "Failed to encode high-res JPEG from canvas".to_string())?;
+    let payload = data_url
+        .split_once(',')
+        .map(|(_, p)| p)
+        .ok_or_else(|| "Malformed JPEG data URL".to_string())?;
+    decode_base64_payload(payload)
+}
+
+fn release_temp_canvas(canvas: &HtmlCanvasElement) {
+    canvas.set_width(0);
+    canvas.set_height(0);
+}
+
 pub fn export_page_png_data_url(page: &WhiteboardPage, is_dark: bool) -> Result<String, String> {
     export_selection_png_data_url(page, None, is_dark)
+}
+
+pub async fn export_page_png_data_url_async(
+    page: &WhiteboardPage,
+    is_dark: bool,
+) -> Result<String, String> {
+    crate::pdf_interop::yield_to_ui().await;
+    let res = export_selection_png_data_url(page, None, is_dark);
+    crate::pdf_interop::yield_to_ui().await;
+    res
 }
 
 pub fn export_selection_png_data_url(
@@ -483,9 +536,109 @@ pub fn export_selection_png_data_url(
         48.0
     };
     render_elements_for_export(&canvas, page, selected_ids, is_dark, 2.0, pad);
-    canvas
+    let out = canvas
         .to_data_url_with_type("image/png")
-        .map_err(|_| "Failed to encode PNG".to_string())
+        .map_err(|_| "Failed to encode PNG".to_string());
+    release_temp_canvas(&canvas);
+    out
+}
+
+/// High-resolution, non-blocking Canvas-to-PDF exporter.
+/// Uses hardware-accelerated browser JPEG encoding (no massive WASM RGBA copies),
+/// yields to the UI thread between tiles, automatically slices oversized infinite canvases
+/// to preserve crisp ~288 DPI detail without OOM/crashes, and releases canvas memory promptly.
+pub async fn export_canvas_to_pdf_bytes_async(
+    page: &WhiteboardPage,
+    is_dark: bool,
+    on_progress: impl Fn(&str),
+) -> Result<Vec<u8>, String> {
+    on_progress("Preparing high-res PDF export...");
+    crate::pdf_interop::yield_to_ui().await;
+
+    let doc = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or_else(|| "No document available".to_string())?;
+    let canvas: HtmlCanvasElement = doc
+        .create_element("canvas")
+        .map_err(|_| "Failed to create PDF export canvas".to_string())?
+        .dyn_into()
+        .map_err(|_| "Invalid canvas element".to_string())?;
+
+    let (min_x, min_y, max_x, max_y) = compute_page_export_bounds(page, 48.0);
+    let total_w = (max_x - min_x).max(200.0);
+    let total_h = (max_y - min_y).max(200.0);
+
+    // Target crisp 3.0x (~288 DPI) scale. Slice into tiles only if single-page would exceed safe GPU limits.
+    let target_scale = 3.0_f64;
+    let max_tile_world = 1360.0_f64; // 1360 * 3.0 = 4080 px (safely under 4096px GPU limit)
+    let single_page_ok = total_w * target_scale <= 4096.0
+        && total_h * target_scale <= 4096.0
+        && (total_w * target_scale) * (total_h * target_scale) <= 16_000_000.0;
+
+    let mut regions: Vec<(f64, f64, f64, f64)> = Vec::new();
+    if single_page_ok {
+        regions.push((min_x, min_y, max_x, max_y));
+    } else {
+        let cols = (total_w / max_tile_world).ceil().clamp(1.0, 8.0) as usize;
+        let rows = (total_h / max_tile_world).ceil().clamp(1.0, 16.0) as usize;
+        let tile_w = total_w / (cols as f64);
+        let tile_h = total_h / (rows as f64);
+        for r in 0..rows {
+            for c in 0..cols {
+                let rx1 = min_x + (c as f64) * tile_w;
+                let ry1 = min_y + (r as f64) * tile_h;
+                let rx2 = if c + 1 == cols { max_x } else { rx1 + tile_w };
+                let ry2 = if r + 1 == rows { max_y } else { ry1 + tile_h };
+                regions.push((rx1, ry1, rx2, ry2));
+            }
+        }
+    }
+
+    let total_tiles = regions.len();
+    let mut pdf_pages: Vec<PdfImagePage> = Vec::with_capacity(total_tiles);
+    let mut bookmarks: Vec<PdfBookmark> = Vec::with_capacity(total_tiles);
+
+    for (idx, region) in regions.into_iter().enumerate() {
+        if total_tiles > 1 {
+            on_progress(&format!("Rendering PDF page {}/{total_tiles}...", idx + 1));
+        } else {
+            on_progress("Rendering high-res PDF...");
+        }
+        crate::pdf_interop::yield_to_ui().await;
+
+        let (w, h, eff_scale) =
+            render_world_region_for_export(&canvas, page, region, is_dark, target_scale);
+        let jpeg_bytes = encode_canvas_jpeg_bytes(&canvas, 0.95)?;
+        release_temp_canvas(&canvas);
+
+        let pt_w = ((w as f64) * (0.75 / eff_scale)).max(72.0) as f32;
+        let pt_h = ((h as f64) * (0.75 / eff_scale)).max(72.0) as f32;
+        pdf_pages.push(PdfImagePage {
+            width_pt: pt_w,
+            height_pt: pt_h,
+            pixel_width: w,
+            pixel_height: h,
+            jpeg_bytes,
+            draw_rect: None,
+        });
+        let title = if total_tiles > 1 {
+            format!("{} (Part {})", page.name, idx + 1)
+        } else {
+            page.name.clone()
+        };
+        bookmarks.push(PdfBookmark {
+            title,
+            page_index: idx,
+        });
+    }
+
+    on_progress("Finalizing PDF file...");
+    crate::pdf_interop::yield_to_ui().await;
+
+    if pdf_pages.is_empty() {
+        return Err("No canvas content to export".to_string());
+    }
+    Ok(build_pdf_from_pages(&pdf_pages, &bookmarks))
 }
 
 pub fn export_notebook_to_pdf_bytes(

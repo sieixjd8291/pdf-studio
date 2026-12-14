@@ -1126,12 +1126,21 @@ pub fn render_eraser_overlay(
 
     if eraser_trail.len() >= 2 {
         ctx.save();
-        let snap_x = (page.camera.x * dpr).round() / dpr;
-        let snap_y = (page.camera.y * dpr).round() / dpr;
-        let _ = ctx.translate(snap_x, snap_y);
-        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-        draw_eraser_trail(&ctx, eraser_trail, now_ms, page.camera.zoom, is_dark);
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    if let ElementKind::Freehand { points, pressures } = &active_el.kind {
+        ctx.save();
+        ctx.set_global_alpha((active_el.style.opacity as f64 / 100.0).clamp(0.05, 1.0));
+        apply_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
+        let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
+        draw_smooth_freehand_live(&ctx, active_el, points, pressures, stroke_col);
         ctx.restore();
+    } else {
+        draw_element(&ctx, active_el, is_dark, None, None, None, false);
+    }
+    ctx.restore();
     }
 
     if let Some(cur) = brush_cursor {
@@ -1219,8 +1228,8 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         ctx.set_line_width(1.3);
         ctx.stroke();
     } else {
-        // Single clean filled circular dot matching selected stroke color & proportional to brush width * zoom
-        let rad = cur.radius_px.clamp(2.0, 64.0);
+        // High-contrast circular dot cursor for mouse & stylus matching stroke color and size
+        let rad = cur.radius_px.clamp(2.5, 64.0);
         let fill_col = if cur.color == "transparent" {
             if is_dark {
                 "#e2e8f0".to_string()
@@ -1230,17 +1239,50 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         } else {
             resolve_theme_stroke(cur.color, is_dark)
         };
-        ctx.begin_path();
-        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
-        ctx.set_fill_style_str(&fill_col);
-        ctx.fill();
-        ctx.set_stroke_style_str(if is_dark {
-            "rgba(255, 255, 255, 0.35)"
+        let halo_col = if is_dark {
+            "rgba(0, 0, 0, 0.65)"
         } else {
-            "rgba(0, 0, 0, 0.25)"
-        });
-        ctx.set_line_width(1.0);
+            "rgba(255, 255, 255, 0.92)"
+        };
+
+        // Outer contrast halo so dot cursor remains legible over PDFs, images, and dark/light boards
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 1.0, 0.0, std::f64::consts::TAU);
+        ctx.set_stroke_style_str(halo_col);
+        ctx.set_line_width(2.0);
         ctx.stroke();
+
+        if rad <= 5.5 && !cur.is_stylus {
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+        } else if rad <= 4.0 {
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+        } else {
+            // Larger brush or stylus hover: translucent size ring + crisp center pinpoint dot
+            ctx.save();
+            ctx.set_global_alpha(0.22);
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+            ctx.restore();
+
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_stroke_style_str(&fill_col);
+            ctx.set_line_width(1.35);
+            ctx.stroke();
+
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.8, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+        }
     }
     ctx.restore();
 }
@@ -1506,6 +1548,93 @@ pub fn minimap_viewport_rect(
 
 /// Renders all elements of a page (or a selected subset when `selected_ids` is `Some`
 /// and non-empty) tightly into a standalone export canvas (for PNG/PDF/clipboard).
+pub fn compute_page_export_bounds(page: &WhiteboardPage, padding: f64) -> (f64, f64, f64, f64) {
+    if page.elements.is_empty() {
+        return (0.0, 0.0, 1200.0, 800.0);
+    }
+    let mut x1 = f64::INFINITY;
+    let mut y1 = f64::INFINITY;
+    let mut x2 = f64::NEG_INFINITY;
+    let mut y2 = f64::NEG_INFINITY;
+    for el in &page.elements {
+        let (a, b, c, d) = if el.angle.abs() <= 1e-4 {
+            el.bounds()
+        } else {
+            rotated_aabb(el)
+        };
+        let sw_pad = (el.style.stroke_width * 0.5).max(2.0);
+        x1 = x1.min(a - sw_pad);
+        y1 = y1.min(b - sw_pad);
+        x2 = x2.max(c + sw_pad);
+        y2 = y2.max(d + sw_pad);
+    }
+    (x1 - padding, y1 - padding, x2 + padding, y2 + padding)
+}
+
+pub fn render_world_region_for_export(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    region: (f64, f64, f64, f64),
+    is_dark: bool,
+    scale: f64,
+) -> (u32, u32, f64) {
+    let (min_x, min_y, max_x, max_y) = region;
+    let content_w = (max_x - min_x).max(64.0);
+    let content_h = (max_y - min_y).max(64.0);
+    let max_dim = 4096.0_f64;
+    let max_area = 16_000_000.0_f64;
+    let area_scale = (max_area / (content_w * content_h)).sqrt();
+    let eff_scale = scale
+        .min(max_dim / content_w)
+        .min(max_dim / content_h)
+        .min(area_scale)
+        .max(0.25);
+    let w = (content_w * eff_scale).round().clamp(1.0, max_dim) as u32;
+    let h = (content_h * eff_scale).round().clamp(1.0, max_dim) as u32;
+    canvas.set_width(w);
+    canvas.set_height(h);
+
+    if let Ok(Some(raw)) = canvas.get_context("2d") {
+        if let Ok(ctx) = raw.dyn_into::<CanvasRenderingContext2d>() {
+            let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let export_bg = match (page.background_color.as_deref(), is_dark) {
+                (Some(c), false) if !c.is_empty() => c,
+                (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+                (Some(c), true) if !c.is_empty() => c,
+                (_, true) => "#000000",
+                (_, false) => "#ffffff",
+            };
+            ctx.set_fill_style_str(export_bg);
+            ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
+
+            ctx.save();
+            let _ = ctx.scale(eff_scale, eff_scale);
+            let _ = ctx.translate(-min_x, -min_y);
+
+            let mut ordered: Vec<&WhiteboardElement> = page
+                .elements
+                .iter()
+                .filter(|el| {
+                    let (a, b, c, d) = if el.angle.abs() <= 1e-4 {
+                        el.bounds()
+                    } else {
+                        rotated_aabb(el)
+                    };
+                    let sw_pad = (el.style.stroke_width * 0.5).max(4.0);
+                    !(c + sw_pad < min_x || a - sw_pad > max_x || d + sw_pad < min_y || b - sw_pad > max_y)
+                })
+                .collect();
+            ordered.sort_by_key(|e| e.z_index);
+            for el in ordered {
+                draw_element(&ctx, el, is_dark, None, None, None, false);
+            }
+            ctx.restore();
+        }
+    }
+
+    (w, h, eff_scale)
+}
+
 pub fn render_page_for_export(
     canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -1559,10 +1688,13 @@ pub fn render_elements_for_export(
     let min_dim = if is_selection { 16.0 } else { 200.0 };
     let content_w = (max_x - min_x).max(min_dim);
     let content_h = (max_y - min_y).max(min_dim);
-    let max_dim = 6144.0_f64;
+    let max_dim = 4096.0_f64;
+    let max_area = 16_000_000.0_f64;
+    let area_scale = (max_area / (content_w * content_h)).sqrt();
     let eff_scale = scale
         .min(max_dim / content_w)
         .min(max_dim / content_h)
+        .min(area_scale)
         .max(0.25);
     let w = (content_w * eff_scale).round().clamp(1.0, max_dim) as u32;
     let h = (content_h * eff_scale).round().clamp(1.0, max_dim) as u32;
@@ -2418,10 +2550,10 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         return clean;
     }
 
-    // 3-pass geometry-preserving interior Laplacian smoothing eliminates Android
-    // touch/stylus micro-jitter while keeping endpoints anchored and curves crisp.
+    // 2-pass geometry-preserving interior Laplacian smoothing eliminates touch/stylus
+    // micro-jitter while keeping tight handwriting crisp and minimizing live-stroke latency.
     let mut cur_pts = clean;
-    for _pass in 0..3 {
+    for _pass in 0..2 {
         let mut next_pts = Vec::with_capacity(m);
         next_pts.push(cur_pts[0]);
         for i in 1..m - 1 {
@@ -2822,6 +2954,55 @@ fn draw_ribbon_path(
 
     ctx.set_fill_style_str(stroke_color);
     ctx.fill();
+}
+
+fn draw_smooth_freehand_live(
+    ctx: &CanvasRenderingContext2d,
+    el: &WhiteboardElement,
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    stroke_color: &str,
+) {
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    let base_w = el.style.stroke_width.max(1.0);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+    if n == 1 {
+        ctx.begin_path();
+        let _ = ctx.arc(
+            el.x + points[0][0],
+            el.y + points[0][1],
+            base_w * 0.5,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.set_fill_style_str(stroke_color);
+        ctx.fill();
+        return;
+    }
+    let smooth = smooth_freehand_points(points, pressures);
+    if !el.style.simulate_pressure
+        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || smooth.len() < 3
+        || !has_pressure_variation(pressures)
+    {
+        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
+        return;
+    }
+    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon_local(&smooth, base_w);
+    draw_ribbon_path(
+        ctx,
+        el.x,
+        el.y,
+        &left_pts,
+        &right_pts,
+        start_cap,
+        end_cap,
+        stroke_color,
+    );
 }
 
 fn draw_smooth_freehand(
