@@ -292,6 +292,17 @@ pub fn clear_pdf_page_failures(element_id: &str) {
     });
 }
 
+pub fn clear_all_asset_failures() {
+    PDF_PAGE_LOAD_STATE.with(|s| {
+        s.borrow_mut()
+            .retain(|_, st| !matches!(st, AssetLoadStatus::Failed(_)));
+    });
+    WB_ASSET_LOAD_STATE.with(|s| {
+        s.borrow_mut()
+            .retain(|_, st| !matches!(st, AssetLoadStatus::Failed(_)));
+    });
+}
+
 pub fn set_wb_asset_load_state(asset_id: &str, state: Option<AssetLoadStatus>) {
     WB_ASSET_LOAD_STATE.with(|s| {
         let mut map = s.borrow_mut();
@@ -2393,16 +2404,16 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         let last = *clean.last().unwrap();
         let d = (x - last.0).hypot(y - last.1);
         if i + 1 == n {
-            if d < 0.35 && clean.len() >= 2 {
+            if d < 0.65 && clean.len() >= 2 {
                 if let Some(tail) = clean.last_mut() {
                     tail.0 = x;
                     tail.1 = y;
                     tail.2 = p;
                 }
-            } else if d >= 0.35 || clean.len() == 1 {
+            } else if d >= 0.65 || clean.len() == 1 {
                 clean.push((x, y, p));
             }
-        } else if d >= 0.45 {
+        } else if d >= 0.85 {
             clean.push((x, y, p));
         }
     }
@@ -2412,19 +2423,25 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         return clean;
     }
 
-    let mut smoothed = Vec::with_capacity(m);
-    smoothed.push(clean[0]);
-    for i in 1..m - 1 {
-        let prev = clean[i - 1];
-        let cur = clean[i];
-        let next = clean[i + 1];
-        let sx = prev.0 * 0.22 + cur.0 * 0.56 + next.0 * 0.22;
-        let sy = prev.1 * 0.22 + cur.1 * 0.56 + next.1 * 0.22;
-        let sp = prev.2 * 0.25 + cur.2 * 0.50 + next.2 * 0.25;
-        smoothed.push((sx, sy, sp));
+    // 3-pass geometry-preserving interior Laplacian smoothing eliminates Android
+    // touch/stylus micro-jitter while keeping endpoints anchored and curves crisp.
+    let mut cur_pts = clean;
+    for _pass in 0..3 {
+        let mut next_pts = Vec::with_capacity(m);
+        next_pts.push(cur_pts[0]);
+        for i in 1..m - 1 {
+            let prev = cur_pts[i - 1];
+            let cur = cur_pts[i];
+            let next = cur_pts[i + 1];
+            let sx = prev.0 * 0.22 + cur.0 * 0.56 + next.0 * 0.22;
+            let sy = prev.1 * 0.22 + cur.1 * 0.56 + next.1 * 0.22;
+            let sp = prev.2 * 0.25 + cur.2 * 0.50 + next.2 * 0.25;
+            next_pts.push((sx, sy, sp));
+        }
+        next_pts.push(cur_pts[m - 1]);
+        cur_pts = next_pts;
     }
-    smoothed.push(clean[m - 1]);
-    smoothed
+    cur_pts
 }
 
 fn has_pressure_variation(pressures: &[f64]) -> bool {
@@ -2566,7 +2583,7 @@ fn build_pressure_ribbon_local(
         // Guard against tight inner-curve foldover spikes when segment length is smaller than width
         if i > 0 && i + 1 < n && turn_cos < 0.35 && seg_min > 0.0 {
             let k = ((1.0 + turn_cos.max(-0.8)) * 0.65 + 0.35).clamp(0.3, 1.0);
-            let tight_cap = (seg_min * (1.25 + k)).max(base_w * 0.28).max(0.45);
+            let tight_cap = (seg_min * (0.65 + k * 0.35)).max(base_w * 0.22).max(0.45);
             target_r = target_r.min(tight_cap);
         }
         let r = if i == 0 {
@@ -2584,18 +2601,18 @@ fn build_pressure_ribbon_local(
         if i > 0 {
             if let Some(&(plx, ply)) = left_pts.last() {
                 let d_l = (lx - plx) * raw_tx + (ly - ply) * raw_ty;
-                if d_l < -r * 0.45 {
-                    let fix = -r * 0.45 - d_l;
-                    lx += raw_tx * fix * 0.55;
-                    ly += raw_ty * fix * 0.55;
+                if d_l < -r * 0.10 {
+                    let fix = -r * 0.10 - d_l;
+                    lx += raw_tx * fix * 0.85;
+                    ly += raw_ty * fix * 0.85;
                 }
             }
             if let Some(&(prx, pry)) = right_pts.last() {
                 let d_r = (rx - prx) * raw_tx + (ry - pry) * raw_ty;
-                if d_r < -r * 0.45 {
-                    let fix = -r * 0.45 - d_r;
-                    rx += raw_tx * fix * 0.55;
-                    ry += raw_ty * fix * 0.55;
+                if d_r < -r * 0.10 {
+                    let fix = -r * 0.10 - d_r;
+                    rx += raw_tx * fix * 0.85;
+                    ry += raw_ty * fix * 0.85;
                 }
             }
         }

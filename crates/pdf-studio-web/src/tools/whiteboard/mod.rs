@@ -186,6 +186,34 @@ thread_local! {
     static PDF_HANDLE_OPENING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
+async fn run_with_timeout<T: 'static, F>(
+    fut: F,
+    timeout_ms: i32,
+    timeout_msg: &'static str,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + 'static,
+{
+    let Some(win) = web_sys::window() else {
+        return fut.await;
+    };
+    let slot: Rc<RefCell<Option<Result<T, String>>>> = Rc::new(RefCell::new(None));
+    let slot_w = slot.clone();
+    let p_work = wasm_bindgen_futures::future_to_promise(async move {
+        let res = fut.await;
+        *slot_w.borrow_mut() = Some(res);
+        Ok(JsValue::UNDEFINED)
+    });
+    let p_timer = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, timeout_ms);
+    });
+    let pair = js_sys::Array::of2(&p_work, &p_timer);
+    let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&pair)).await;
+    slot.borrow_mut()
+        .take()
+        .unwrap_or_else(|| Err(timeout_msg.to_string()))
+}
+
 async fn ensure_pdf_live_handle(
     el_id: &str,
     pdf_asset_id: Option<&str>,
@@ -197,7 +225,11 @@ async fn ensure_pdf_live_handle(
     let Some(aid) = pdf_asset_id.filter(|s| !s.is_empty()) else {
         return Err("Re-import PDF to view or extract pages".to_string());
     };
+    let wait_start = now_ms();
     while PDF_HANDLE_OPENING.with(|s| s.borrow().contains(el_id)) {
+        if now_ms().saturating_sub(wait_start) > 35_000 {
+            return Err("PDF load timed out — click page to retry".to_string());
+        }
         crate::pdf_interop::yield_to_ui().await;
         if let Some(h) = renderer::get_live_pdf_handle(el_id) {
             return Ok(h);
@@ -229,7 +261,12 @@ async fn ensure_pdf_live_handle(
     };
 
     let arr = js_sys::Uint8Array::from(bytes.as_slice());
-    let (handle, _) = crate::pdf_interop::open_raster_pdf_document(arr).await?;
+    let (handle, _) = run_with_timeout(
+        crate::pdf_interop::open_raster_pdf_document(arr),
+        30_000,
+        "PDF engine timed out opening document — click to retry",
+    )
+    .await?;
     renderer::register_live_pdf_handle(el_id, handle);
     Ok(handle)
 }
@@ -468,17 +505,35 @@ fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
     }
 }
 
+/// Reads sub-pixel `clientX`/`clientY` as `f64` from any `PointerEvent` (avoiding `i32`
+/// truncation on high-DPI Android phones/tablets and styluses).
+#[inline]
+fn pointer_client_xy(ev: &web_sys::PointerEvent) -> (f64, f64) {
+    let cx = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("clientX"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| ev.client_x() as f64);
+    let cy = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("clientY"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| ev.client_y() as f64);
+    (cx, cy)
+}
+
 /// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
 /// using `PointerEvent.getCoalescedEvents()` when supported by the browser.
-/// Filters out duplicate, non-finite, or bogus `(0, 0)` Android/tablet coalesced samples.
+/// Filters out duplicate, non-finite, out-of-order, or bogus `(0, 0)` / spike Android samples.
 /// Returns `(screen_x, screen_y, raw_pressure, time_stamp_ms)`.
 fn extract_coalesced_samples(
     ev: &web_sys::PointerEvent,
     rect_left: f64,
     rect_top: f64,
 ) -> Vec<(f64, f64, f64, f64)> {
-    let ev_sx = ev.client_x() as f64 - rect_left;
-    let ev_sy = ev.client_y() as f64 - rect_top;
+    let (ev_cx, ev_cy) = pointer_client_xy(ev);
+    let ev_sx = ev_cx - rect_left;
+    let ev_sy = ev_cy - rect_top;
     let ev_p = ev.pressure() as f64;
     let ev_ts = ev.time_stamp();
 
@@ -489,7 +544,8 @@ fn extract_coalesced_samples(
         }
         let clean_p = if p.is_finite() { p } else { 0.5 };
         if let Some(&(px, py, _, prev_ts)) = out.last() {
-            if (sx - px).hypot(sy - py) < 0.45 {
+            let d = (sx - px).hypot(sy - py);
+            if d < 0.45 {
                 return;
             }
             let mono_ts = if ts.is_finite() && ts >= prev_ts {
@@ -510,19 +566,21 @@ fn extract_coalesced_samples(
                 if let Ok(arr) = list.dyn_into::<js_sys::Array>() {
                     for i in 0..arr.length() {
                         if let Ok(pe) = arr.get(i).dyn_into::<web_sys::PointerEvent>() {
-                            let cx = pe.client_x() as f64;
-                            let cy = pe.client_y() as f64;
+                            let (cx, cy) = pointer_client_xy(&pe);
                             // Skip bogus (0, 0) coalesced events emitted by some Android tablet browsers
-                            if cx == 0.0
-                                && cy == 0.0
-                                && (ev.client_x().abs() > 12 || ev.client_y().abs() > 12)
-                            {
+                            if cx.abs() < 0.5 && cy.abs() < 0.5 && ev_cx.hypot(ev_cy) > 8.0 {
+                                continue;
+                            }
+                            let sx = cx - rect_left;
+                            let sy = cy - rect_top;
+                            // Discard Android coalesced outlier spikes far from the parent event
+                            if (sx - ev_sx).hypot(sy - ev_sy) > 260.0 {
                                 continue;
                             }
                             push_clean(
                                 &mut out,
-                                cx - rect_left,
-                                cy - rect_top,
+                                sx,
+                                sy,
                                 pe.pressure() as f64,
                                 pe.time_stamp(),
                             );
@@ -534,6 +592,11 @@ fn extract_coalesced_samples(
     }
     if out.is_empty() {
         push_clean(&mut out, ev_sx, ev_sy, ev_p, ev_ts);
+    } else if let Some(&(lx, ly, _, _)) = out.last() {
+        // Ensure the parent PointerEvent tip is not dropped by Android WebView coalescing
+        if (ev_sx - lx).hypot(ev_sy - ly) >= 0.45 {
+            push_clean(&mut out, ev_sx, ev_sy, ev_p, ev_ts);
+        }
     }
     out
 }
@@ -1049,6 +1112,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let upload_in_flight = StoredValue::new(false);
+    let upload_started_ms = StoredValue::new(0_u64);
     let inflight_image_assets: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let inflight_pdf_pages: Arc<Mutex<HashSet<(String, usize)>>> =
         Arc::new(Mutex::new(HashSet::new()));
@@ -1155,6 +1219,19 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Ok(mut s) = inflight_inner.lock() {
                                 s.remove(&key);
                             }
+                            if pdf_asset_id.as_deref().is_some_and(|s| !s.is_empty())
+                                && uid_opt.is_some()
+                                && renderer::get_live_pdf_handle(&el_id).is_none()
+                            {
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    let _ = ensure_pdf_live_handle(
+                                        &el_id,
+                                        pdf_asset_id.as_deref(),
+                                        uid_opt.as_deref(),
+                                    )
+                                    .await;
+                                });
+                            }
                             return;
                         }
                     }
@@ -1162,12 +1239,16 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 match ensure_pdf_live_handle(&el_id, pdf_asset_id.as_deref(), uid_opt.as_deref()).await {
                     Ok(handle) => {
-                        match crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                            handle,
-                            (page_idx + 1) as u32,
-                            2.0,
-                            1800,
-                            0.88,
+                        match run_with_timeout(
+                            crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                handle,
+                                (page_idx + 1) as u32,
+                                2.0,
+                                1800,
+                                0.88,
+                            ),
+                            20_000,
+                            "PDF page render timed out — click to retry",
                         )
                         .await
                         {
@@ -1180,26 +1261,36 @@ pub fn WhiteboardView() -> impl IntoView {
                                 });
                                 scene_cache_sig.set_value(None);
                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                if let Ok(mut s) = inflight_inner.lock() {
+                                    s.remove(&key);
+                                }
 
-                                // Soft background prefetch for the next page
+                                // Soft background prefetch for the next page (non-blocking)
                                 let next_pg = page_idx + 1;
                                 if renderer::get_cached_pdf_page_url(&el_id, next_pg).is_none() {
-                                    crate::pdf_interop::yield_to_ui().await;
-                                    if let Ok(next_jpg) =
-                                        crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
-                                            handle,
-                                            (next_pg + 1) as u32,
-                                            1.15,
-                                            960,
-                                            0.76,
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        crate::pdf_interop::yield_to_ui().await;
+                                        if let Ok(Ok(next_jpg)) = run_with_timeout(
+                                            crate::pdf_interop::render_pdf_page_jpeg_bytes_capped(
+                                                handle,
+                                                (next_pg + 1) as u32,
+                                                1.15,
+                                                960,
+                                                0.76,
+                                            ),
+                                            15_000,
+                                            "Prefetch timeout",
                                         )
                                         .await
-                                    {
-                                        let next_url =
-                                            encode_bytes_to_data_url("image/jpeg", &next_jpg);
-                                        renderer::cache_pdf_page_url(&el_id, next_pg, next_url);
-                                    }
+                                        .map(Ok::<Vec<u8>, String>)
+                                        {
+                                            let next_url =
+                                                encode_bytes_to_data_url("image/jpeg", &next_jpg);
+                                            renderer::cache_pdf_page_url(&el_id, next_pg, next_url);
+                                        }
+                                    });
                                 }
+                                return;
                             }
                             Err(err) => {
                                 renderer::set_pdf_page_load_state(
@@ -1240,6 +1331,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let uid = u.uid.clone();
                 let tombs = page_tombstones.get_value();
                 upload_in_flight.set_value(true);
+                upload_started_ms.set_value(now_ms());
                 let _ = cloud_status.try_set("syncing");
                 enqueue_cloud_notebook_save_with_callback(
                     uid.clone(),
@@ -1511,6 +1603,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 });
                                 if changed {
+                                    renderer::clear_all_asset_failures();
                                     scene_cache_sig.set_value(None);
                                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                 }
@@ -1557,6 +1650,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let _ = auth_modal_open.try_set(false);
+            renderer::clear_all_asset_failures();
+            scene_cache_sig.set_value(None);
+            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
             pull_on_auth(true);
             let pull_rt = pull_on_auth.clone();
             connect_whiteboard_realtime(u.uid, move || {
@@ -1575,6 +1671,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     .map(|d| !d.hidden())
                     .unwrap_or(true);
                 if visible {
+                    if upload_in_flight.get_value()
+                        && upload_started_ms.get_value() > 0
+                        && now_ms().saturating_sub(upload_started_ms.get_value()) > 120_000
+                    {
+                        upload_in_flight.set_value(false);
+                        upload_started_ms.set_value(0);
+                        let _ = cloud_status.try_set("error");
+                    }
                     let dirty = local_dirty.get_value();
                     let no_timer = persist_timer.get_value().is_none();
                     let not_uploading = !upload_in_flight.get_value();
@@ -3634,8 +3738,9 @@ pub fn WhiteboardView() -> impl IntoView {
             };
             let _ = canvas.set_pointer_capture(ev.pointer_id());
             let rect = canvas.get_bounding_client_rect();
-            let sx = ev.client_x() as f64 - rect.left();
-            let sy = ev.client_y() as f64 - rect.top();
+            let (ev_cx, ev_cy) = pointer_client_xy(&ev);
+            let sx = ev_cx - rect.left();
+            let sy = ev_cy - rect.top();
             let ptype = ev.pointer_type();
             let ts = now_ms();
 
@@ -4665,8 +4770,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let rect = canvas.get_bounding_client_rect();
-            let sx = ev.client_x() as f64 - rect.left();
-            let sy = ev.client_y() as f64 - rect.top();
+            let (ev_cx, ev_cy) = pointer_client_xy(&ev);
+            let sx = ev_cx - rect.left();
+            let sy = ev_cy - rect.top();
             let ptype = ev.pointer_type();
 
             // Track live hover cursor (mouse & stylus proximity hover) for circular brush/eraser/laser indicator
@@ -4741,10 +4847,13 @@ pub fn WhiteboardView() -> impl IntoView {
 
             if long_press_pan
                 && !matches!(&*drag_rc.borrow(), DragAction::Pan { .. } | DragAction::Pinch { .. })
-                && !active_fh_rc
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|a| a.is_pen)
+                && !active_fh_rc.borrow().as_ref().is_some_and(|a| {
+                    a.is_pen
+                        || matches!(
+                            &a.element.kind,
+                            ElementKind::Freehand { points, .. } if points.len() >= 3
+                        )
+                })
             {
                 let prev = drag_rc.borrow().clone();
                 if matches!(prev, DragAction::Freehand { .. }) {
@@ -4917,9 +5026,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             let is_pen = active.is_pen;
                             let (min_screen_px, streamline_alpha) = if is_pen {
-                                (1.5_f64, 0.50_f64)
+                                (2.2_f64, 0.42_f64)
                             } else if is_touch {
-                                (2.6_f64, 0.36_f64)
+                                (3.5_f64, 0.28_f64)
                             } else {
                                 (1.8_f64, 0.48_f64)
                             };

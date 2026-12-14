@@ -406,7 +406,7 @@ impl MemAssetBytesCache {
                 self.order.remove(pos);
             }
         }
-        if bytes.len() > MAX_MEM_ASSET_BYTES / 2 {
+        if bytes.len() > MAX_MEM_ASSET_BYTES {
             return;
         }
         while self.entries.len() >= MAX_MEM_ASSET_ITEMS
