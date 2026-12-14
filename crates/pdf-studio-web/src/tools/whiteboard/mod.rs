@@ -1366,15 +1366,33 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if let Some(etag) = outcome.etag {
                                     last_cloud_etag.set_value(Some(etag));
                                 }
-                                if let Some((merged_nb, merged_tombs)) = outcome.merged_remote {
+                                if let Some((mut merged_nb, merged_tombs)) = outcome.merged_remote {
                                     if !is_drawing_freehand.get_value()
                                         && editing_text.try_get_untracked().flatten().is_none()
                                         && local_dirty_rev.get_value() == expected_rev
                                     {
+                                        // Preserve local viewport cameras & active page so background
+                                        // sync never snaps zoom/pan back or drops local view state.
+                                        let _ = notebook.try_update(|local| {
+                                            let local_cameras: HashMap<String, _> = local
+                                                .pages
+                                                .iter()
+                                                .map(|p| (p.id.clone(), p.camera.clone()))
+                                                .collect();
+                                            let local_active = local.active_page_id.clone();
+                                            for p in &mut merged_nb.pages {
+                                                if let Some(cam) = local_cameras.get(&p.id) {
+                                                    p.camera = cam.clone();
+                                                }
+                                            }
+                                            if merged_nb.pages.iter().any(|p| p.id == local_active) {
+                                                merged_nb.active_page_id = local_active;
+                                            }
+                                            *local = merged_nb.clone();
+                                        });
                                         page_tombstones.set_value(merged_tombs);
                                         refresh_known_element_ids(&merged_nb);
                                         save_cloud_cached_notebook(&uid, &merged_nb);
-                                        let _ = notebook.try_set(merged_nb);
                                         scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                     }
@@ -1613,7 +1631,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         && local.quick_notes.is_empty();
                                     // In Cloud Mode, initial sync adopts the authoritative cloud state
                                     // directly so anonymous local files never leak into the signed-in view.
-                                    let merged = if (needs_initial_cloud_hydration
+                                    let mut merged = if (needs_initial_cloud_hydration
                                         && is_untouched_fresh_local)
                                         || local_is_blank_default
                                     {
@@ -1623,6 +1641,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                     } else {
                                         merge_notebooks(local, &cloud_nb, &cloud_tombs)
                                     };
+                                    // Never hijack the user's current pan/zoom or active page on background pull
+                                    if !local_is_blank_default {
+                                        let local_cameras: HashMap<String, _> = local
+                                            .pages
+                                            .iter()
+                                            .map(|p| (p.id.clone(), p.camera.clone()))
+                                            .collect();
+                                        for p in &mut merged.pages {
+                                            if let Some(cam) = local_cameras.get(&p.id) {
+                                                p.camera = cam.clone();
+                                            }
+                                        }
+                                        if merged.pages.iter().any(|p| p.id == local.active_page_id) {
+                                            merged.active_page_id = local.active_page_id.clone();
+                                        }
+                                    }
                                     let next_json = serde_json::to_string(&merged).ok();
                                     if next_json != prev_json || show_syncing {
                                         page_tombstones.set_value(cloud_tombs);
@@ -2808,8 +2842,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                 .undo(&page.elements)
                         })
                         .flatten();
-                    if let Some(prev) = prev {
-                        for el in &prev {
+                    if let Some(mut prev) = prev {
+                        let ts = now_ms();
+                        let cur_by_id: HashMap<&str, &WhiteboardElement> = page
+                            .elements
+                            .iter()
+                            .map(|e| (e.id.as_str(), e))
+                            .collect();
+                        let mut restored_ids: Vec<String> = Vec::new();
+                        for el in &mut prev {
+                            let changed = match cur_by_id.get(el.id.as_str()) {
+                                None => true,
+                                Some(cur) => **cur != *el,
+                            };
+                            if changed {
+                                el.updated_at = ts;
+                                restored_ids.push(el.id.clone());
+                            }
                             match &el.kind {
                                 ElementKind::Image { data_url, asset_id, .. } => {
                                     let resolved = if !data_url.is_empty() {
@@ -2842,9 +2891,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                 _ => {}
                             }
                         }
+                        if !restored_ids.is_empty() {
+                            page_tombstones.update_value(|tombs| {
+                                for rid in &restored_ids {
+                                    tombs.remove(rid);
+                                }
+                            });
+                        }
                         page.elements = prev;
-                        page.updated_at = now_ms();
-                        nb.updated_at = page.updated_at;
+                        page.updated_at = ts;
+                        nb.updated_at = ts;
                         did_change = true;
                     }
                 }
@@ -2880,8 +2936,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                 .redo(&page.elements)
                         })
                         .flatten();
-                    if let Some(next) = next {
-                        for el in &next {
+                    if let Some(mut next) = next {
+                        let ts = now_ms();
+                        let cur_by_id: HashMap<&str, &WhiteboardElement> = page
+                            .elements
+                            .iter()
+                            .map(|e| (e.id.as_str(), e))
+                            .collect();
+                        let mut restored_ids: Vec<String> = Vec::new();
+                        for el in &mut next {
+                            let changed = match cur_by_id.get(el.id.as_str()) {
+                                None => true,
+                                Some(cur) => **cur != *el,
+                            };
+                            if changed {
+                                el.updated_at = ts;
+                                restored_ids.push(el.id.clone());
+                            }
                             match &el.kind {
                                 ElementKind::Image { data_url, asset_id, .. } => {
                                     let resolved = if !data_url.is_empty() {
@@ -2914,9 +2985,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                 _ => {}
                             }
                         }
+                        if !restored_ids.is_empty() {
+                            page_tombstones.update_value(|tombs| {
+                                for rid in &restored_ids {
+                                    tombs.remove(rid);
+                                }
+                            });
+                        }
                         page.elements = next;
-                        page.updated_at = now_ms();
-                        nb.updated_at = page.updated_at;
+                        page.updated_at = ts;
+                        nb.updated_at = ts;
                         did_change = true;
                     }
                 }
@@ -5497,10 +5575,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
                             let mut moved_ids = HashSet::with_capacity(originals.len());
+                            let move_ts = now_ms();
                             for (id, ox, oy) in &originals {
                                 if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
                                     el.x = snap_coord(ox + dx, p.snap_to_grid, p.grid_size);
                                     el.y = snap_coord(oy + dy, p.snap_to_grid, p.grid_size);
+                                    el.updated_at = move_ts;
                                     moved_ids.insert(id.clone());
                                 }
                             }
@@ -6146,7 +6226,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                             None,
                                             dark,
                                         );
-                                        if scene_cache_sig.get_value().is_some() {
+                                        let cur_sig = (
+                                            p.id.clone(),
+                                            (p.camera.x * 100.0).round() as i64,
+                                            (p.camera.y * 100.0).round() as i64,
+                                            (p.camera.zoom * 1000.0).round() as i64,
+                                            main_canvas.width(),
+                                            main_canvas.height(),
+                                            dark,
+                                        );
+                                        if scene_cache_sig.get_value().as_ref() == Some(&cur_sig) {
                                             pan_cache_canvas.with_value(|cache_opt| {
                                                 if let Some(cache) = cache_opt.as_ref() {
                                                     render_single_element_overlay(
@@ -6154,6 +6243,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     );
                                                 }
                                             });
+                                        } else {
+                                            scene_cache_sig.set_value(None);
                                         }
                                     }
                                     record_added_history(&el, &p.elements, &p.id);
@@ -6212,6 +6303,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } => {
                     let _ = is_panning_ui.try_set(false);
                     pan_cache_origin.set_value(None);
+                    scene_cache_sig.set_value(None);
                     if is_right_button && moved {
                         *suppress_ctx_rc.borrow_mut() = true;
                     }
@@ -6224,6 +6316,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 DragAction::Pinch { .. } => {
                     pan_cache_origin.set_value(None);
+                    scene_cache_sig.set_value(None);
                     let _ = notebook.try_update(|_| {});
                     redraw();
                 }
@@ -6642,6 +6735,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let _ = live_zoom_pct.try_set(pct);
                 }
             }
+            scene_cache_sig.set_value(None);
             redraw();
             if let Some(win) = web_sys::window() {
                 if let Some(prev) = wheel_sync_timer.get_value() {

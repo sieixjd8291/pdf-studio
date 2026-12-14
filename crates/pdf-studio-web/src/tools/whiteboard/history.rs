@@ -43,7 +43,6 @@ pub struct HistoryStack {
     /// Single pending pre-mutation baseline for callers that invoke `push(&before)` before mutating.
     pending_before: Option<Vec<Arc<WhiteboardElement>>>,
     blobs: HashMap<String, StoredBlob>,
-    arc_cache: HashMap<String, (u64, Arc<WhiteboardElement>)>,
 }
 
 impl HistoryStack {
@@ -89,13 +88,6 @@ impl HistoryStack {
     }
 
     fn strip_one(&mut self, el: &WhiteboardElement) -> Arc<WhiteboardElement> {
-        if el.updated_at != 0 {
-            if let Some((cached_ts, cached_arc)) = self.arc_cache.get(&el.id) {
-                if *cached_ts == el.updated_at {
-                    return Arc::clone(cached_arc);
-                }
-            }
-        }
         let stripped = match &el.kind {
             ElementKind::Image {
                 data_url,
@@ -165,12 +157,7 @@ impl HistoryStack {
             }
             _ => el.clone(),
         };
-        let arc = Arc::new(stripped);
-        if el.updated_at != 0 {
-            self.arc_cache
-                .insert(el.id.clone(), (el.updated_at, Arc::clone(&arc)));
-        }
-        arc
+        Arc::new(stripped)
     }
 
     fn strip_blobs(&mut self, elements: &[WhiteboardElement]) -> Vec<Arc<WhiteboardElement>> {
@@ -232,7 +219,7 @@ impl HistoryStack {
                     delta.redo_restore.push(Arc::clone(a));
                 }
                 Some(&b) => {
-                    if !Arc::ptr_eq(b, a) {
+                    if !Arc::ptr_eq(b, a) && **b != **a {
                         delta.undo_restore.push(Arc::clone(b));
                         delta.redo_restore.push(Arc::clone(a));
                     }
@@ -374,6 +361,5 @@ impl HistoryStack {
         self.future.clear();
         self.pending_before = None;
         self.blobs.clear();
-        self.arc_cache.clear();
     }
 }

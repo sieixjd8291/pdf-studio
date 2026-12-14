@@ -781,12 +781,16 @@ pub fn merge_notebooks(
             Some(existing) => {
                 // Element-level LWW merge so simultaneous multi-device edits on the same page
                 // never wipe each other out while still honoring element tombstones.
+                // Always preserve the local viewport camera so background sync never snaps
+                // the user's pan/zoom back to a previous region of the canvas.
+                let local_camera = existing.camera.clone();
                 let cloud_newer = page.updated_at > existing.updated_at;
                 let mut merged_page = if cloud_newer {
                     page.clone()
                 } else {
                     existing.clone()
                 };
+                merged_page.camera = local_camera;
                 let other_elements = if cloud_newer {
                     &existing.elements
                 } else {
