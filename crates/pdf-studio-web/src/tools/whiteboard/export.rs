@@ -730,18 +730,83 @@ fn unique_zip_stem(used: &mut HashSet<String>, base: &str) -> String {
     }
 }
 
-/// Package a Whiteboard workspace (or subset) into a single `.zip` archive organized into
-/// `<Folder>/<Notebook>/<Page>.{svg,json}` plus root `workspace.json`.
+fn zip_mime_to_ext(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        _ => "png",
+    }
+}
+
+fn zip_ext_to_mime(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        _ => "image/png",
+    }
+}
+
+/// Package a Whiteboard workspace (or subset) into a compact `.zip` archive organized into
+/// `assets/<asset_id>.<ext>` (deduplicated raw original binaries, zero base64 bloat),
+/// compact root `workspace.json`, and `<Folder>/<Notebook>/<Page>.json`.
 pub fn export_workspace_to_zip_bytes(
     workspace: &NotebookWorkspace,
-    is_dark: bool,
+    _is_dark: bool,
 ) -> Result<Vec<u8>, String> {
     let mut zip = ZipBuilder::new();
-    let manifest_bytes = serde_json::to_vec_pretty(workspace)
+    let mut export_ws = workspace.clone();
+    let mut written_assets: HashSet<String> = HashSet::new();
+
+    // Extract & deduplicate original image binaries once into `assets/<id>.<ext>`,
+    // stripping duplicated inline base64 data URLs from JSON while preserving 100% original quality.
+    for page in &mut export_ws.pages {
+        for el in &mut page.elements {
+            if let ElementKind::Image {
+                data_url,
+                asset_id,
+                ..
+            } = &mut el.kind
+            {
+                let eff_url = if !data_url.is_empty() {
+                    Some(data_url.clone())
+                } else {
+                    asset_id
+                        .as_deref()
+                        .and_then(crate::storage::get_wb_asset_data_url_sync)
+                };
+                if let Some(url) = eff_url {
+                    if let Some((mime, raw_bytes)) = crate::storage::decode_base64_data_url(&url) {
+                        let aid = match asset_id.as_deref().filter(|s| !s.is_empty()) {
+                            Some(existing) => existing.to_string(),
+                            None => {
+                                let computed =
+                                    crate::storage::compute_wb_asset_id("img", &raw_bytes);
+                                *asset_id = Some(computed.clone());
+                                computed
+                            }
+                        };
+                        if written_assets.insert(aid.clone()) {
+                            let ext = zip_mime_to_ext(&mime);
+                            zip.add_file(format!("assets/{aid}.{ext}"), raw_bytes);
+                        }
+                        data_url.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest_bytes = serde_json::to_vec(&export_ws)
         .map_err(|e| format!("Failed to serialize workspace: {e}"))?;
     zip.add_file("workspace.json", manifest_bytes);
 
-    let folder_map: HashMap<&str, (i64, String)> = workspace
+    let folder_map: HashMap<&str, (i64, String)> = export_ws
         .folders
         .iter()
         .map(|f| {
@@ -751,7 +816,7 @@ pub fn export_workspace_to_zip_bytes(
             )
         })
         .collect();
-    let book_map: HashMap<&str, (Option<&str>, i64, String)> = workspace
+    let book_map: HashMap<&str, (Option<&str>, i64, String)> = export_ws
         .notebooks
         .iter()
         .map(|b| {
@@ -766,7 +831,7 @@ pub fn export_workspace_to_zip_bytes(
         })
         .collect();
 
-    let mut pages: Vec<&WhiteboardPage> = workspace.pages.iter().collect();
+    let mut pages: Vec<&WhiteboardPage> = export_ws.pages.iter().collect();
     pages.sort_by(|a, b| {
         let key = |p: &WhiteboardPage| {
             let book = p.notebook_id.as_deref().and_then(|id| book_map.get(id));
@@ -804,9 +869,7 @@ pub fn export_workspace_to_zip_bytes(
         };
 
         let stem = unique_zip_stem(&mut used_stems, &format!("{dir}/{page_name}"));
-        let svg = export_page_to_svg(page, is_dark);
-        zip.add_file(format!("{stem}.svg"), svg.into_bytes());
-        if let Ok(json_bytes) = serde_json::to_vec_pretty(page) {
+        if let Ok(json_bytes) = serde_json::to_vec(page) {
             zip.add_file(format!("{stem}.json"), json_bytes);
         }
     }
@@ -1022,6 +1085,17 @@ pub fn import_workspace_from_zip_bytes(
     tombstones: &HashMap<String, u64>,
 ) -> Result<NotebookWorkspace, String> {
     let entries = read_stored_zip_entries(bytes)?;
+    // Rehydrate deduplicated raw binary assets (`assets/<asset_id>.<ext>`) into the local asset cache
+    // so imported pages render immediately at 100% original lossless quality.
+    for (path, data) in &entries {
+        if let Some(rest) = path.strip_prefix("assets/") {
+            if let Some((aid, ext)) = rest.rsplit_once('.') {
+                if !aid.is_empty() && !data.is_empty() {
+                    crate::storage::cache_wb_asset_bytes(aid, zip_ext_to_mime(ext), data.clone());
+                }
+            }
+        }
+    }
     if let Some((_, manifest)) = entries
         .iter()
         .find(|(path, _)| path.eq_ignore_ascii_case("workspace.json"))
