@@ -2259,6 +2259,7 @@ fn draw_element(
             mime,
             size_bytes,
             preview_text,
+            ..
         } => {
             let (x1, y1, x2, y2) = el.bounds();
             let w = (x2 - x1).max(160.0);

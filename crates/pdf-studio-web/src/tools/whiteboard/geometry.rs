@@ -184,16 +184,24 @@ pub fn rotated_aabb(el: &WhiteboardElement) -> (f64, f64, f64, f64) {
     (min_x, min_y, max_x, max_y)
 }
 
-pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> bool {
-    let pad = (8.0 / zoom.max(0.2)).max(el.style.stroke_width * 0.75 + 4.0);
+fn stroke_hit_pad(el: &WhiteboardElement, zoom: f64) -> f64 {
+    let z = zoom.max(0.25);
+    (el.style.stroke_width * 0.5 + 3.0 / z).max(5.0 / z)
+}
+
+/// Exact distance from `(wx, wy)` to the nearest actual stroke segment of a
+/// `Freehand`, `Line`, or `Arrow` element, in world coordinates.
+fn stroke_min_distance(el: &WhiteboardElement, wx: f64, wy: f64) -> Option<f64> {
     let (cx, cy) = el.center();
     let (lx, ly) = unrotate_point(wx, wy, cx, cy, el.angle);
-
     match &el.kind {
         ElementKind::Line { points } => {
-            if points.len() < 2 {
-                let (x1, y1, x2, y2) = el.bounds();
-                return lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad;
+            if points.is_empty() {
+                return None;
+            }
+            if points.len() == 1 {
+                let p = (el.x + points[0][0], el.y + points[0][1]);
+                return Some(((lx - p.0).powi(2) + (ly - p.1).powi(2)).sqrt());
             }
             if points.len() == 3 {
                 let p0 = (el.x + points[0][0], el.y + points[0][1]);
@@ -202,37 +210,44 @@ pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> 
                 let cx_q = 2.0 * pm.0 - 0.5 * (p0.0 + p2.0);
                 let cy_q = 2.0 * pm.1 - 0.5 * (p0.1 + p2.1);
                 let mut prev = p0;
-                for i in 1..=10 {
-                    let t = i as f64 / 10.0;
+                let mut best = f64::INFINITY;
+                for i in 1..=12 {
+                    let t = i as f64 / 12.0;
                     let mt = 1.0 - t;
                     let cur = (
                         mt * mt * p0.0 + 2.0 * mt * t * cx_q + t * t * p2.0,
                         mt * mt * p0.1 + 2.0 * mt * t * cy_q + t * t * p2.1,
                     );
-                    if dist_to_segment(lx, ly, prev.0, prev.1, cur.0, cur.1) <= pad {
-                        return true;
-                    }
+                    best = best.min(dist_to_segment(lx, ly, prev.0, prev.1, cur.0, cur.1));
                     prev = cur;
                 }
-                return false;
+                return Some(best);
             }
+            let mut best = f64::INFINITY;
             for win in points.windows(2) {
-                let x1 = el.x + win[0][0];
-                let y1 = el.y + win[0][1];
-                let x2 = el.x + win[1][0];
-                let y2 = el.y + win[1][1];
-                if dist_to_segment(lx, ly, x1, y1, x2, y2) <= pad {
-                    return true;
+                let d = dist_to_segment(
+                    lx,
+                    ly,
+                    el.x + win[0][0],
+                    el.y + win[0][1],
+                    el.x + win[1][0],
+                    el.y + win[1][1],
+                );
+                if d < best {
+                    best = d;
                 }
             }
-            false
+            Some(best)
         }
         ElementKind::Arrow {
             points, routing, ..
         } => {
-            if points.len() < 2 {
-                let (x1, y1, x2, y2) = el.bounds();
-                return lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad;
+            if points.is_empty() {
+                return None;
+            }
+            if points.len() == 1 {
+                let p = (el.x + points[0][0], el.y + points[0][1]);
+                return Some(((lx - p.0).powi(2) + (ly - p.1).powi(2)).sqrt());
             }
             if matches!(routing, ArrowRouting::Curved) {
                 let p0 = (el.x + points[0][0], el.y + points[0][1]);
@@ -253,46 +268,176 @@ pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> 
                     )
                 };
                 let mut prev = p0;
-                for i in 1..=10 {
-                    let t = i as f64 / 10.0;
+                let mut best = f64::INFINITY;
+                for i in 1..=12 {
+                    let t = i as f64 / 12.0;
                     let mt = 1.0 - t;
                     let cur = (
                         mt * mt * p0.0 + 2.0 * mt * t * cx_q + t * t * p2.0,
                         mt * mt * p0.1 + 2.0 * mt * t * cy_q + t * t * p2.1,
                     );
-                    if dist_to_segment(lx, ly, prev.0, prev.1, cur.0, cur.1) <= pad {
-                        return true;
-                    }
+                    best = best.min(dist_to_segment(lx, ly, prev.0, prev.1, cur.0, cur.1));
                     prev = cur;
                 }
-                return false;
+                return Some(best);
             }
+            let mut best = f64::INFINITY;
             for win in points.windows(2) {
-                let x1 = el.x + win[0][0];
-                let y1 = el.y + win[0][1];
-                let x2 = el.x + win[1][0];
-                let y2 = el.y + win[1][1];
-                if dist_to_segment(lx, ly, x1, y1, x2, y2) <= pad {
-                    return true;
+                let d = dist_to_segment(
+                    lx,
+                    ly,
+                    el.x + win[0][0],
+                    el.y + win[0][1],
+                    el.x + win[1][0],
+                    el.y + win[1][1],
+                );
+                if d < best {
+                    best = d;
                 }
             }
-            false
+            Some(best)
         }
         ElementKind::Freehand { points, .. } => {
-            if points.len() < 2 {
-                let (x1, y1, x2, y2) = el.bounds();
-                return lx >= x1 - pad && lx <= x2 + pad && ly >= y1 - pad && ly <= y2 + pad;
+            if points.is_empty() {
+                return None;
             }
+            if points.len() == 1 {
+                let p = (el.x + points[0][0], el.y + points[0][1]);
+                return Some(((lx - p.0).powi(2) + (ly - p.1).powi(2)).sqrt());
+            }
+            let mut best = f64::INFINITY;
             for win in points.windows(2) {
-                let x1 = el.x + win[0][0];
-                let y1 = el.y + win[0][1];
-                let x2 = el.x + win[1][0];
-                let y2 = el.y + win[1][1];
-                if dist_to_segment(lx, ly, x1, y1, x2, y2) <= pad {
-                    return true;
+                let d = dist_to_segment(
+                    lx,
+                    ly,
+                    el.x + win[0][0],
+                    el.y + win[0][1],
+                    el.x + win[1][0],
+                    el.y + win[1][1],
+                );
+                if d < best {
+                    best = d;
                 }
             }
-            false
+            Some(best)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the world-space polyline for linear/freehand elements (accounting for rotation and curves).
+fn element_world_polyline(el: &WhiteboardElement) -> Option<Vec<[f64; 2]>> {
+    let (cx, cy) = el.center();
+    let rot = |x: f64, y: f64| -> [f64; 2] {
+        let (rx, ry) = rotate_point(x, y, cx, cy, el.angle);
+        [rx, ry]
+    };
+    match &el.kind {
+        ElementKind::Freehand { points, .. } => {
+            if points.is_empty() {
+                return Some(vec![rot(el.x, el.y)]);
+            }
+            Some(points.iter().map(|p| rot(el.x + p[0], el.y + p[1])).collect())
+        }
+        ElementKind::Line { points } => {
+            if points.len() == 3 {
+                let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                let pm = (el.x + points[1][0], el.y + points[1][1]);
+                let p2 = (el.x + points[2][0], el.y + points[2][1]);
+                let cx_q = 2.0 * pm.0 - 0.5 * (p0.0 + p2.0);
+                let cy_q = 2.0 * pm.1 - 0.5 * (p0.1 + p2.1);
+                let mut out = Vec::with_capacity(13);
+                for i in 0..=12 {
+                    let t = i as f64 / 12.0;
+                    let mt = 1.0 - t;
+                    out.push(rot(
+                        mt * mt * p0.0 + 2.0 * mt * t * cx_q + t * t * p2.0,
+                        mt * mt * p0.1 + 2.0 * mt * t * cy_q + t * t * p2.1,
+                    ));
+                }
+                Some(out)
+            } else if points.is_empty() {
+                Some(vec![rot(el.x, el.y)])
+            } else {
+                Some(points.iter().map(|p| rot(el.x + p[0], el.y + p[1])).collect())
+            }
+        }
+        ElementKind::Arrow {
+            points, routing, ..
+        } => {
+            if points.is_empty() {
+                return Some(vec![rot(el.x, el.y)]);
+            }
+            if matches!(routing, ArrowRouting::Curved) && points.len() >= 2 {
+                let p0 = (el.x + points[0][0], el.y + points[0][1]);
+                let p2 = (
+                    el.x + points[points.len() - 1][0],
+                    el.y + points[points.len() - 1][1],
+                );
+                let (cx_q, cy_q) = if points.len() >= 3 {
+                    let pm = (el.x + points[1][0], el.y + points[1][1]);
+                    (
+                        2.0 * pm.0 - 0.5 * (p0.0 + p2.0),
+                        2.0 * pm.1 - 0.5 * (p0.1 + p2.1),
+                    )
+                } else {
+                    (
+                        (p0.0 + p2.0) * 0.5 - (p2.1 - p0.1) * 0.22,
+                        (p0.1 + p2.1) * 0.5 + (p2.0 - p0.0) * 0.22,
+                    )
+                };
+                let mut out = Vec::with_capacity(13);
+                for i in 0..=12 {
+                    let t = i as f64 / 12.0;
+                    let mt = 1.0 - t;
+                    out.push(rot(
+                        mt * mt * p0.0 + 2.0 * mt * t * cx_q + t * t * p2.0,
+                        mt * mt * p0.1 + 2.0 * mt * t * cy_q + t * t * p2.1,
+                    ));
+                }
+                Some(out)
+            } else {
+                Some(points.iter().map(|p| rot(el.x + p[0], el.y + p[1])).collect())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn segment_intersects_rect(a: [f64; 2], b: [f64; 2], rx1: f64, ry1: f64, rx2: f64, ry2: f64) -> bool {
+    if (a[0] >= rx1 && a[0] <= rx2 && a[1] >= ry1 && a[1] <= ry2)
+        || (b[0] >= rx1 && b[0] <= rx2 && b[1] >= ry1 && b[1] <= ry2)
+    {
+        return true;
+    }
+    if a[0].max(b[0]) < rx1 || a[0].min(b[0]) > rx2 || a[1].max(b[1]) < ry1 || a[1].min(b[1]) > ry2
+    {
+        return false;
+    }
+    let edges = [
+        ([rx1, ry1], [rx2, ry1]),
+        ([rx2, ry1], [rx2, ry2]),
+        ([rx2, ry2], [rx1, ry2]),
+        ([rx1, ry2], [rx1, ry1]),
+    ];
+    edges.iter().any(|&(c, d)| segments_intersect(a, b, c, d))
+}
+
+pub fn hit_test_element(el: &WhiteboardElement, wx: f64, wy: f64, zoom: f64) -> bool {
+    if let Some(d) = stroke_min_distance(el, wx, wy) {
+        return d <= stroke_hit_pad(el, zoom);
+    }
+    let pad = (8.0 / zoom.max(0.2)).max(el.style.stroke_width * 0.75 + 4.0);
+    let (cx, cy) = el.center();
+    let (lx, ly) = unrotate_point(wx, wy, cx, cy, el.angle);
+
+    match &el.kind {
+        ElementKind::Line { .. }
+        | ElementKind::Arrow { .. }
+        | ElementKind::Freehand { .. } => {
+            let (x1, y1, x2, y2) = el.bounds();
+            let sp = stroke_hit_pad(el, zoom);
+            lx >= x1 - sp && lx <= x2 + sp && ly >= y1 - sp && ly <= y2 + sp
         }
         ElementKind::Ellipse => {
             let (x1, y1, x2, y2) = el.bounds();
@@ -502,26 +647,59 @@ pub fn hit_test_page<'a>(
     wy: f64,
 ) -> Option<&'a WhiteboardElement> {
     let zoom = page.camera.zoom;
-    let pad = (14.0 / zoom.max(0.2)).max(14.0);
-    let mut best: Option<(i64, usize, &'a WhiteboardElement)> = None;
+    let pad = (10.0 / zoom.max(0.25)).max(10.0);
+    // Prefer closest hit when multiple strokes overlap the click tolerance,
+    // while still respecting z-order against background shapes/images/PDFs.
+    let mut best_stroke: Option<(f64, i64, usize, &'a WhiteboardElement)> = None;
+    let mut best_shape: Option<(i64, usize, &'a WhiteboardElement)> = None;
+
     for (idx, el) in page.elements.iter().enumerate() {
-        if let Some((best_z, best_idx, _)) = best {
+        let (x1, y1, x2, y2) = rotated_aabb(el);
+        let extra = pad + el.style.stroke_width * 0.5;
+        if wx < x1 - extra || wx > x2 + extra || wy < y1 - extra || wy > y2 + extra {
+            continue;
+        }
+        if let Some(d) = stroke_min_distance(el, wx, wy) {
+            if d <= stroke_hit_pad(el, zoom) {
+                let effective_d = (d - el.style.stroke_width * 0.5).max(0.0);
+                let better = match best_stroke {
+                    None => true,
+                    Some((bd, bz, bidx, _)) => {
+                        if (effective_d - bd).abs() <= 1.25 {
+                            el.z_index > bz || (el.z_index == bz && idx > bidx)
+                        } else {
+                            effective_d < bd
+                        }
+                    }
+                };
+                if better {
+                    best_stroke = Some((effective_d, el.z_index, idx, el));
+                }
+            }
+            continue;
+        }
+        if let Some((best_z, best_idx, _)) = best_shape {
             if el.z_index < best_z || (el.z_index == best_z && idx < best_idx) {
                 continue;
             }
         }
-        if el.angle.abs() <= 1e-4 {
-            let (x1, y1, x2, y2) = el.bounds();
-            let extra = pad + el.style.stroke_width * 0.5;
-            if wx < x1 - extra || wx > x2 + extra || wy < y1 - extra || wy > y2 + extra {
-                continue;
-            }
-        }
         if hit_test_element(el, wx, wy, zoom) {
-            best = Some((el.z_index, idx, el));
+            best_shape = Some((el.z_index, idx, el));
         }
     }
-    best.map(|(_, _, el)| el)
+
+    match (best_stroke, best_shape) {
+        (Some((_, sz, sidx, sel)), Some((bz, bidx, bel))) => {
+            if sz > bz || (sz == bz && sidx >= bidx) {
+                Some(sel)
+            } else {
+                Some(bel)
+            }
+        }
+        (Some((_, _, _, sel)), None) => Some(sel),
+        (None, Some((_, _, bel))) => Some(bel),
+        (None, None) => None,
+    }
 }
 
 pub fn selection_bounds(
@@ -945,14 +1123,77 @@ pub fn elements_in_marquee(
     let ry1 = my1.min(my2);
     let rx2 = mx1.max(mx2);
     let ry2 = my1.max(my2);
-    page.elements
-        .iter()
-        .filter(|el| {
-            let (x1, y1, x2, y2) = el.bounds();
-            x2 >= rx1 && x1 <= rx2 && y2 >= ry1 && y1 <= ry2
-        })
-        .map(|el| el.id.clone())
-        .collect()
+    let mut out = HashSet::new();
+    for el in &page.elements {
+        let (ax1, ay1, ax2, ay2) = rotated_aabb(el);
+        let half_w = (el.style.stroke_width * 0.5).max(0.5);
+        if ax2 + half_w < rx1 || ax1 - half_w > rx2 || ay2 + half_w < ry1 || ay1 - half_w > ry2 {
+            continue;
+        }
+        if let Some(poly) = element_world_polyline(el) {
+            let ex1 = rx1 - half_w;
+            let ey1 = ry1 - half_w;
+            let ex2 = rx2 + half_w;
+            let ey2 = ry2 + half_w;
+            let hit = if poly.len() == 1 {
+                let p = poly[0];
+                p[0] >= ex1 && p[0] <= ex2 && p[1] >= ey1 && p[1] <= ey2
+            } else {
+                poly.windows(2)
+                    .any(|w| segment_intersects_rect(w[0], w[1], ex1, ey1, ex2, ey2))
+            };
+            if hit {
+                out.insert(el.id.clone());
+            }
+            continue;
+        }
+        match &el.kind {
+            ElementKind::Diamond => {
+                let (x1, y1, x2, y2) = el.bounds();
+                let (cx, cy) = el.center();
+                let rot = |x: f64, y: f64| -> [f64; 2] {
+                    let (rx, ry) = rotate_point(x, y, cx, cy, el.angle);
+                    [rx, ry]
+                };
+                let verts = [
+                    rot(cx, y1),
+                    rot(x2, cy),
+                    rot(cx, y2),
+                    rot(x1, cy),
+                ];
+                let hit = (0..4).any(|i| {
+                    segment_intersects_rect(verts[i], verts[(i + 1) % 4], rx1, ry1, rx2, ry2)
+                }) || (el.style.fill_color != "transparent"
+                    && point_in_polygon((rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5, &verts));
+                if hit {
+                    out.insert(el.id.clone());
+                }
+            }
+            ElementKind::Ellipse => {
+                let (x1, y1, x2, y2) = el.bounds();
+                let (cx, cy) = el.center();
+                let erx = ((x2 - x1) * 0.5).max(1.0);
+                let ery = ((y2 - y1) * 0.5).max(1.0);
+                let mut pts = [[0.0_f64; 2]; 16];
+                for (i, slot) in pts.iter_mut().enumerate() {
+                    let a = (i as f64) * std::f64::consts::TAU / 16.0;
+                    let (px, py) = rotate_point(cx + erx * a.cos(), cy + ery * a.sin(), cx, cy, el.angle);
+                    *slot = [px, py];
+                }
+                let hit = (0..16).any(|i| {
+                    segment_intersects_rect(pts[i], pts[(i + 1) % 16], rx1, ry1, rx2, ry2)
+                }) || (el.style.fill_color != "transparent"
+                    && point_in_polygon((rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5, &pts));
+                if hit {
+                    out.insert(el.id.clone());
+                }
+            }
+            _ => {
+                out.insert(el.id.clone());
+            }
+        }
+    }
+    out
 }
 
 pub fn apply_resize_to_element(
@@ -1532,6 +1773,51 @@ fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> boo
     (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
 }
 
+fn polyline_intersects_polygon(line: &[[f64; 2]], poly: &[[f64; 2]]) -> bool {
+    if line.is_empty() || poly.len() < 3 {
+        return false;
+    }
+    if line.iter().any(|p| point_in_polygon(p[0], p[1], poly)) {
+        return true;
+    }
+    for seg in line.windows(2) {
+        let s1 = seg[0];
+        let s2 = seg[1];
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            if segments_intersect(s1, s2, a, b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn closed_shape_intersects_polygon(shape: &[[f64; 2]], filled: bool, poly: &[[f64; 2]]) -> bool {
+    if shape.is_empty() || poly.len() < 3 {
+        return false;
+    }
+    if shape.iter().any(|p| point_in_polygon(p[0], p[1], poly)) {
+        return true;
+    }
+    for i in 0..shape.len() {
+        let s1 = shape[i];
+        let s2 = shape[(i + 1) % shape.len()];
+        for j in 0..poly.len() {
+            let a = poly[j];
+            let b = poly[(j + 1) % poly.len()];
+            if segments_intersect(s1, s2, a, b) {
+                return true;
+            }
+        }
+    }
+    if filled && point_in_polygon(poly[0][0], poly[0][1], shape) {
+        return true;
+    }
+    false
+}
+
 #[allow(dead_code)]
 pub fn elements_in_lasso(page: &WhiteboardPage, poly: &[[f64; 2]]) -> HashSet<String> {
     if poly.len() < 3 {
@@ -1550,36 +1836,51 @@ pub fn elements_in_lasso(page: &WhiteboardPage, poly: &[[f64; 2]]) -> HashSet<St
 
     let mut out = HashSet::new();
     for el in &page.elements {
-        let (x1, y1, x2, y2) = el.bounds();
-        if x2 < l_min_x || x1 > l_max_x || y2 < l_min_y || y1 > l_max_y {
+        let (ax1, ay1, ax2, ay2) = rotated_aabb(el);
+        if ax2 < l_min_x || ax1 > l_max_x || ay2 < l_min_y || ay1 > l_max_y {
             continue;
         }
-        let cx = (x1 + x2) * 0.5;
-        let cy = (y1 + y2) * 0.5;
-        let sample_pts = [[cx, cy], [x1, y1], [x2, y1], [x2, y2], [x1, y2]];
-        if sample_pts
-            .iter()
-            .any(|p| point_in_polygon(p[0], p[1], poly))
-        {
-            out.insert(el.id.clone());
-            continue;
-        }
-        // Check if any lasso edge intersects any element bounding edge
-        let rect_edges = [
-            ([x1, y1], [x2, y1]),
-            ([x2, y1], [x2, y2]),
-            ([x2, y2], [x1, y2]),
-            ([x1, y2], [x1, y1]),
-        ];
-        let mut hit = false;
-        for i in 0..poly.len() {
-            let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
-            if rect_edges.iter().any(|&(c, d)| segments_intersect(a, b, c, d)) {
-                hit = true;
-                break;
+        // Strokes (Freehand, Line, Arrow): test actual stroke points & segments ONLY,
+        // never the bounding box, so nearby untouched strokes are never accidentally selected.
+        if let Some(stroke_pts) = element_world_polyline(el) {
+            if polyline_intersects_polygon(&stroke_pts, poly) {
+                out.insert(el.id.clone());
             }
+            continue;
         }
+        let (x1, y1, x2, y2) = el.bounds();
+        let (cx, cy) = el.center();
+        let rot = |x: f64, y: f64| -> [f64; 2] {
+            let (rx, ry) = rotate_point(x, y, cx, cy, el.angle);
+            [rx, ry]
+        };
+        let filled = el.style.fill_color != "transparent";
+        let hit = match &el.kind {
+            ElementKind::Diamond => {
+                let verts = [rot(cx, y1), rot(x2, cy), rot(cx, y2), rot(x1, cy)];
+                closed_shape_intersects_polygon(&verts, filled, poly)
+            }
+            ElementKind::Ellipse => {
+                let rx = ((x2 - x1) * 0.5).max(1.0);
+                let ry = ((y2 - y1) * 0.5).max(1.0);
+                let mut verts = [[0.0_f64; 2]; 16];
+                for (i, slot) in verts.iter_mut().enumerate() {
+                    let a = (i as f64) * std::f64::consts::TAU / 16.0;
+                    *slot = rot(cx + rx * a.cos(), cy + ry * a.sin());
+                }
+                closed_shape_intersects_polygon(&verts, filled, poly)
+            }
+            ElementKind::Frame { .. } => {
+                let verts = [rot(x1, y1), rot(x2, y1), rot(x2, y2), rot(x1, y2)];
+                closed_shape_intersects_polygon(&verts, false, poly)
+            }
+            _ => {
+                let verts = [rot(x1, y1), rot(x2, y1), rot(x2, y2), rot(x1, y2)];
+                let is_opaque = filled
+                    || !matches!(el.kind, ElementKind::Rectangle);
+                closed_shape_intersects_polygon(&verts, is_opaque, poly)
+            }
+        };
         if hit {
             out.insert(el.id.clone());
         }

@@ -317,6 +317,8 @@ pub enum ElementKind {
         size_bytes: u64,
         #[serde(default)]
         preview_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
     },
     Custom(CustomElementPayload),
 }
@@ -1307,6 +1309,7 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                         mime,
                         size_bytes,
                         preview_text,
+                        asset_id,
                     } => {
                         map.insert("type".into(), "rectangle".into());
                         map.insert(
@@ -1316,7 +1319,8 @@ pub fn export_page_to_excalidraw_json(page: &WhiteboardPage) -> String {
                                     "filename": filename,
                                     "mime": mime,
                                     "sizeBytes": size_bytes,
-                                    "previewText": preview_text
+                                    "previewText": preview_text,
+                                    "assetId": asset_id
                                 }
                             }),
                         );
@@ -1544,6 +1548,11 @@ pub fn import_notebook_or_excalidraw_json(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string(),
+                        asset_id: fc
+                            .get("assetId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string()),
                     }
                 } else if let Some(custom) = item
                     .get("customData")
