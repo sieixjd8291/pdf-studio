@@ -14,8 +14,9 @@ use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{
     cache_wb_asset_bytes, compute_wb_asset_id, decode_base64_data_url, encode_bytes_to_data_url,
-    get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync, load_local_notebook,
-    next_uid, now_ms, offload_notebook_media_in_place, save_local_notebook,
+    get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync,
+    load_cloud_cached_notebook, load_local_notebook, next_uid, now_ms,
+    offload_notebook_media_in_place, save_cloud_cached_notebook, save_local_notebook,
 };
 use crate::supabase::{
     connect_whiteboard_realtime, disconnect_whiteboard_realtime, download_wb_asset_bytes,
@@ -740,7 +741,15 @@ pub fn WhiteboardView() -> impl IntoView {
     let toast = use_toast();
     let auth = use_auth();
 
-    let initial_nb = load_local_notebook();
+    let initial_uid = auth.user.get_untracked().map(|u| u.uid);
+    // Strict Cloud Mode vs Local Mode separation:
+    // - Signed in: load ONLY this account's cloud cache (or clean empty workspace while immediate cloud pull runs).
+    // - Signed out: load anonymous local storage notebook.
+    let initial_nb = match initial_uid.as_deref() {
+        Some(uid) => load_cloud_cached_notebook(uid)
+            .unwrap_or_else(|| NotebookWorkspace::fresh(now_ms())),
+        None => load_local_notebook(),
+    };
     let notebook = RwSignal::new(initial_nb);
     let sidebar_open = RwSignal::new(true);
     let active_tool = RwSignal::new(WhiteboardTool::Select);
@@ -1048,6 +1057,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let wheel_sync_timer = StoredValue::new(Option::<i32>::None);
     let page_tombstones = StoredValue::new(HashMap::<String, u64>::new());
     let last_cloud_etag = StoredValue::new(Option::<String>::None);
+    let active_mode_uid = StoredValue::new(initial_uid);
+    let cloud_hydrated_uid = StoredValue::new(Option::<String>::None);
     let last_known_element_ids = StoredValue::new({
         let mut ids = HashSet::<String>::new();
         let _ = notebook.try_with_untracked(|nb| {
@@ -1328,9 +1339,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let flush_persist_now = move |expected_rev: u64, show_error_toast: bool| {
         let _ = notebook.try_with_untracked(|latest| {
             sync_element_tombstones(latest);
-            save_local_notebook(latest);
             if let Some(u) = auth.user.try_get_untracked().flatten() {
                 let uid = u.uid.clone();
+                save_cloud_cached_notebook(&uid, latest);
                 let tombs = page_tombstones.get_value();
                 upload_in_flight.set_value(true);
                 upload_started_ms.set_value(now_ms());
@@ -1362,7 +1373,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     {
                                         page_tombstones.set_value(merged_tombs);
                                         refresh_known_element_ids(&merged_nb);
-                                        save_local_notebook(&merged_nb);
+                                        save_cloud_cached_notebook(&uid, &merged_nb);
                                         let _ = notebook.try_set(merged_nb);
                                         scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
@@ -1386,6 +1397,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     },
                 );
             } else {
+                save_local_notebook(latest);
                 upload_in_flight.set_value(false);
                 if local_dirty_rev.get_value() == expected_rev {
                     local_dirty.set_value(false);
@@ -1407,10 +1419,12 @@ pub fn WhiteboardView() -> impl IntoView {
         }
         let _ = notebook.try_with_untracked(|latest| {
             sync_element_tombstones(latest);
-            save_local_notebook(latest);
             if let Some(u) = auth.user.try_get_untracked().flatten() {
+                save_cloud_cached_notebook(&u.uid, latest);
                 let tombs = page_tombstones.get_value();
                 flush_cloud_notebook_keepalive(&u.uid, latest, &tombs);
+            } else {
+                save_local_notebook(latest);
             }
         });
     };
@@ -1455,9 +1469,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
+                let debounce_ms = if auth.user.try_get_untracked().flatten().is_some() {
+                    120
+                } else {
+                    250
+                };
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
-                    250,
+                    debounce_ms,
                 ) {
                     persist_timer.set_value(Some(handle));
                 }
@@ -1576,6 +1595,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                         .or_insert(v);
                                 }
                                 let mut changed = false;
+                                let needs_initial_cloud_hydration = cloud_hydrated_uid
+                                    .get_value()
+                                    .as_deref()
+                                    != Some(uid.as_str());
                                 let is_untouched_fresh_local = !local_dirty.get_value()
                                     && local_dirty_rev.get_value() == 0
                                     && !cloud_nb.pages.is_empty();
@@ -1588,7 +1611,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         && local.notebooks.len() <= 1
                                         && local.deleted_pages.is_empty()
                                         && local.quick_notes.is_empty();
-                                    let merged = if local_is_blank_default {
+                                    // In Cloud Mode, initial sync adopts the authoritative cloud state
+                                    // directly so anonymous local files never leak into the signed-in view.
+                                    let merged = if (needs_initial_cloud_hydration
+                                        && is_untouched_fresh_local)
+                                        || local_is_blank_default
+                                    {
                                         let mut adopted = cloud_nb.clone();
                                         adopted.normalize_hierarchy(&cloud_tombs);
                                         adopted
@@ -1599,11 +1627,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                     if next_json != prev_json || show_syncing {
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
-                                        save_local_notebook(&merged);
+                                        save_cloud_cached_notebook(&uid, &merged);
                                         *local = merged;
                                         changed = true;
                                     }
                                 });
+                                cloud_hydrated_uid.set_value(Some(uid.clone()));
                                 if changed {
                                     renderer::clear_all_asset_failures();
                                     scene_cache_sig.set_value(None);
@@ -1621,15 +1650,16 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         CloudNotebookFetch::NotModified | CloudNotebookFetch::NotFound => {
-                            if show_syncing
-                                && auth
-                                    .user
-                                    .try_get_untracked()
-                                    .flatten()
-                                    .is_some_and(|user| user.uid == uid)
-                                && !local_dirty.get_value()
+                            if auth
+                                .user
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|user| user.uid == uid)
                             {
-                                let _ = cloud_status.try_set("synced");
+                                cloud_hydrated_uid.set_value(Some(uid.clone()));
+                                if show_syncing && !local_dirty.get_value() {
+                                    let _ = cloud_status.try_set("synced");
+                                }
                             }
                         }
                         CloudNotebookFetch::Error(_) => {
@@ -1648,10 +1678,36 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(u) = auth.user.get() else {
                 disconnect_whiteboard_realtime();
                 last_cloud_etag.set_value(None);
+                cloud_hydrated_uid.set_value(None);
+                // Transitioning from Cloud Mode -> Local Mode: swap back to local storage only.
+                if active_mode_uid.get_value().is_some() {
+                    let local_nb = load_local_notebook();
+                    refresh_known_element_ids(&local_nb);
+                    let _ = notebook.try_set(local_nb);
+                    local_dirty.set_value(false);
+                    local_dirty_rev.set_value(0);
+                    active_mode_uid.set_value(None);
+                    scene_cache_sig.set_value(None);
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                }
                 let _ = cloud_status.try_set("local");
                 return;
             };
             let _ = auth_modal_open.try_set(false);
+            // Transitioning from Local Mode (or another account) -> Cloud Mode:
+            // immediately show ONLY this account's cloud cache (never anonymous local files)
+            // and kick off an immediate cloud sync.
+            if active_mode_uid.get_value().as_deref() != Some(u.uid.as_str()) {
+                let cached_cloud = load_cloud_cached_notebook(&u.uid)
+                    .unwrap_or_else(|| NotebookWorkspace::fresh(now_ms()));
+                refresh_known_element_ids(&cached_cloud);
+                let _ = notebook.try_set(cached_cloud);
+                local_dirty.set_value(false);
+                local_dirty_rev.set_value(0);
+                last_cloud_etag.set_value(None);
+                cloud_hydrated_uid.set_value(None);
+                active_mode_uid.set_value(Some(u.uid.clone()));
+            }
             renderer::clear_all_asset_failures();
             scene_cache_sig.set_value(None);
             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
@@ -2677,6 +2733,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     String::new()
                 };
 
+                // Store raw original file bytes losslessly in content-addressed storage
+                // so duplicate files across pages/notebooks share a single binary blob.
+                let file_asset_id = JsFuture::from(file.array_buffer())
+                    .await
+                    .ok()
+                    .map(|buf| js_sys::Uint8Array::new(&buf).to_vec())
+                    .filter(|b| !b.is_empty())
+                    .map(|bytes| {
+                        let aid = compute_wb_asset_id("file", &bytes);
+                        cache_wb_asset_bytes(&aid, &mime, bytes);
+                        aid
+                    });
+
                 push_history();
                 let id = next_uid("file");
                 let ts = now_ms();
@@ -2700,6 +2769,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 mime: mime.clone(),
                                 size_bytes,
                                 preview_text: preview_text.clone(),
+                                asset_id: file_asset_id.clone(),
                             },
                             group_ids: Vec::new(),
                             locked: false,
@@ -5853,6 +5923,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
+        let hover_rc = hover_cursor.clone();
         let draw_hover_up = draw_hover_cursor_now.clone();
         let undo_on_two_finger = do_undo.clone();
         move |ev: web_sys::PointerEvent, is_cancel: bool| {
@@ -6047,6 +6118,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
+                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&cc);
+                            }
+                            *hover_rc.borrow_mut() = None;
                             let _ = notebook.try_with_untracked(|nb| persist(nb));
                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         } else if !was_converted {
@@ -6093,15 +6168,22 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
+                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&cc);
+                            }
+                            *hover_rc.borrow_mut() = None;
                             if did_update {
                                 let _ = notebook.try_with_untracked(|nb| persist(nb));
                             }
-                            draw_hover_up();
                         } else {
                             push();
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
+                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&cc);
+                            }
+                            *hover_rc.borrow_mut() = None;
                             let mut did_update = false;
                             let committed_id = el.id.clone();
                             let _ = notebook.try_update(|nb| {
@@ -6360,6 +6442,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Erase { pushed_history } => {
+                    *hover_rc.borrow_mut() = None;
+                    if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                        clear_overlay_canvas(&cc);
+                    }
                     if pushed_history {
                         let mut did_update = false;
                         let _ = notebook.try_update(|nb| {
@@ -6383,7 +6469,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     let _ = selected_ids.try_set(base_selection);
                     redraw();
                 }
-                DragAction::Marquee { .. } | DragAction::Laser => {
+                DragAction::Marquee { .. } => {
+                    redraw();
+                }
+                DragAction::Laser => {
+                    *hover_rc.borrow_mut() = None;
+                    if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                        clear_overlay_canvas(&cc);
+                    }
                     redraw();
                 }
                 _ => {}

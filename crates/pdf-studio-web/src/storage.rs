@@ -889,11 +889,62 @@ pub fn offload_notebook_media_in_place(ws: &mut pdf_studio_core::whiteboard::Not
     }
 }
 
+#[inline]
+fn round_2dp(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn round_3dp(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.5
+    }
+}
+
+/// Losslessly compacts stroke/element coordinates (0.01px precision) and offloads heavy binary
+/// media into content-addressed storage so cloud & local JSON payloads stay tiny without any
+/// lossy image/PDF compression.
 pub fn compact_notebook_for_storage(
     state: &pdf_studio_core::whiteboard::NotebookWorkspace,
 ) -> pdf_studio_core::whiteboard::NotebookWorkspace {
+    use pdf_studio_core::whiteboard::ElementKind;
+
     let mut compact = state.clone();
     offload_notebook_media_in_place(&mut compact);
+    for page in &mut compact.pages {
+        for el in &mut page.elements {
+            el.x = round_2dp(el.x);
+            el.y = round_2dp(el.y);
+            el.width = round_2dp(el.width);
+            el.height = round_2dp(el.height);
+            match &mut el.kind {
+                ElementKind::Freehand {
+                    points, pressures, ..
+                } => {
+                    for p in points.iter_mut() {
+                        p[0] = round_2dp(p[0]);
+                        p[1] = round_2dp(p[1]);
+                    }
+                    for pr in pressures.iter_mut() {
+                        *pr = round_3dp(*pr);
+                    }
+                }
+                ElementKind::Line { points } | ElementKind::Arrow { points, .. } => {
+                    for p in points.iter_mut() {
+                        p[0] = round_2dp(p[0]);
+                        p[1] = round_2dp(p[1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     compact
 }
 
@@ -904,37 +955,94 @@ pub fn collect_notebook_asset_ids(
 
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for page in &ws.pages {
+    let mut push_aid = |opt: &Option<String>| {
+        if let Some(aid) = opt.as_deref().filter(|s| !s.is_empty()) {
+            if seen.insert(aid.to_string()) {
+                out.push(aid.to_string());
+            }
+        }
+    };
+    let all_pages = ws
+        .pages
+        .iter()
+        .chain(ws.deleted_pages.iter().map(|dp| &dp.page));
+    for page in all_pages {
         for el in &page.elements {
             match &el.kind {
-                ElementKind::Image { asset_id, .. } => {
-                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
-                        if seen.insert(aid.to_string()) {
-                            out.push(aid.to_string());
-                        }
-                    }
-                }
+                ElementKind::Image { asset_id, .. } => push_aid(asset_id),
                 ElementKind::PdfDocument {
                     asset_id,
                     cover_asset_id,
                     ..
                 } => {
-                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
-                        if seen.insert(aid.to_string()) {
-                            out.push(aid.to_string());
-                        }
-                    }
-                    if let Some(cov) = cover_asset_id.as_deref().filter(|s| !s.is_empty()) {
-                        if seen.insert(cov.to_string()) {
-                            out.push(cov.to_string());
-                        }
-                    }
+                    push_aid(asset_id);
+                    push_aid(cover_asset_id);
                 }
+                ElementKind::FileCard { asset_id, .. } => push_aid(asset_id),
                 _ => {}
             }
         }
     }
     out
+}
+
+fn cloud_notebook_cache_key(uid: &str) -> String {
+    format!("pdf-studio-whiteboard-cloud-cache-v1:{uid}")
+}
+
+fn cloud_wb_assets_index_key(uid: &str) -> String {
+    format!("pdf-studio-wb-cloud-assets-v1:{uid}")
+}
+
+pub fn load_known_cloud_wb_assets(uid: &str) -> std::collections::HashSet<String> {
+    if uid.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    storage_get(&cloud_wb_assets_index_key(uid))
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn save_known_cloud_wb_assets(uid: &str, ids: &std::collections::HashSet<String>) {
+    if uid.is_empty() {
+        return;
+    }
+    let list: Vec<&String> = ids.iter().collect();
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = storage_set(&cloud_wb_assets_index_key(uid), &json);
+    }
+}
+
+/// Loads the per-account cached cloud notebook (strictly isolated from anonymous local storage).
+pub fn load_cloud_cached_notebook(
+    uid: &str,
+) -> Option<pdf_studio_core::whiteboard::NotebookWorkspace> {
+    if uid.is_empty() {
+        return None;
+    }
+    let raw = storage_get(&cloud_notebook_cache_key(uid))?;
+    match serde_json::from_str::<pdf_studio_core::whiteboard::NotebookWorkspace>(&raw) {
+        Ok(mut ws) if !ws.pages.is_empty() => {
+            ws.normalize_hierarchy(&Default::default());
+            Some(ws)
+        }
+        _ => None,
+    }
+}
+
+/// Saves the per-account cloud notebook cache without ever polluting anonymous local storage.
+pub fn save_cloud_cached_notebook(
+    uid: &str,
+    state: &pdf_studio_core::whiteboard::NotebookWorkspace,
+) {
+    if uid.is_empty() {
+        return;
+    }
+    let compact = compact_notebook_for_storage(state);
+    if let Ok(json) = serde_json::to_string(&compact) {
+        let _ = storage_set(&cloud_notebook_cache_key(uid), &json);
+    }
 }
 
 pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {

@@ -1213,6 +1213,54 @@ fn detect_wb_mime(asset_id: &str, header_ct: Option<&str>, bytes: &[u8]) -> Stri
     "image/png".to_string()
 }
 
+fn ensure_uploaded_wb_assets_loaded(uid: &str) {
+    if uid.is_empty() {
+        return;
+    }
+    let needs_load = UPLOADED_WB_ASSETS.with(|m| !m.borrow().contains_key(uid));
+    if needs_load {
+        let persisted = crate::storage::load_known_cloud_wb_assets(uid);
+        UPLOADED_WB_ASSETS.with(|m| {
+            m.borrow_mut().entry(uid.to_string()).or_insert(persisted);
+        });
+    }
+}
+
+fn record_uploaded_wb_asset(uid: &str, asset_id: &str) {
+    if uid.is_empty() || asset_id.is_empty() {
+        return;
+    }
+    ensure_uploaded_wb_assets_loaded(uid);
+    UPLOADED_WB_ASSETS.with(|m| {
+        let mut map = m.borrow_mut();
+        let set = map.entry(uid.to_string()).or_default();
+        if set.insert(asset_id.to_string()) {
+            crate::storage::save_known_cloud_wb_assets(uid, set);
+        }
+    });
+}
+
+async fn wb_asset_exists_in_cloud(
+    win: &web_sys::Window,
+    base_url: &str,
+    anon_key: &str,
+    uid: &str,
+    asset_id: &str,
+) -> bool {
+    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+    let opts = web_sys::RequestInit::new();
+    opts.set_method("HEAD");
+    opts.set_mode(web_sys::RequestMode::Cors);
+    let Ok(headers) = web_sys::Headers::new() else {
+        return false;
+    };
+    let _ = headers.set("apikey", anon_key);
+    let bearer = get_access_token().unwrap_or_else(|| anon_key.to_string());
+    let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+    opts.set_headers(&headers);
+    matches!(fetch_with_timeout(win, &url, &opts, 5_000).await, Ok(resp) if resp.ok())
+}
+
 pub async fn upload_wb_asset_bytes(
     uid: &str,
     asset_id: &str,
@@ -1222,6 +1270,7 @@ pub async fn upload_wb_asset_bytes(
     if uid.is_empty() || asset_id.is_empty() || bytes.is_empty() {
         return Ok(());
     }
+    ensure_uploaded_wb_assets_loaded(uid);
     let already_uploaded = UPLOADED_WB_ASSETS.with(|m| {
         m.borrow()
             .get(uid)
@@ -1246,6 +1295,12 @@ pub async fn upload_wb_asset_bytes(
     let Some(win) = web_sys::window() else {
         return Err("Window unavailable".into());
     };
+    // Content-addressed deduplication check: if this exact lossless binary blob already exists
+    // in cloud storage (e.g. from another device or duplicate import), skip uploading entirely.
+    if wb_asset_exists_in_cloud(&win, &base_url, &anon_key, uid, asset_id).await {
+        record_uploaded_wb_asset(uid, asset_id);
+        return Ok(());
+    }
     let clean_mime = mime.trim();
     let content_type = if clean_mime.is_empty() {
         "application/octet-stream"
@@ -1274,12 +1329,7 @@ pub async fn upload_wb_asset_bytes(
             .map_err(|e| format!("Media upload timed out or failed: {e}"))?;
         let status = resp.status();
         if resp.ok() {
-            UPLOADED_WB_ASSETS.with(|m| {
-                m.borrow_mut()
-                    .entry(uid.to_string())
-                    .or_default()
-                    .insert(asset_id.to_string());
-            });
+            record_uploaded_wb_asset(uid, asset_id);
             return Ok(());
         }
         if attempt == 0
@@ -1361,12 +1411,7 @@ pub async fn download_wb_asset_bytes(
             }
             let mime = detect_wb_mime(asset_id, header_ct.as_deref(), &bytes);
             crate::storage::cache_wb_asset_bytes(asset_id, &mime, bytes.clone());
-            UPLOADED_WB_ASSETS.with(|m| {
-                m.borrow_mut()
-                    .entry(uid.to_string())
-                    .or_default()
-                    .insert(asset_id.to_string());
-            });
+            record_uploaded_wb_asset(uid, asset_id);
             return Ok((mime, bytes));
         }
         if attempt == 0
@@ -1394,6 +1439,7 @@ pub async fn sync_wb_assets_for_notebook(
     uid: &str,
     notebook: &pdf_studio_core::whiteboard::NotebookWorkspace,
 ) -> Result<(), String> {
+    ensure_uploaded_wb_assets_loaded(uid);
     let now = js_sys::Date::now();
     let asset_ids = crate::storage::collect_notebook_asset_ids(notebook);
     let mut pending_ids: Vec<String> = Vec::new();
@@ -1450,6 +1496,74 @@ pub async fn sync_wb_assets_for_notebook(
         let _ = JsFuture::from(js_sys::Promise::all(&batch)).await;
     }
     Ok(())
+}
+
+/// Garbage-collects unreferenced orphan media blobs (deleted PDFs/images/files no longer
+/// referenced by any live page or trash entry) from Supabase Storage so cloud footprint stays lean.
+pub async fn gc_orphan_wb_assets(
+    uid: &str,
+    notebook: &pdf_studio_core::whiteboard::NotebookWorkspace,
+) {
+    if uid.is_empty() || !is_online() {
+        return;
+    }
+    ensure_uploaded_wb_assets_loaded(uid);
+    let referenced: HashSet<String> = crate::storage::collect_notebook_asset_ids(notebook)
+        .into_iter()
+        .collect();
+    let orphans: Vec<String> = UPLOADED_WB_ASSETS.with(|m| {
+        m.borrow()
+            .get(uid)
+            .map(|set| {
+                set.iter()
+                    .filter(|aid| !referenced.contains(*aid))
+                    .take(8)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if orphans.is_empty() {
+        return;
+    }
+    let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) {
+        return;
+    }
+    let Some(bearer) = get_access_token() else {
+        return;
+    };
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let mut removed = Vec::new();
+    for aid in orphans {
+        let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{aid}");
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("DELETE");
+        opts.set_mode(web_sys::RequestMode::Cors);
+        if let Ok(headers) = web_sys::Headers::new() {
+            let _ = headers.set("apikey", &anon_key);
+            let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
+            opts.set_headers(&headers);
+            if let Ok(resp) = fetch_with_timeout(&win, &url, &opts, 10_000).await {
+                if resp.ok() || resp.status() == 404 {
+                    removed.push(aid);
+                }
+            }
+        }
+    }
+    if !removed.is_empty() {
+        UPLOADED_WB_ASSETS.with(|m| {
+            let mut map = m.borrow_mut();
+            if let Some(set) = map.get_mut(uid) {
+                for aid in &removed {
+                    set.remove(aid);
+                }
+                crate::storage::save_known_cloud_wb_assets(uid, set);
+            }
+        });
+    }
 }
 
 pub async fn load_cloud_notebook_conditional(
@@ -1680,9 +1794,14 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 cb(Err("Offline — saved locally.".into()));
                 break;
             }
-            if let Err(err) = sync_wb_assets_for_notebook(&uid, &payload.notebook).await {
-                cb(Err(err));
-                continue;
+            // Start binary media/PDF/file asset sync concurrently so lightweight notebook JSON
+            // syncs immediately without blocking behind multi-MB uploads.
+            {
+                let uid_assets = uid.clone();
+                let nb_assets = payload.notebook.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = sync_wb_assets_for_notebook(&uid_assets, &nb_assets).await;
+                });
             }
             let known_etag = LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(&uid).cloned());
             let (mut to_upload, merged_remote) = match load_cloud_notebook_conditional(
@@ -1749,6 +1868,13 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                                 });
                             }
                             notify_whiteboard_realtime(&uid, uploaded_ts);
+                            {
+                                let uid_gc = uid.clone();
+                                let nb_gc = to_upload.notebook.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    gc_orphan_wb_assets(&uid_gc, &nb_gc).await;
+                                });
+                            }
                             cb(Ok(CloudNotebookSaveOutcome {
                                 merged_remote,
                                 etag,
