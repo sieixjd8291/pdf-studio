@@ -1,6 +1,7 @@
 # PDF Studio — Pure Rust WebApp
 Tech stack: Leptos WASM (`crates/pdf-studio-web`) + Axum/Vercel (`crates/pdf-studio-server`, `crates/pdf-studio-vercel`, `api/rs_router.rs`).
-Deploy: `cargo check --workspace` / Vercel Rust (`--locked`, keep `Cargo.lock` synced if deps change).
+Preview: `sh scripts/preview.sh` (auto-installs pinned Rust from `rust-toolchain.toml`, builds `dist/` + `pdf-studio-server`, serves on port 3000; pass `--rebuild` after edits or `--build-only` for build-only).
+Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust (`--locked`, keep `Cargo.lock` synced if deps change).
 
 ## Key Files
 - `crates/pdf-studio-core/src/whiteboard.rs` — Whiteboard/notebook data models & stroke types.

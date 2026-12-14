@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [rust-branch, main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check WASM frontend (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --locked --target wasm32-unknown-unknown -p pdf-studio-web
+
+      - name: Check & test workspace (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked --workspace --exclude pdf-studio-web
+
+      - name: Build production WASM bundle
+        run: cargo run --locked -p pdf-studio-xtask -- build-web
