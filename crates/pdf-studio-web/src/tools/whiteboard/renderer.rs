@@ -1113,7 +1113,28 @@ pub fn render_single_element_overlay(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    if page.is_notebook_mode() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+        let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+        let (_, ey1, _, ey2) = active_el.bounds();
+        let count = page.sheet_count.max(1);
+        ctx.begin_path();
+        let mut clipped = false;
+        for idx in 0..count {
+            let sy = idx as f64 * (sheet_h + sheet_gap);
+            if sy + sheet_h >= ey1 && sy <= ey2 {
+                ctx.rect(0.0, sy, sheet_w, sheet_h);
+                clipped = true;
+            }
+        }
+        if clipped {
+            ctx.clip();
+        }
+    }
+    CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
     draw_element(&ctx, active_el, is_dark, None, None, None, false);
+    CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
     ctx.restore();
     if let Some(cur) = brush_cursor {
         draw_brush_cursor(&ctx, cur, is_dark);
@@ -1259,34 +1280,13 @@ pub fn render_eraser_overlay(
     ctx.set_line_join("round");
 
     if eraser_trail.len() >= 2 {
-    ctx.save();
-    let snap_x = (page.camera.x * dpr).round() / dpr;
-    let snap_y = (page.camera.y * dpr).round() / dpr;
-    let _ = ctx.translate(snap_x, snap_y);
-    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-    if page.is_notebook_mode() {
-        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
-        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
-        let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
-        let (_, ey1, _, ey2) = active_el.bounds();
-        let count = page.sheet_count.max(1);
-        ctx.begin_path();
-        let mut clipped = false;
-        for idx in 0..count {
-            let sy = idx as f64 * (sheet_h + sheet_gap);
-            if sy + sheet_h >= ey1 && sy <= ey2 {
-                ctx.rect(0.0, sy, sheet_w, sheet_h);
-                clipped = true;
-            }
-        }
-        if clipped {
-            ctx.clip();
-        }
-    }
-    CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
-    draw_element(&ctx, active_el, is_dark, None, None, None, false);
-    CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
-    ctx.restore();
+        ctx.save();
+        let snap_x = (page.camera.x * dpr).round() / dpr;
+        let snap_y = (page.camera.y * dpr).round() / dpr;
+        let _ = ctx.translate(snap_x, snap_y);
+        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+        draw_eraser_trail(&ctx, eraser_trail, now_ms, page.camera.zoom, is_dark);
+        ctx.restore();
     }
 
     if let Some(cur) = brush_cursor {
