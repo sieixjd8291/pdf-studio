@@ -2221,11 +2221,23 @@ fn gutter_fraction(q: &ScanQuad, field: &EdgeField) -> Option<f32> {
 /// Detects an off-center vertical notebook spine/gutter (e.g. a narrow 10%–35% sliver of the
 /// adjacent page next to the main page) and trims the quad to keep only the dominant single page.
 fn trim_partial_adjacent_page(q: &ScanQuad, field: &EdgeField) -> Option<ScanQuad> {
+    trim_partial_adjacent_page_side(q, field, true, true)
+}
+
+fn trim_partial_adjacent_page_side(
+    q: &ScanQuad,
+    field: &EdgeField,
+    allow_left: bool,
+    allow_right: bool,
+) -> Option<ScanQuad> {
     let w = field.w as f32;
     let h = field.h as f32;
     let mut best: Option<(f32, f32)> = None;
 
     for column in (8..=28).chain(52..=72) {
+        if (column <= 28 && !allow_left) || (column >= 52 && !allow_right) {
+            continue;
+        }
         let u = column as f32 / 80.0;
         let mut hits = [0usize; 4];
         let mut left_paper_rows = 0usize;
@@ -2488,7 +2500,7 @@ fn point_in_quad(q: &ScanQuad, x: f32, y: f32) -> bool {
     pos == 0 || neg == 0
 }
 
-fn collect_interior_paper_ink_points(f: &EdgeField, camera_capture: bool) -> Vec<(f32, f32)> {
+fn collect_interior_paper_ink_points(f: &EdgeField) -> Vec<(f32, f32)> {
     let mut pts = Vec::new();
     if f.w < 24 || f.h < 24 {
         return pts;
@@ -2526,16 +2538,14 @@ fn collect_interior_paper_ink_points(f: &EdgeField, camera_capture: bool) -> Vec
             if best_ny - yc < min_drop {
                 continue;
             }
-            if camera_capture {
-                // A dark desk next to a bright sheet is not ink on the sheet.
-                let opposite = 2 * idx - best_n_idx;
-                let rgb = [f.sm_r[opposite], f.sm_g[opposite], f.sm_b[opposite]];
-                let opposite_y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-                if opposite_y - yc < min_drop
-                    || chroma_paper_dist(rgb, f.norm_y[opposite], f.paper_rgb) >= 52.0
-                {
-                    continue;
-                }
+            // A dark desk next to a bright sheet is not ink on the sheet.
+            let opposite = 2 * idx - best_n_idx;
+            let rgb = [f.sm_r[opposite], f.sm_g[opposite], f.sm_b[opposite]];
+            let opposite_y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+            if opposite_y - yc < min_drop
+                || chroma_paper_dist(rgb, f.norm_y[opposite], f.paper_rgb) >= 52.0
+            {
+                continue;
             }
             let n_rgb = [f.sm_r[best_n_idx], f.sm_g[best_n_idx], f.sm_b[best_n_idx]];
             if chroma_paper_dist(n_rgb, f.norm_y[best_n_idx], f.paper_rgb) < 52.0 {
@@ -2573,7 +2583,7 @@ fn detect_document_quad(
 
     let field = EdgeField::from_rgba(work_rgba, ww, wh);
     let ink_pts = if require_gutter {
-        collect_interior_paper_ink_points(&field, camera_capture)
+        collect_interior_paper_ink_points(&field)
     } else {
         Vec::new()
     };
@@ -2772,11 +2782,21 @@ fn detect_document_quad(
     if !preserves_content(&full_quad) {
         return general_fallback();
     }
+    let mut gutter = gutter;
     if gutter.is_none() {
         if let Some(trimmed) = trim_partial_adjacent_page(&full_quad, &field)
             .filter(|q| preserves_content(q))
         {
             full_quad = trimmed;
+        }
+    } else if let Some(g) = gutter {
+        if let Some(trimmed) =
+            trim_partial_adjacent_page_side(&full_quad, &field, g > 0.5, g < 0.5)
+        {
+            if let Some(trimmed_gutter) = gutter_fraction(&trimmed, &field) {
+                full_quad = trimmed;
+                gutter = Some(trimmed_gutter);
+            }
         }
     }
     if is_effectively_full_frame(&full_quad) {
@@ -2844,10 +2864,18 @@ fn detect_document_quad(
                     .map(|q| polygon_area(&[q.tl, q.tr, q.br, q.bl]))
                     .unwrap_or(0.0),
             );
-        // Never allow a tiny sub-strip `refined_single` to override a full detected spread page.
+        let full_min_x = full_quad.tl.x.min(full_quad.bl.x) - 0.03;
+        let full_max_x = full_quad.tr.x.max(full_quad.br.x) + 0.03;
+        let full_min_y = full_quad.tl.y.min(full_quad.tr.y) - 0.03;
+        let full_max_y = full_quad.bl.y.max(full_quad.br.y) + 0.03;
+        // Never allow a tiny sub-strip or an out-of-spread `refined_single` to override a full detected spread page.
         let valid_single = refined_single.filter(|q| {
             let a = polygon_area(&[q.tl, q.tr, q.br, q.bl]);
-            a >= half_area * 0.55
+            let pts = [q.tl, q.tr, q.br, q.bl];
+            let within_spread = pts.iter().all(|p| {
+                p.x >= full_min_x && p.x <= full_max_x && p.y >= full_min_y && p.y <= full_max_y
+            });
+            a >= half_area * 0.55 && within_spread
         });
         valid_single.or(side_b_quad).or(side_a_quad)
     } else {

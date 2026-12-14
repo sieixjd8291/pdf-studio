@@ -52,11 +52,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run core & server unit tests
+      - name: Run all workspace unit tests (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --locked --workspace --exclude pdf-studio-web --exclude pdf-studio-cv
-
-      - name: Run pdf-studio-cv tests (non-blocking until pre-existing failures are fixed)
-        continue-on-error: true
-        run: cargo test --locked -p pdf-studio-cv
+        run: cargo test --locked --workspace --exclude pdf-studio-web
