@@ -45,7 +45,7 @@ pub fn Dashboard(on_change_mode: Callback<AppMode>) -> impl IntoView {
         ),
         (
             AppMode::Whiteboard,
-            IconKind::Feather,
+            IconKind::NotebookPen,
             "Whiteboard & notebook",
             "Infinite hand-drawn whiteboard with multi-page notebooks, diagrams, freehand sketching, and PNG/SVG/PDF export.",
             2,
