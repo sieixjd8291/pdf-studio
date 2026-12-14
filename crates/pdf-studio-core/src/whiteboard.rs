@@ -495,6 +495,19 @@ pub struct WhiteboardNotebook {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PageMode {
+    #[default]
+    Infinite,
+    Notebook,
+}
+
+/// Standard US Letter sheet dimensions (96 DPI) for Notebook Mode vertically stacked pages.
+pub const NOTEBOOK_SHEET_WIDTH: f64 = 816.0;
+pub const NOTEBOOK_SHEET_HEIGHT: f64 = 1056.0;
+pub const NOTEBOOK_SHEET_GAP: f64 = 32.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhiteboardPage {
@@ -511,6 +524,12 @@ pub struct WhiteboardPage {
     /// Unorganized Quick Note canvas page (lives under the Notes tab until moved into a Notebook).
     #[serde(default)]
     pub is_quick_note: bool,
+    /// Dual page creation mode: unbounded Infinite Canvas or vertically stacked Notebook sheets.
+    #[serde(default)]
+    pub page_mode: PageMode,
+    /// Number of vertically stacked sheets when `page_mode == PageMode::Notebook`.
+    #[serde(default = "default_sheet_count")]
+    pub sheet_count: u32,
     #[serde(default)]
     pub order: i64,
     #[serde(default)]
@@ -531,6 +550,10 @@ pub struct WhiteboardPage {
     pub updated_at: u64,
 }
 
+fn default_sheet_count() -> u32 {
+    1
+}
+
 fn default_grid_enabled() -> bool {
     false
 }
@@ -541,6 +564,10 @@ fn default_grid_size() -> f64 {
 
 impl WhiteboardPage {
     pub fn new(id: String, name: String, now: u64) -> Self {
+        Self::new_with_mode(id, name, PageMode::Infinite, now)
+    }
+
+    pub fn new_with_mode(id: String, name: String, page_mode: PageMode, now: u64) -> Self {
         Self {
             id,
             name,
@@ -548,6 +575,8 @@ impl WhiteboardPage {
             folder_id: None,
             is_draft: false,
             is_quick_note: false,
+            page_mode,
+            sheet_count: 1,
             order: 0,
             background_color: None,
             camera: CameraState::default(),
@@ -558,6 +587,15 @@ impl WhiteboardPage {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn is_notebook_mode(&self) -> bool {
+        self.page_mode == PageMode::Notebook
+    }
+
+    pub fn notebook_total_height(&self) -> f64 {
+        let count = self.sheet_count.max(1) as f64;
+        count * NOTEBOOK_SHEET_HEIGHT + (count - 1.0) * NOTEBOOK_SHEET_GAP
     }
 
     pub fn new_draft(id: String, name: String, now: u64) -> Self {

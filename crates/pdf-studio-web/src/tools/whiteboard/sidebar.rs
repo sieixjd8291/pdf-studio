@@ -11,7 +11,7 @@ use crate::storage::{next_uid, now_ms};
 use crate::supabase::use_auth;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{
-    export_page_to_excalidraw_json, DeletedPageRecord, NotebookFolder, NotebookWorkspace,
+    export_page_to_excalidraw_json, DeletedPageRecord, NotebookFolder, NotebookWorkspace, PageMode,
     WhiteboardNotebook, WhiteboardPage,
 };
 use std::collections::{HashMap, HashSet};
@@ -166,6 +166,7 @@ fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
 
 enum Action {
     Add(Kind, Option<String>),
+    AddPageWithMode(String, PageMode),
     Open(Kind, String),
     Rename(Kind, String, String),
     DropMove {
@@ -330,6 +331,7 @@ pub fn NotebookSidebar(
     let editing = RwSignal::new(None::<String>);
     let draft = RwSignal::new(String::new());
     let moving_note = RwSignal::new(None::<String>);
+    let page_mode_picker = RwSignal::new(None::<String>);
     let drag_item = RwSignal::new(None::<(Kind, String)>);
     let drop_target = RwSignal::new(None::<(Kind, String, &'static str)>);
     let io_menu_open = RwSignal::new(false);
@@ -503,6 +505,39 @@ pub fn NotebookSidebar(
                         nb.active_page_id = Some(id.clone());
                         place_page(nb, id, target, ts);
                     }
+                }
+                Action::AddPageWithMode(target, mode) => {
+                    search.set(String::new());
+                    active_tab.set(SidebarTab::Explorer);
+                    page_mode_picker.set(None);
+                    let id = next_uid("page");
+                    let num = nb
+                        .pages
+                        .iter()
+                        .filter(|p| p.notebook_id.as_ref() == Some(&target))
+                        .count()
+                        + 1;
+                    let mut page = WhiteboardPage::new_with_mode(
+                        id.clone(),
+                        format!("Page {num}"),
+                        mode,
+                        ts,
+                    );
+                    if mode == PageMode::Notebook {
+                        // Fit sheet horizontally on current viewport if available
+                        let vw = web_sys::window()
+                            .and_then(|w| w.inner_width().ok())
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1024.0);
+                        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+                        let z = ((vw - 96.0) / sheet_w).clamp(0.35, 1.25);
+                        page.camera.zoom = z;
+                        page.camera.x = ((vw - sheet_w * z) * 0.5).max(16.0);
+                        page.camera.y = 28.0;
+                    }
+                    nb.pages.push(page);
+                    nb.active_page_id = Some(id.clone());
+                    place_page(nb, id, target, ts);
                 }
                 Action::Open(Kind::Page, id) => nb.active_page_id = Some(id),
                 Action::Open(Kind::Folder, id) => {
@@ -1196,6 +1231,10 @@ pub fn NotebookSidebar(
                             let Row { kind, id, name, depth, collapsed, count } = row;
                             let active = kind == Kind::Page && nb.active_page_id.as_ref() == Some(&id);
                             let renaming = editing.get().as_ref() == Some(&id);
+                            let show_mode_picker = kind == Kind::Book
+                                && page_mode_picker.get().as_deref() == Some(id.as_str());
+                            let picker_target_inf = id.clone();
+                            let picker_target_nb = id.clone();
                             let icon = match kind {
                                 Kind::Folder if collapsed => IconKind::Folder,
                                 Kind::Folder => IconKind::FolderOpen,
@@ -1419,13 +1458,27 @@ pub fn NotebookSidebar(
                                             <div class="wb-tree-row-actions">
                                                 {(kind != Kind::Page).then(|| {
                                                     let child = if kind == Kind::Folder { Kind::Book } else { Kind::Page };
+                                                    let picker_book_id = add_id.clone();
                                                     view! {
                                                         <button
                                                             type="button"
                                                             class="wb-tree-mini-btn"
                                                             title=add_title
                                                             aria-label=add_title
-                                                            on:click=move |_| dispatch.run(Action::Add(child, Some(add_id.clone())))
+                                                            on:click=move |_| {
+                                                                if child == Kind::Page {
+                                                                    let target_id = picker_book_id.clone();
+                                                                    page_mode_picker.update(|cur| {
+                                                                        if cur.as_deref() == Some(target_id.as_str()) {
+                                                                            *cur = None;
+                                                                        } else {
+                                                                            *cur = Some(target_id);
+                                                                        }
+                                                                    });
+                                                                } else {
+                                                                    dispatch.run(Action::Add(child, Some(add_id.clone())));
+                                                                }
+                                                            }
                                                         >
                                                             <Icon kind=IconKind::Plus size=11 />
                                                         </button>
@@ -1510,6 +1563,31 @@ pub fn NotebookSidebar(
                                         }.into_any()
                                     }}
                                 </div>
+                                {show_mode_picker.then(|| view! {
+                                    <div
+                                        class="wb-mode-picker"
+                                        style="display:flex;gap:4px;padding:4px 8px 6px 28px;align-items:center;"
+                                    >
+                                        <button
+                                            type="button"
+                                            class="wb-sidebar-cta"
+                                            style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;"
+                                            title="Create an unbounded 2D Infinite Canvas page"
+                                            on:click=move |_| dispatch.run(Action::AddPageWithMode(picker_target_inf.clone(), PageMode::Infinite))
+                                        >
+                                            <span>"Infinite Canvas"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-sidebar-cta"
+                                            style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;"
+                                            title="Create a vertically stacked paged Notebook document"
+                                            on:click=move |_| dispatch.run(Action::AddPageWithMode(picker_target_nb.clone(), PageMode::Notebook))
+                                        >
+                                            <span>"Notebook"</span>
+                                        </button>
+                                    </div>
+                                })}
                             }
                         }).collect_view().into_any()
                     }),
