@@ -564,12 +564,31 @@ pub fn render_page_to_canvas(
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
 
+    // Viewport bounds (computed early so both notebook sheets and elements are viewport-culled)
+    let z = page.camera.zoom.max(0.05);
+    let margin = 120.0 / z;
+    let vis_x1 = -page.camera.x / z - margin;
+    let vis_y1 = -page.camera.y / z - margin;
+    let vis_x2 = (css_w - page.camera.x) / z + margin;
+    let vis_y2 = (css_h - page.camera.y) / z + margin;
+
+    let mut visible_sheet_ys: Vec<f64> = Vec::new();
     if page.is_notebook_mode() {
         let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
         let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
         let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
         let count = page.sheet_count.max(1);
         let border_col = if overlay.is_dark { "#2a3140" } else { "#cbd5e1" };
+        let shadow_outer = if overlay.is_dark {
+            "rgba(0,0,0,0.28)"
+        } else {
+            "rgba(15,23,42,0.06)"
+        };
+        let shadow_inner = if overlay.is_dark {
+            "rgba(0,0,0,0.36)"
+        } else {
+            "rgba(15,23,42,0.09)"
+        };
         let grid_col = if overlay.is_dark {
             "rgba(255,255,255,0.08)"
         } else {
@@ -583,17 +602,19 @@ pub fn render_page_to_canvas(
         let step = page.grid_size.max(8.0);
         for idx in 0..count {
             let sy = idx as f64 * (sheet_h + sheet_gap);
-            ctx.save();
-            ctx.set_shadow_color(if overlay.is_dark {
-                "rgba(0,0,0,0.45)"
-            } else {
-                "rgba(15,23,42,0.12)"
-            });
-            ctx.set_shadow_blur(14.0);
-            ctx.set_shadow_offset_y(3.0);
+            if sy + sheet_h < vis_y1 || sy > vis_y2 {
+                continue;
+            }
+            visible_sheet_ys.push(sy);
+
+            // Fast flat layered paper elevation (avoids expensive Canvas2D shadowBlur Gaussian stalls)
+            ctx.set_fill_style_str(shadow_outer);
+            ctx.fill_rect(3.0, sy + 5.0, sheet_w, sheet_h);
+            ctx.set_fill_style_str(shadow_inner);
+            ctx.fill_rect(1.0, sy + 2.0, sheet_w, sheet_h);
+
             ctx.set_fill_style_str(bg);
             ctx.fill_rect(0.0, sy, sheet_w, sheet_h);
-            ctx.restore();
 
             ctx.set_stroke_style_str(border_col);
             ctx.set_line_width(1.0 / page.camera.zoom.max(0.25));
@@ -630,14 +651,6 @@ pub fn render_page_to_canvas(
         }
     }
 
-    // Viewport culling BEFORE sorting so thousands of offscreen elements stay 60fps
-    let z = page.camera.zoom.max(0.05);
-    let margin = 120.0 / z;
-    let vis_x1 = -page.camera.x / z - margin;
-    let vis_y1 = -page.camera.y / z - margin;
-    let vis_x2 = (css_w - page.camera.x) / z + margin;
-    let vis_y2 = (css_h - page.camera.y) / z + margin;
-
     let mut visible: Vec<&WhiteboardElement> = Vec::with_capacity(page.elements.len().min(256));
     for el in &page.elements {
         let is_editing = overlay.editing_text_id == Some(el.id.as_str());
@@ -663,17 +676,43 @@ pub fn render_page_to_canvas(
     }
     visible.sort_by_key(|e| e.z_index);
 
-    for el in &visible {
-        let is_editing = overlay.editing_text_id == Some(el.id.as_str());
-        draw_element(
-            &ctx,
-            el,
-            overlay.is_dark,
-            overlay.on_image_loaded.as_ref(),
-            overlay.on_need_image_asset.as_ref(),
-            overlay.on_need_pdf_page.as_ref(),
-            is_editing,
-        );
+    if page.is_notebook_mode() {
+        if !visible_sheet_ys.is_empty() {
+            let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+            let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+            ctx.save();
+            ctx.begin_path();
+            for &sy in &visible_sheet_ys {
+                ctx.rect(0.0, sy, sheet_w, sheet_h);
+            }
+            ctx.clip();
+            for el in &visible {
+                let is_editing = overlay.editing_text_id == Some(el.id.as_str());
+                draw_element(
+                    &ctx,
+                    el,
+                    overlay.is_dark,
+                    overlay.on_image_loaded.as_ref(),
+                    overlay.on_need_image_asset.as_ref(),
+                    overlay.on_need_pdf_page.as_ref(),
+                    is_editing,
+                );
+            }
+            ctx.restore();
+        }
+    } else {
+        for el in &visible {
+            let is_editing = overlay.editing_text_id == Some(el.id.as_str());
+            draw_element(
+                &ctx,
+                el,
+                overlay.is_dark,
+                overlay.on_image_loaded.as_ref(),
+                overlay.on_need_image_asset.as_ref(),
+                overlay.on_need_pdf_page.as_ref(),
+                is_editing,
+            );
+        }
     }
 
     // Selection chrome (hidden while inline text editor is active for the selected text element)
@@ -1113,6 +1152,16 @@ pub fn render_active_stroke_to_overlay(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    if page.is_notebook_mode() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+        let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+        let sidx = page.notebook_nearest_sheet_index(active_el.y);
+        let sy = sidx as f64 * (sheet_h + sheet_gap);
+        ctx.begin_path();
+        ctx.rect(0.0, sy, sheet_w, sheet_h);
+        ctx.clip();
+    }
     if let ElementKind::Freehand { points, pressures } = &active_el.kind {
         ctx.save();
         ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));

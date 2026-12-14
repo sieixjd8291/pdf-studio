@@ -1698,7 +1698,19 @@ pub fn fit_camera_to_page(
     viewport_w: f64,
     viewport_h: f64,
 ) -> CameraState {
-    if page.elements.is_empty() || viewport_w < 10.0 || viewport_h < 10.0 {
+    if viewport_w < 10.0 || viewport_h < 10.0 {
+        return CameraState::default();
+    }
+    if page.is_notebook_mode() && page.elements.is_empty() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let z = ((viewport_w - 48.0) / sheet_w).clamp(0.35, 1.25);
+        return CameraState {
+            x: ((viewport_w - sheet_w * z) * 0.5).max(12.0),
+            y: 28.0,
+            zoom: z,
+        };
+    }
+    if page.elements.is_empty() {
         return CameraState::default();
     }
     let mut min_x = f64::INFINITY;
@@ -1730,6 +1742,14 @@ pub fn reset_camera_to_last_stroke(
         .find(|el| matches!(el.kind, ElementKind::Freehand { .. }))
         .or_else(|| page.elements.last());
     let Some(el) = target else {
+        if page.is_notebook_mode() {
+            let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+            return CameraState {
+                x: ((viewport_w - sheet_w) * 0.5).max(16.0),
+                y: 28.0,
+                zoom: 1.0,
+            };
+        }
         return CameraState::default();
     };
     let (min_x, min_y, max_x, max_y) = rotated_aabb(el);

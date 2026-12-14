@@ -524,15 +524,20 @@ pub fn NotebookSidebar(
                         ts,
                     );
                     if mode == PageMode::Notebook {
-                        // Fit sheet horizontally on current viewport if available
+                        // Frame sheet cleanly at 100% zoom on desktop/tablet, or fit-width on narrow mobile
                         let vw = web_sys::window()
                             .and_then(|w| w.inner_width().ok())
                             .and_then(|v| v.as_f64())
-                            .unwrap_or(1024.0);
+                            .unwrap_or(1280.0);
+                        let stage_w = if vw > 900.0 { (vw - 260.0).max(640.0) } else { vw };
                         let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
-                        let z = ((vw - 96.0) / sheet_w).clamp(0.35, 1.25);
+                        let z = if stage_w >= 900.0 {
+                            1.0
+                        } else {
+                            ((stage_w - 24.0) / sheet_w).clamp(0.35, 1.0)
+                        };
                         page.camera.zoom = z;
-                        page.camera.x = ((vw - sheet_w * z) * 0.5).max(16.0);
+                        page.camera.x = ((stage_w - sheet_w * z) * 0.5).max(12.0);
                         page.camera.y = 28.0;
                     }
                     nb.pages.push(page);
