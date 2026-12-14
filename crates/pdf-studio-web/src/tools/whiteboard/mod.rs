@@ -876,7 +876,7 @@ pub fn WhiteboardView() -> impl IntoView {
         fn default() -> Self {
             Self {
                 draw_to_shape: false,
-                hold_to_shape: false,
+                hold_to_shape: true,
                 scribble_to_erase: true,
                 pen_mode: false,
                 pressure_enabled: false,
@@ -5029,11 +5029,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             let is_pen = active.is_pen;
                             let (min_screen_px, streamline_alpha) = if is_pen {
-                                (2.2_f64, 0.42_f64)
+                                (1.1_f64, 0.78_f64)
                             } else if is_touch {
-                                (3.5_f64, 0.28_f64)
+                                (1.6_f64, 0.68_f64)
                             } else {
-                                (1.8_f64, 0.48_f64)
+                                (1.1_f64, 0.82_f64)
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -5053,7 +5053,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let raw_screen_dist =
                                             (rx - last[0]).hypot(ry - last[1]) * cam.zoom.max(0.05);
                                         if screen_dist >= min_screen_px
-                                            && raw_screen_dist >= min_screen_px * 0.70
+                                            && raw_screen_dist >= min_screen_px * 0.55
                                         {
                                             let dt = if sample_ts.is_finite()
                                                 && sample_ts > active.last_sample_ms

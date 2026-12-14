@@ -1035,12 +1035,6 @@ pub fn render_active_stroke_to_overlay(
     ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
-    ctx.set_image_smoothing_enabled(true);
-    let _ = js_sys::Reflect::set(
-        ctx.as_ref(),
-        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("high"),
-    );
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
     ctx.save();
