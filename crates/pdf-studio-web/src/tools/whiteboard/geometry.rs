@@ -1699,7 +1699,7 @@ pub fn try_recognize_drawn_shape(
     }
 
     // Closed or nearly closed loop -> Ellipse, Diamond, or Rectangle
-    if points.len() < 6 || w < 14.0 || h < 14.0 || end_dist > diag * 0.45 {
+    if points.len() < 6 || w < 14.0 || h < 14.0 || end_dist > diag * 0.55 {
         return None;
     }
 
@@ -1726,7 +1726,7 @@ pub fn try_recognize_drawn_shape(
     let wx = origin_x + min_x;
     let wy = origin_y + min_y;
     let best = ellipse_err.min(diamond_err).min(rect_err);
-    if best > 0.32 {
+    if best > 0.36 {
         return None;
     }
     let kind = if ellipse_err <= diamond_err && ellipse_err <= rect_err {
@@ -1958,12 +1958,12 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let bw = (max_x - min_x).max(0.0);
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
-    if axis_reversals < 4 || path_len < 85.0 || bw.max(bh) < 18.0 || diag < 20.0 {
+    if axis_reversals < 3 || path_len < 65.0 || bw.max(bh) < 16.0 || diag < 18.0 {
         return false;
     }
-    // Tight ink density: normal letters/words ~1.3..2.9, deliberate scratches >= 3.2
+    // Deliberate scratch-outs have density >= 2.55 (normal words/shapes are typically <= 2.3)
     let density = path_len / diag;
-    if density < 3.2 {
+    if density < 2.55 {
         return false;
     }
 
@@ -1986,13 +1986,11 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     }
     let u_span = (u_max - u_min).max(1.0);
     let v_span = (v_max - v_min).max(1.0);
-    let is_wide_zigzag = v_span > u_span * 1.15;
+    let is_wide_zigzag = v_span > u_span * 0.95;
 
-    // Count back-and-forth oscillation passes along the dominant axis with hysteresis,
-    // recording each pass's [u_lo, u_hi] interval and mean `v` so normal cursive writing is rejected
-    // while both compact scratch-outs and dense zig-zag scratches across words are accepted.
+    // Count back-and-forth oscillation passes along the dominant axis with hysteresis
     let first = points[0];
-    let min_swing = (u_span * 0.28).max(9.0);
+    let min_swing = (u_span * 0.24).max(8.0);
     let mut passes: Vec<(f64, f64, f64)> = Vec::new();
     let mut dir_sign: i8 = 0;
     let mut extreme_u = first[0] * ux + first[1] * uy;
@@ -2055,19 +2053,17 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             pass_v_sum / (pass_v_cnt as f64),
         ));
     }
-    // Need at least 5 deliberate passes (4 sharp reversals); wide zig-zags over a word need >= 6
-    let min_passes = if is_wide_zigzag { 6 } else { 5 };
-    if passes.len() < min_passes {
+    // Need at least 4 deliberate passes (3 sharp reversals)
+    if passes.len() < 4 {
         return false;
     }
     let avg_swing =
         passes.iter().map(|&(a, b, _)| b - a).sum::<f64>() / (passes.len() as f64);
-    let req_swing = if is_wide_zigzag { 0.58 } else { 0.48 };
-    if avg_swing < u_span * req_swing {
+    if avg_swing < u_span * 0.38 {
         return false;
     }
 
-    // Measure consecutive-pass overlap along the dominant axis
+    // Measure consecutive-pass overlap along the oscillation axis
     let mut overlap_sum = 0.0;
     let mut overlap_pairs = 0usize;
     for w in passes.windows(2) {
@@ -2083,36 +2079,13 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     } else {
         0.0
     };
-    let req_overlap = if is_wide_zigzag { 0.72 } else { 0.65 };
+    let req_overlap = if is_wide_zigzag { 0.45 } else { 0.48 };
     if avg_overlap < req_overlap {
         return false;
     }
 
-    // Reject monotonic handwriting progression unless it's a genuinely dense wide zig-zag scratch
-    if !is_wide_zigzag {
-        let mut v_pos_steps = 0usize;
-        let mut v_neg_steps = 0usize;
-        for w in passes.windows(2) {
-            let dv = w[1].2 - w[0].2;
-            if dv > 2.5 {
-                v_pos_steps += 1;
-            } else if dv < -2.5 {
-                v_neg_steps += 1;
-            }
-        }
-        let v_total_steps = v_pos_steps + v_neg_steps;
-        if v_total_steps >= 3
-            && (v_pos_steps == v_total_steps || v_neg_steps == v_total_steps)
-            && v_span > u_span * 0.65
-        {
-            return false;
-        }
-    } else if density < 3.6 {
-        return false;
-    }
-
-    // Resample to compact chords and count non-adjacent self-intersections / tight pass crossings
-    let step = (diag * 0.08).clamp(5.0, 14.0);
+    // Resample to compact chords to distinguish sharp zig-zag scribbles from smooth shapes & cursive
+    let step = (diag * 0.07).clamp(4.0, 12.0);
     let mut chords: Vec<[f64; 2]> = Vec::with_capacity(48);
     chords.push(first);
     let mut anchor = first;
@@ -2130,6 +2103,27 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     if chords.len() < 5 {
         return false;
     }
+
+    // Count sharp direction reversals (> ~105 deg, dot < -0.25) so smooth loops/circles/cursive fail
+    let mut sharp_reversals = 0usize;
+    for w in chords.windows(3) {
+        let d1x = w[1][0] - w[0][0];
+        let d1y = w[1][1] - w[0][1];
+        let d2x = w[2][0] - w[1][0];
+        let d2y = w[2][1] - w[1][1];
+        let l1 = d1x.hypot(d1y);
+        let l2 = d2x.hypot(d2y);
+        if l1 > 1e-3 && l2 > 1e-3 {
+            let cos_a = (d1x * d2x + d1y * d2y) / (l1 * l2);
+            if cos_a < -0.25 {
+                sharp_reversals += 1;
+            }
+        }
+    }
+    if sharp_reversals < 3 {
+        return false;
+    }
+
     // Cap chord count so O(n^2) intersection check stays instant even on huge strokes
     let max_chords = chords.len().min(64);
     let strict_cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| -> bool {
@@ -2153,18 +2147,14 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             let d = chords[j + 1];
             if strict_cross(a, b, c, d) {
                 self_crossings += 1;
-                if self_crossings >= 3 {
-                    return true;
-                }
             } else if dist_to_segment(c[0], c[1], a[0], a[1], b[0], b[1]) <= close_band {
                 close_retraces += 1;
             }
         }
     }
-    // Allow tight parallel zig-zag scratches (e.g. clean sawtooth with >= 6 passes) even if
-    // chords don't strictly cross, provided ink density and close retracing are high.
-    (self_crossings >= 2 && passes.len() >= 5 && density >= 3.6)
-        || (passes.len() >= 6 && density >= 4.0 && close_retraces >= 5)
+    // Accept both crossing scribbles and clean sawtooth zig-zag scribbles
+    self_crossings >= 2
+        || (sharp_reversals >= 3 && passes.len() >= 4 && (close_retraces >= 2 || density >= 2.8))
 }
 
 fn segments_intersect_2d(
