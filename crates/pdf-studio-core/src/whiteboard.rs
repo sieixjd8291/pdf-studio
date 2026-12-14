@@ -503,9 +503,10 @@ pub enum PageMode {
     Notebook,
 }
 
-/// Standard US Letter sheet dimensions (96 DPI) for Notebook Mode vertically stacked pages.
-pub const NOTEBOOK_SHEET_WIDTH: f64 = 816.0;
-pub const NOTEBOOK_SHEET_HEIGHT: f64 = 1056.0;
+/// Standard roomy writing sheet dimensions (US Letter / A4 aspect ratio) for Notebook Mode
+/// so 100% zoom fills the writing viewport comfortably without needing >100% zoom.
+pub const NOTEBOOK_SHEET_WIDTH: f64 = 1120.0;
+pub const NOTEBOOK_SHEET_HEIGHT: f64 = 1448.0;
 pub const NOTEBOOK_SHEET_GAP: f64 = 32.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -596,6 +597,45 @@ impl WhiteboardPage {
     pub fn notebook_total_height(&self) -> f64 {
         let count = self.sheet_count.max(1) as f64;
         count * NOTEBOOK_SHEET_HEIGHT + (count - 1.0) * NOTEBOOK_SHEET_GAP
+    }
+
+    /// Returns the 0-based notebook sheet index containing world point `(wx, wy)`,
+    /// or `None` if outside all sheet bounds (margins or inter-sheet gap).
+    pub fn notebook_sheet_index_at(&self, wx: f64, wy: f64) -> Option<u32> {
+        if !self.is_notebook_mode() || wx < 0.0 || wx > NOTEBOOK_SHEET_WIDTH || wy < 0.0 {
+            return None;
+        }
+        let step = NOTEBOOK_SHEET_HEIGHT + NOTEBOOK_SHEET_GAP;
+        let idx = (wy / step).floor() as u32;
+        if idx >= self.sheet_count.max(1) {
+            return None;
+        }
+        let local_y = wy - idx as f64 * step;
+        if local_y <= NOTEBOOK_SHEET_HEIGHT {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the nearest valid 0-based sheet index for world Y coordinate `wy`.
+    pub fn notebook_nearest_sheet_index(&self, wy: f64) -> u32 {
+        let count = self.sheet_count.max(1);
+        if wy <= 0.0 {
+            return 0;
+        }
+        let step = NOTEBOOK_SHEET_HEIGHT + NOTEBOOK_SHEET_GAP;
+        let idx = (wy / step).floor() as u32;
+        idx.min(count - 1)
+    }
+
+    /// Clamps world point `(wx, wy)` strictly inside the given notebook sheet's writable area.
+    pub fn clamp_to_notebook_sheet(sheet_idx: u32, wx: f64, wy: f64) -> (f64, f64) {
+        let pad = 2.0;
+        let sy = sheet_idx as f64 * (NOTEBOOK_SHEET_HEIGHT + NOTEBOOK_SHEET_GAP);
+        let cx = wx.clamp(pad, NOTEBOOK_SHEET_WIDTH - pad);
+        let cy = wy.clamp(sy + pad, sy + NOTEBOOK_SHEET_HEIGHT - pad);
+        (cx, cy)
     }
 
     pub fn new_draft(id: String, name: String, now: u64) -> Self {

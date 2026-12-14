@@ -2152,6 +2152,34 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    // Coalesce high-frequency pointermove active-stroke redraws to at most 1 per animation frame
+    // so 120Hz/240Hz mice & styluses never stall the main thread re-rasterizing mid-frame.
+    let active_stroke_raf_pending = Rc::new(std::cell::Cell::new(false));
+    let schedule_active_stroke_draw: Rc<dyn Fn()> = {
+        let pending = active_stroke_raf_pending.clone();
+        let draw_fn = draw_active_stroke_now.clone();
+        Rc::new(move || {
+            if pending.get() {
+                return;
+            }
+            pending.set(true);
+            let pending_cb = pending.clone();
+            let draw_cb = draw_fn.clone();
+            if let Some(win) = web_sys::window() {
+                let cb = Closure::once(move || {
+                    pending_cb.set(false);
+                    draw_cb();
+                });
+                if win.request_animation_frame(cb.as_ref().unchecked_ref()).is_ok() {
+                    cb.forget();
+                    return;
+                }
+            }
+            pending.set(false);
+            draw_fn();
+        })
+    };
+
     // O(1) hover-cursor-only renderer onto the dedicated transparent cursor overlay canvas.
     // Never touches the main scene canvas so hovering never triggers full-scene redraws
     // and never bakes a cursor dot into the main canvas before pointerdown.
@@ -4330,6 +4358,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         let page = nb.active_page()?;
                         let (rwx, rwy) = screen_to_world(&page.camera, sx, sy);
+                        if page.is_notebook_mode() && page.notebook_sheet_index_at(rwx, rwy).is_none() {
+                            return None;
+                        }
                         let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
                         Some((rwx, rwy, max_z))
                     })
@@ -4958,6 +4989,9 @@ pub fn WhiteboardView() -> impl IntoView {
             // and snapshot the existing scene once so pointermove never mutates `notebook`
             // or re-renders other elements.
             if tool == WhiteboardTool::Pencil {
+                if page.is_notebook_mode() && page.notebook_sheet_index_at(raw_wx, raw_wy).is_none() {
+                    return;
+                }
                 let id = next_uid("el");
                 let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
                 let mut style = default_style.try_get_untracked().unwrap_or_default();
@@ -5020,6 +5054,9 @@ pub fn WhiteboardView() -> impl IntoView {
             }
 
             // Drawing tools: Rectangle, Diamond, Ellipse, Arrow, Line, StickyNote, Frame
+            if page.is_notebook_mode() && page.notebook_sheet_index_at(raw_wx, raw_wy).is_none() {
+                return;
+            }
             push();
             let id = next_uid("el");
             let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
@@ -5156,6 +5193,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let push = push_history;
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
+        let draw_active_raf = schedule_active_stroke_draw.clone();
         let draw_hover_now = draw_hover_cursor_now.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
         move |ev: web_sys::PointerEvent| {
@@ -5413,10 +5451,14 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 DragAction::Freehand { .. } => {
                     let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
-                    let cam_opt = notebook
-                        .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
+                    let cam_nb_opt = notebook
+                        .try_with_untracked(|nb| {
+                            nb.active_page().map(|p| {
+                                (p.camera.clone(), p.is_notebook_mode(), p.sheet_count.max(1))
+                            })
+                        })
                         .flatten();
-                    if let Some(cam) = cam_opt {
+                    if let Some((cam, is_nb_mode, nb_sheets)) = cam_nb_opt {
                         // Excalidraw/perfect-freehand continuous EMA streamlining + screen-space
                         // distance & raw jitter filtering: eliminates quantized Android/tablet
                         // micro-jitter and choppy/spiky segments across all zoom/DPR levels.
@@ -5443,11 +5485,28 @@ pub fn WhiteboardView() -> impl IntoView {
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
+                            let nb_sheet_idx = if is_nb_mode {
+                                let step = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT
+                                    + pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+                                let idx = if origin_y <= 0.0 {
+                                    0
+                                } else {
+                                    (origin_y / step).floor() as u32
+                                };
+                                Some(idx.min(nb_sheets - 1))
+                            } else {
+                                None
+                            };
                             if let ElementKind::Freehand { points, pressures } =
                                 &mut active.element.kind
                             {
                                 for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
-                                    let (rw_x, rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
+                                    let (mut rw_x, mut rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
+                                    if let Some(sidx) = nb_sheet_idx {
+                                        let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(sidx, rw_x, rw_y);
+                                        rw_x = cx;
+                                        rw_y = cy;
+                                    }
                                     let rx = rw_x - origin_x;
                                     let ry = rw_y - origin_y;
                                     active.ema_x += (rx - active.ema_x) * streamline_alpha;
@@ -5559,7 +5618,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         if changed {
-                            draw_active_now();
+                            draw_active_raf();
                         } else if ptype != "touch" {
                             if let Some(cursor_canvas) = cursor_canvas_ref.get_untracked() {
                                 let dark = is_dark.try_get_untracked().unwrap_or(false);
@@ -5601,6 +5660,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let cam = p.camera.clone();
                             let snap = p.snap_to_grid;
                             let gsize = p.grid_size;
+                            let nb_sheet_idx = if p.is_notebook_mode() {
+                                Some(
+                                    p.notebook_sheet_index_at(start_wx, start_wy)
+                                        .unwrap_or_else(|| p.notebook_nearest_sheet_index(start_wy)),
+                                )
+                            } else {
+                                None
+                            };
                             let is_arrow = p.elements.iter().any(|e| {
                                 e.id == element_id && matches!(e.kind, ElementKind::Arrow { .. })
                             });
@@ -5620,7 +5687,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                 match &mut el.kind {
                                     ElementKind::Freehand { .. } => {}
                                     ElementKind::Line { points } => {
-                                        let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                        let (mut raw_wx, mut raw_wy) = screen_to_world(&cam, sx, sy);
+                                        if let Some(sidx) = nb_sheet_idx {
+                                            let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(sidx, raw_wx, raw_wy);
+                                            raw_wx = cx;
+                                            raw_wy = cy;
+                                        }
                                         let wx = snap_coord(raw_wx, snap, gsize);
                                         let wy = snap_coord(raw_wy, snap, gsize);
                                         let mut dx = wx - start_wx;
@@ -5655,7 +5727,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         } else {
                                             *end_binding = None;
                                             arrow_binding_hi = Some(None);
-                                            let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                            let (mut raw_wx, mut raw_wy) = screen_to_world(&cam, sx, sy);
+                                            if let Some(sidx) = nb_sheet_idx {
+                                                let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(sidx, raw_wx, raw_wy);
+                                                raw_wx = cx;
+                                                raw_wy = cy;
+                                            }
                                             let wx = snap_coord(raw_wx, snap, gsize);
                                             let wy = snap_coord(raw_wy, snap, gsize);
                                             let mut dx = wx - el.x;
@@ -5676,7 +5753,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                         el.height = dy;
                                     }
                                     _ => {
-                                        let (raw_wx, raw_wy) = screen_to_world(&cam, sx, sy);
+                                        let (mut raw_wx, mut raw_wy) = screen_to_world(&cam, sx, sy);
+                                        if let Some(sidx) = nb_sheet_idx {
+                                            let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(sidx, raw_wx, raw_wy);
+                                            raw_wx = cx;
+                                            raw_wy = cy;
+                                        }
                                         let wx = snap_coord(raw_wx, snap, gsize);
                                         let wy = snap_coord(raw_wy, snap, gsize);
                                         let mut dx = wx - start_wx;
