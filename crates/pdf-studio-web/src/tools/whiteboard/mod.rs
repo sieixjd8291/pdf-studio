@@ -25,7 +25,7 @@ use crate::supabase::{
 };
 use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
 use export::{
-    export_notebook_to_pdf_bytes, export_page_png_data_url, export_page_to_svg,
+    export_canvas_to_pdf_bytes_async, export_page_png_data_url_async, export_page_to_svg,
     export_selection_png_data_url, export_selection_to_svg, trigger_download_bytes,
     trigger_download_data_url,
 };
@@ -9628,16 +9628,25 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 class="wb-menu-item"
                                                 on:click=move |_| {
                                                     let _ = show_menu.try_set(false);
-                                                    if let Some(nb_u) = notebook.try_get_untracked() {
-                                                        if let Some(p) = nb_u.active_page() {
-                                                            match export_page_png_data_url(p, is_dark.try_get_untracked().unwrap_or(false)) {
+                                                    let page_opt = notebook
+                                                        .try_get_untracked()
+                                                        .and_then(|nb_u| nb_u.active_page().cloned());
+                                                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                                    if let Some(p) = page_opt {
+                                                        let _ = ctx_toast.try_set(Some("Exporting PNG...".to_string()));
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            match export_page_png_data_url_async(&p, dark).await {
                                                                 Ok(url) => {
                                                                     trigger_download_data_url(&url, &format!("{}.png", p.name.replace(' ', "_")));
+                                                                    let _ = ctx_toast.try_set(None);
                                                                     toast.success("Exported PNG.");
                                                                 }
-                                                                Err(e) => toast.error(e),
+                                                                Err(e) => {
+                                                                    let _ = ctx_toast.try_set(None);
+                                                                    toast.error(e);
+                                                                }
                                                             }
-                                                        }
+                                                        });
                                                     }
                                                 }
                                             >
@@ -9666,19 +9675,33 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 class="wb-menu-item"
                                                 on:click=move |_| {
                                                     let _ = show_menu.try_set(false);
-                                                    if let Some(nb_u) = notebook.try_get_untracked() {
-                                                        match export_notebook_to_pdf_bytes(&nb_u, is_dark.try_get_untracked().unwrap_or(false)) {
-                                                            Ok(bytes) => {
-                                                                trigger_download_bytes(&bytes, "application/pdf", "whiteboard-notebook.pdf");
-                                                                toast.success("Exported Notebook PDF.");
+                                                    let page_opt = notebook
+                                                        .try_get_untracked()
+                                                        .and_then(|nb_u| nb_u.active_page().cloned());
+                                                    let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                                    if let Some(p) = page_opt {
+                                                        let filename = format!("{}.pdf", p.name.replace(' ', "_"));
+                                                        let _ = ctx_toast.try_set(Some("Exporting high-res PDF...".to_string()));
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            match export_canvas_to_pdf_bytes_async(&p, dark, |msg| {
+                                                                let _ = ctx_toast.try_set(Some(msg.to_string()));
+                                                            }).await {
+                                                                Ok(bytes) => {
+                                                                    trigger_download_bytes(&bytes, "application/pdf", &filename);
+                                                                    let _ = ctx_toast.try_set(None);
+                                                                    toast.success("Exported Canvas PDF.");
+                                                                }
+                                                                Err(e) => {
+                                                                    let _ = ctx_toast.try_set(None);
+                                                                    toast.error(e);
+                                                                }
                                                             }
-                                                            Err(e) => toast.error(e),
-                                                        }
+                                                        });
                                                     }
                                                 }
                                             >
                                                 <Icon kind=IconKind::FileText size=14 />
-                                                <span>"Export Notebook as PDF"</span>
+                                                <span>"Export canvas as PDF"</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
