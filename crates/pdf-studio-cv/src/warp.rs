@@ -290,8 +290,8 @@ pub fn warp_quad_rgba(
     } else {
         (max_w, max_h)
     };
-    let out_w = (est_w.round() as usize).max(8);
-    let out_h = (est_h.round() as usize).max(8);
+    let out_w = ((est_w + 1.0).round() as usize).max(8);
+    let out_h = ((est_h + 1.0).round() as usize).max(8);
 
     let mut out = vec![255u8; out_w * out_h * 4];
 
