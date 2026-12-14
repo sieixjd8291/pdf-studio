@@ -275,6 +275,166 @@ async fn ensure_pdf_live_handle(
 }
 
 #[derive(Clone)]
+enum DownloadableMedia {
+    Pdf {
+        filename: String,
+        asset_id: Option<String>,
+    },
+    Image {
+        filename: String,
+        data_url: String,
+        asset_id: Option<String>,
+    },
+}
+
+fn mime_to_ext(mime: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        _ => "bin",
+    }
+}
+
+fn data_url_mime(data_url: &str) -> &str {
+    data_url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split(';').next())
+        .filter(|m| !m.is_empty())
+        .unwrap_or("image/png")
+}
+
+fn ensure_filename_ext(name: &str, ext: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return format!("file.{ext}");
+    }
+    let suffix = format!(".{ext}");
+    if trimmed.to_ascii_lowercase().ends_with(&suffix) {
+        trimmed.to_string()
+    } else if trimmed.rsplit_once('.').is_some_and(|(_, e)| !e.is_empty() && e.len() <= 5) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.{ext}")
+    }
+}
+
+fn extract_downloadable_media(el: &WhiteboardElement) -> Option<DownloadableMedia> {
+    match &el.kind {
+        ElementKind::PdfDocument {
+            filename, asset_id, ..
+        } => {
+            let clean = if filename.trim().is_empty() {
+                "document.pdf".to_string()
+            } else {
+                ensure_filename_ext(filename, "pdf")
+            };
+            Some(DownloadableMedia::Pdf {
+                filename: clean,
+                asset_id: asset_id.clone(),
+            })
+        }
+        ElementKind::Image {
+            data_url, asset_id, ..
+        } => {
+            let ext = if !data_url.is_empty() {
+                mime_to_ext(data_url_mime(data_url))
+            } else {
+                "png"
+            };
+            Some(DownloadableMedia::Image {
+                filename: format!("image.{ext}"),
+                data_url: data_url.clone(),
+                asset_id: asset_id.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn spawn_download_media(
+    media: DownloadableMedia,
+    uid_opt: Option<String>,
+    ctx_toast: RwSignal<Option<String>>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        match media {
+            DownloadableMedia::Pdf { filename, asset_id } => {
+                let Some(aid) = asset_id.filter(|s| !s.is_empty()) else {
+                    let _ = ctx_toast.try_set(Some("Original PDF source unavailable".to_string()));
+                    return;
+                };
+                let fetched = if let Some((_, b)) = get_wb_asset_bytes(&aid).await {
+                    Ok(b)
+                } else if let Some(uid) = uid_opt.as_deref() {
+                    download_wb_asset_bytes(uid, &aid).await.map(|(_, b)| b)
+                } else {
+                    Err("Sign in to download synced PDF".to_string())
+                };
+                match fetched {
+                    Ok(bytes) => {
+                        trigger_download_bytes(&bytes, "application/pdf", &filename);
+                        let _ = ctx_toast.try_set(Some(format!("Downloaded {filename}")));
+                    }
+                    Err(e) => {
+                        let _ = ctx_toast.try_set(Some(e));
+                    }
+                }
+            }
+            DownloadableMedia::Image {
+                filename,
+                data_url,
+                asset_id,
+            } => {
+                if let Some(aid) = asset_id.filter(|s| !s.is_empty()) {
+                    let fetched = if let Some(res) = get_wb_asset_bytes(&aid).await {
+                        Ok(res)
+                    } else if let Some(uid) = uid_opt.as_deref() {
+                        download_wb_asset_bytes(uid, &aid).await
+                    } else {
+                        Err("Sign in to download synced image".to_string())
+                    };
+                    if let Ok((mime, bytes)) = fetched {
+                        let actual_mime = if mime.trim().is_empty() {
+                            "image/png".to_string()
+                        } else {
+                            mime
+                        };
+                        let ext = mime_to_ext(&actual_mime);
+                        let out_name = if filename.starts_with("image.") {
+                            format!("image.{ext}")
+                        } else {
+                            ensure_filename_ext(&filename, ext)
+                        };
+                        trigger_download_bytes(&bytes, &actual_mime, &out_name);
+                        let _ = ctx_toast.try_set(Some(format!("Downloaded {out_name}")));
+                        return;
+                    }
+                }
+                if !data_url.is_empty() {
+                    let ext = mime_to_ext(data_url_mime(&data_url));
+                    let out_name = if filename.starts_with("image.") {
+                        format!("image.{ext}")
+                    } else {
+                        ensure_filename_ext(&filename, ext)
+                    };
+                    trigger_download_data_url(&data_url, &out_name);
+                    let _ = ctx_toast.try_set(Some(format!("Downloaded {out_name}")));
+                } else {
+                    let _ = ctx_toast.try_set(Some("Original image source unavailable".to_string()));
+                }
+            }
+        }
+    });
+}
+
+#[derive(Clone)]
 struct TextEditState {
     element_id: String,
     text: String,
@@ -7373,6 +7533,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         all_locked,
                         has_text_sel,
                         has_text_or_sticky_sel,
+                        download_media,
                         show_grid_now,
                         zen_now,
                         view_now,
@@ -7393,10 +7554,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                     ElementKind::Text { .. } | ElementKind::StickyNote { .. }
                                 )
                             });
-                            Some((ag, al, ht, hts, p.grid_enabled, nb.zen_mode, nb.view_mode))
+                            let dm = if items.len() == 1 {
+                                extract_downloadable_media(items[0])
+                            } else {
+                                None
+                            };
+                            Some((ag, al, ht, hts, dm, p.grid_enabled, nb.zen_mode, nb.view_mode))
                         })
                         .flatten()
-                        .unwrap_or((false, false, false, false, false, false, false));
+                        .unwrap_or((false, false, false, false, None, false, false, false));
 
                     let del_cut = del_for_ctx.clone();
                     let persist_paste = persist_for_ctx.clone();
@@ -8287,6 +8453,23 @@ pub fn WhiteboardView() -> impl IntoView {
                             </div>
 
                             <div class="wb-menu-sep" />
+
+                            {download_media.map(|media| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="wb-menu-item"
+                                        on:click=move |_| {
+                                            let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
+                                            spawn_download_media(media.clone(), uid_opt, ctx_toast);
+                                            let _ = context_menu.try_set(None);
+                                        }
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                                        <span>"Download"</span>
+                                    </button>
+                                }
+                            })}
 
                             // Group 8: Duplicate / Lock
                             <button
@@ -11449,6 +11632,44 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         </button>
                                                     })
                                                 });
+                                                let single_download_media = if sel.len() == 1 {
+                                                    let target_id = sel.iter().next().cloned();
+                                                    target_id.and_then(|id| {
+                                                        notebook.try_with_untracked(|nb| {
+                                                            nb.active_page()
+                                                                .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                                .and_then(extract_downloadable_media)
+                                                        }).flatten()
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                let download_media_btn = single_download_media.map(|media| {
+                                                    let label = match &media {
+                                                        DownloadableMedia::Pdf { .. } => "Download PDF",
+                                                        DownloadableMedia::Image { .. } => "Download image",
+                                                    };
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="wb-seg-btn"
+                                                            style="margin-top: 6px; width: 100%; justify-content: center; gap: 6px;"
+                                                            title=label
+                                                            aria-label=label
+                                                            on:click=move |_| {
+                                                                let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
+                                                                spawn_download_media(media.clone(), uid_opt, ctx_toast);
+                                                            }
+                                                        >
+                                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                                                <polyline points="7 10 12 15 17 10" />
+                                                                <line x1="12" y1="15" x2="12" y2="3" />
+                                                            </svg>
+                                                            <span>"Download"</span>
+                                                        </button>
+                                                    }
+                                                });
                                                 view! {
                                                     <div class=seg_class>
                                                         {crop_btn}
@@ -11481,6 +11702,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         </button>
                                                     </div>
                                                     {reset_crop_btn}
+                                                    {download_media_btn}
                                                 }
                                             }
                                         </div>
