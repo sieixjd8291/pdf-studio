@@ -1646,6 +1646,7 @@ dependencies = [
 name = "pdf-studio-export"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
  "serde",
 ]

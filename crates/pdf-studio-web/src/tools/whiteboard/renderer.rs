@@ -30,7 +30,9 @@ enum CachedFreehandOutline {
         start_cap: (f64, f64),
         end_cap: (f64, f64),
     },
-    Centerline,
+    Centerline {
+        pts: Vec<(f64, f64)>,
+    },
 }
 
 struct FreehandCacheEntry {
@@ -90,6 +92,7 @@ thread_local! {
         RefCell::new(HashMap::new());
     static TEXT_MEASURE_CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
     static FREEHAND_OUTLINE_CACHE: RefCell<HashMap<u64, FreehandCacheEntry>> = RefCell::new(HashMap::new());
+    static CURRENT_RENDER_ZOOM: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
 }
 
 fn with_text_measure_ctx<R>(f: impl FnOnce(&CanvasRenderingContext2d) -> R) -> Option<R> {
@@ -676,6 +679,7 @@ pub fn render_page_to_canvas(
     }
     visible.sort_by_key(|e| e.z_index);
 
+    CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
     if page.is_notebook_mode() {
         if !visible_sheet_ys.is_empty() {
             let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
@@ -714,6 +718,7 @@ pub fn render_page_to_canvas(
             );
         }
     }
+    CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
 
     // Selection chrome (hidden while inline text editor is active for the selected text element)
     if !overlay.selected_ids.is_empty() {
@@ -1254,13 +1259,34 @@ pub fn render_eraser_overlay(
     ctx.set_line_join("round");
 
     if eraser_trail.len() >= 2 {
-        ctx.save();
-        let snap_x = (page.camera.x * dpr).round() / dpr;
-        let snap_y = (page.camera.y * dpr).round() / dpr;
-        let _ = ctx.translate(snap_x, snap_y);
-        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-        draw_eraser_trail(&ctx, eraser_trail, now_ms, page.camera.zoom, is_dark);
-        ctx.restore();
+    ctx.save();
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    if page.is_notebook_mode() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+        let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+        let (_, ey1, _, ey2) = active_el.bounds();
+        let count = page.sheet_count.max(1);
+        ctx.begin_path();
+        let mut clipped = false;
+        for idx in 0..count {
+            let sy = idx as f64 * (sheet_h + sheet_gap);
+            if sy + sheet_h >= ey1 && sy <= ey2 {
+                ctx.rect(0.0, sy, sheet_w, sheet_h);
+                clipped = true;
+            }
+        }
+        if clipped {
+            ctx.clip();
+        }
+    }
+    CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
+    draw_element(&ctx, active_el, is_dark, None, None, None, false);
+    CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
+    ctx.restore();
     }
 
     if let Some(cur) = brush_cursor {
@@ -2985,6 +3011,78 @@ pub fn freehand_to_svg_element(
     format!("<path d=\"{d}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n")
 }
 
+fn draw_centerline_xy(
+    ctx: &CanvasRenderingContext2d,
+    ox: f64,
+    oy: f64,
+    points: &[(f64, f64)],
+    base_w: f64,
+    stroke_color: &str,
+) {
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        ctx.begin_path();
+        let _ = ctx.arc(
+            ox + points[0].0,
+            oy + points[0].1,
+            base_w * 0.5,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.set_fill_style_str(stroke_color);
+        ctx.fill();
+        return;
+    }
+    let zoom = CURRENT_RENDER_ZOOM.with(|c| c.get());
+    let lod_min_dist_sq = if zoom < 0.75 && n > 24 {
+        let step = 1.25 / zoom.max(0.08);
+        step * step
+    } else {
+        0.0
+    };
+    ctx.begin_path();
+    ctx.move_to(ox + points[0].0, oy + points[0].1);
+    if n == 2 {
+        ctx.line_to(ox + points[1].0, oy + points[1].1);
+    } else if lod_min_dist_sq > 0.0 {
+        let mut prev = points[0];
+        for i in 1..n - 1 {
+            let p = points[i];
+            let dx = p.0 - prev.0;
+            let dy = p.1 - prev.1;
+            if dx * dx + dy * dy < lod_min_dist_sq {
+                continue;
+            }
+            let mx = ox + (prev.0 + p.0) * 0.5;
+            let my = oy + (prev.1 + p.1) * 0.5;
+            ctx.quadratic_curve_to(ox + prev.0, oy + prev.1, mx, my);
+            prev = p;
+        }
+        let last = points[n - 1];
+        ctx.line_to(ox + last.0, oy + last.1);
+    } else {
+        ctx.line_to(
+            ox + (points[0].0 + points[1].0) * 0.5,
+            oy + (points[0].1 + points[1].1) * 0.5,
+        );
+        for i in 1..n - 1 {
+            let cx_p = ox + points[i].0;
+            let cy_p = oy + points[i].1;
+            let nx = ox + (points[i].0 + points[i + 1].0) * 0.5;
+            let ny = oy + (points[i].1 + points[i + 1].1) * 0.5;
+            ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
+        }
+        let last = points[n - 1];
+        ctx.line_to(ox + last.0, oy + last.1);
+    }
+    ctx.set_stroke_style_str(stroke_color);
+    ctx.set_line_width(base_w);
+    ctx.stroke();
+}
+
 fn draw_centerline_quadratic(
     ctx: &CanvasRenderingContext2d,
     ox: f64,
@@ -3044,12 +3142,35 @@ fn draw_ribbon_path(
     end_cap: (f64, f64),
     stroke_color: &str,
 ) {
+    let zoom = CURRENT_RENDER_ZOOM.with(|c| c.get());
+    let lod_min_dist_sq = if zoom < 0.75 && left_pts.len() > 24 {
+        let step = 1.25 / zoom.max(0.08);
+        step * step
+    } else {
+        0.0
+    };
     ctx.begin_path();
     ctx.move_to(ox + left_pts[0].0, oy + left_pts[0].1);
-    for i in 1..left_pts.len() - 1 {
-        let mx = ox + (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
-        let my = oy + (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
-        ctx.quadratic_curve_to(ox + left_pts[i].0, oy + left_pts[i].1, mx, my);
+    if lod_min_dist_sq > 0.0 {
+        let mut prev = left_pts[0];
+        for i in 1..left_pts.len() - 1 {
+            let p = left_pts[i];
+            let dx = p.0 - prev.0;
+            let dy = p.1 - prev.1;
+            if dx * dx + dy * dy < lod_min_dist_sq {
+                continue;
+            }
+            let mx = ox + (prev.0 + p.0) * 0.5;
+            let my = oy + (prev.1 + p.1) * 0.5;
+            ctx.quadratic_curve_to(ox + prev.0, oy + prev.1, mx, my);
+            prev = p;
+        }
+    } else {
+        for i in 1..left_pts.len() - 1 {
+            let mx = ox + (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
+            let my = oy + (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
+            ctx.quadratic_curve_to(ox + left_pts[i].0, oy + left_pts[i].1, mx, my);
+        }
     }
     let l_last = left_pts[left_pts.len() - 1];
     ctx.line_to(ox + l_last.0, oy + l_last.1);
@@ -3057,10 +3178,26 @@ fn draw_ribbon_path(
     let r_last = right_pts[right_pts.len() - 1];
     ctx.quadratic_curve_to(ox + end_cap.0, oy + end_cap.1, ox + r_last.0, oy + r_last.1);
 
-    for i in (1..right_pts.len() - 1).rev() {
-        let mx = ox + (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
-        let my = oy + (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
-        ctx.quadratic_curve_to(ox + right_pts[i].0, oy + right_pts[i].1, mx, my);
+    if lod_min_dist_sq > 0.0 {
+        let mut prev = r_last;
+        for i in (1..right_pts.len() - 1).rev() {
+            let p = right_pts[i];
+            let dx = p.0 - prev.0;
+            let dy = p.1 - prev.1;
+            if dx * dx + dy * dy < lod_min_dist_sq {
+                continue;
+            }
+            let mx = ox + (prev.0 + p.0) * 0.5;
+            let my = oy + (prev.1 + p.1) * 0.5;
+            ctx.quadratic_curve_to(ox + prev.0, oy + prev.1, mx, my);
+            prev = p;
+        }
+    } else {
+        for i in (1..right_pts.len() - 1).rev() {
+            let mx = ox + (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
+            let my = oy + (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
+            ctx.quadratic_curve_to(ox + right_pts[i].0, oy + right_pts[i].1, mx, my);
+        }
     }
     let r_first = right_pts[0];
     ctx.line_to(ox + r_first.0, oy + r_first.1);
@@ -3154,15 +3291,9 @@ fn draw_smooth_freehand(
         return;
     }
 
-    if !el.style.simulate_pressure
-        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
-        || n < 3
-    {
-        let smooth = smooth_freehand_points(points, pressures);
-        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
-        return;
-    }
-
+    let use_ribbon = el.style.simulate_pressure
+        && matches!(el.style.stroke_style, StrokeStyle::Solid)
+        && n >= 3;
     let base_w_x100 = (base_w * 100.0).round() as u32;
     let key = freehand_cache_hash(
         &el.id,
@@ -3170,7 +3301,7 @@ fn draw_smooth_freehand(
         points,
         pressures,
         base_w_x100,
-        el.style.simulate_pressure,
+        use_ribbon,
     );
     let rendered_from_cache = FREEHAND_OUTLINE_CACHE.with(|cache| {
         let map = cache.borrow();
@@ -3179,12 +3310,11 @@ fn draw_smooth_freehand(
                 && entry.updated_at == el.updated_at
                 && entry.point_len == n
                 && entry.base_w_x100 == base_w_x100
-                && entry.simulate_pressure == el.style.simulate_pressure
+                && entry.simulate_pressure == use_ribbon
             {
                 match &entry.outline {
-                    CachedFreehandOutline::Centerline => {
-                        let smooth = smooth_freehand_points(points, pressures);
-                        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
+                    CachedFreehandOutline::Centerline { pts } => {
+                        draw_centerline_xy(ctx, el.x, el.y, pts, base_w, stroke_color);
                     }
                     CachedFreehandOutline::Ribbon {
                         left,
@@ -3214,8 +3344,9 @@ fn draw_smooth_freehand(
     }
 
     let smooth = smooth_freehand_points(points, pressures);
-    if smooth.len() < 3 || !has_pressure_variation(pressures) {
-        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
+    if !use_ribbon || smooth.len() < 3 || !has_pressure_variation(pressures) {
+        let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
+        draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
         FREEHAND_OUTLINE_CACHE.with(|cache| {
             let mut map = cache.borrow_mut();
             if map.len() >= MAX_FREEHAND_CACHE {
@@ -3228,8 +3359,8 @@ fn draw_smooth_freehand(
                     updated_at: el.updated_at,
                     point_len: n,
                     base_w_x100,
-                    simulate_pressure: el.style.simulate_pressure,
-                    outline: CachedFreehandOutline::Centerline,
+                    simulate_pressure: use_ribbon,
+                    outline: CachedFreehandOutline::Centerline { pts },
                 },
             );
         });
@@ -3259,7 +3390,7 @@ fn draw_smooth_freehand(
                 updated_at: el.updated_at,
                 point_len: n,
                 base_w_x100,
-                simulate_pressure: el.style.simulate_pressure,
+                simulate_pressure: use_ribbon,
                 outline: CachedFreehandOutline::Ribbon {
                     left: left_pts,
                     right: right_pts,

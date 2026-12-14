@@ -804,7 +804,7 @@ pub fn export_workspace_to_zip_bytes(
 
     let manifest_bytes = serde_json::to_vec(&export_ws)
         .map_err(|e| format!("Failed to serialize workspace: {e}"))?;
-    zip.add_file("workspace.json", manifest_bytes);
+    zip.add_file_deflated("workspace.json", manifest_bytes);
 
     let folder_map: HashMap<&str, (i64, String)> = export_ws
         .folders
@@ -870,7 +870,7 @@ pub fn export_workspace_to_zip_bytes(
 
         let stem = unique_zip_stem(&mut used_stems, &format!("{dir}/{page_name}"));
         if let Ok(json_bytes) = serde_json::to_vec(page) {
-            zip.add_file(format!("{stem}.json"), json_bytes);
+            zip.add_file_deflated(format!("{stem}.json"), json_bytes);
         }
     }
 
@@ -1058,9 +1058,9 @@ fn read_stored_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Strin
         if name.is_empty() || name.ends_with('/') {
             continue;
         }
-        if method != 0 {
+        if method != 0 && method != 8 {
             return Err(format!(
-                "ZIP entry '{name}' uses compression method {method}; only uncompressed PDF Studio ZIP exports are supported"
+                "ZIP entry '{name}' uses compression method {method}; only STORE (0) and DEFLATE (8) ZIP exports are supported"
             ));
         }
         if bytes.get(local_off..local_off + 4) != Some(b"PK\x03\x04") {
@@ -1073,7 +1073,13 @@ fn read_stored_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Strin
             .checked_add(comp_size)
             .filter(|&end| end <= bytes.len())
             .ok_or_else(|| "Truncated ZIP entry payload".to_string())?;
-        out.push((name, bytes[data_start..data_end].to_vec()));
+        let raw_payload = &bytes[data_start..data_end];
+        let entry_bytes = if method == 8 {
+            pdf_studio_export::zip_writer::inflate_raw_deflate(raw_payload)?
+        } else {
+            raw_payload.to_vec()
+        };
+        out.push((name, entry_bytes));
     }
     Ok(out)
 }
