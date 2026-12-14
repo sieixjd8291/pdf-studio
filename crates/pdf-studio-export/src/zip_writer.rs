@@ -1,6 +1,9 @@
-/// Pure-Rust IEEE 802.3 CRC-32 and PKZIP (`STORE` method 0) archive generator.
-/// Ideal for bundling already-compressed PNG/JPEG question crops and OpenXML `.docx` packages
-/// with zero C/zlib dependencies and tiny WASM footprint.
+/// Pure-Rust IEEE 802.3 CRC-32 and PKZIP (`STORE` method 0 + lossless `DEFLATE` method 8)
+/// archive generator with zero C dependencies and tiny WASM footprint.
+use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::write::{DeflateEncoder, GzEncoder};
+use flate2::Compression;
+use std::io::{Read, Write};
 
 const fn build_crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
@@ -33,6 +36,34 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+pub fn inflate_raw_deflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = DeflateDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Failed to decompress DEFLATE entry: {e}"))?;
+    Ok(out)
+}
+
+pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(data)
+        .map_err(|e| format!("Failed to gzip-compress payload: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("Failed to finalize gzip payload: {e}"))
+}
+
+pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Failed to decompress gzip payload: {e}"))?;
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
     pub path: String,
@@ -40,7 +71,7 @@ pub struct ZipEntry {
 }
 
 pub struct ZipBuilder {
-    entries: Vec<ZipEntry>,
+    entries: Vec<(ZipEntry, bool)>,
 }
 
 impl Default for ZipBuilder {
@@ -58,19 +89,30 @@ impl ZipBuilder {
 
     pub fn add_file(&mut self, path: impl Into<String>, data: Vec<u8>) {
         let clean = path.into().trim_start_matches('/').replace('\\', "/");
-        self.entries.push(ZipEntry { path: clean, data });
+        self.entries.push((ZipEntry { path: clean, data }, false));
+    }
+
+    /// Add a file using lossless RFC 1951 `DEFLATE` (method 8), automatically falling back to
+    /// `STORE` (method 0) if the compressed payload is not strictly smaller than the original.
+    pub fn add_file_deflated(&mut self, path: impl Into<String>, data: Vec<u8>) {
+        let clean = path.into().trim_start_matches('/').replace('\\', "/");
+        self.entries.push((ZipEntry { path: clean, data }, true));
     }
 
     pub fn finish(&self) -> Vec<u8> {
         let estimated_bytes: usize = self
             .entries
             .iter()
-            .map(|e| e.data.len() + e.path.len() * 2 + 80)
+            .map(|(e, _)| e.data.len() + e.path.len() * 2 + 80)
             .sum::<usize>()
             + 32;
         let mut writer = StoredZipWriter::with_capacity(estimated_bytes, self.entries.len());
-        for entry in &self.entries {
-            writer.write_entry(&entry.path, &entry.data);
+        for (entry, deflate) in &self.entries {
+            if *deflate {
+                writer.write_entry_deflated(&entry.path, &entry.data);
+            } else {
+                writer.write_entry(&entry.path, &entry.data);
+            }
         }
         writer.finish()
     }
@@ -79,18 +121,22 @@ impl ZipBuilder {
         let estimated_bytes: usize = self
             .entries
             .iter()
-            .map(|e| e.data.len() + e.path.len() * 2 + 80)
+            .map(|(e, _)| e.data.len() + e.path.len() * 2 + 80)
             .sum::<usize>()
             + 32;
         let mut writer = StoredZipWriter::with_capacity(estimated_bytes, self.entries.len());
-        for entry in self.entries {
-            writer.write_entry(&entry.path, &entry.data);
+        for (entry, deflate) in self.entries {
+            if deflate {
+                writer.write_entry_deflated(&entry.path, &entry.data);
+            } else {
+                writer.write_entry(&entry.path, &entry.data);
+            }
         }
         writer.finish()
     }
 }
 
-/// Writes stored entries directly into the output without retaining their source buffers.
+/// Writes stored or deflated entries directly into the output without retaining source buffers.
 #[derive(Default)]
 pub struct StoredZipWriter {
     out: Vec<u8>,
@@ -115,40 +161,75 @@ impl StoredZipWriter {
         }
     }
 
+    pub fn add_file_deflated(&mut self, path: &str, data: &[u8]) {
+        if path.starts_with('/') || path.contains('\\') {
+            self.write_entry_deflated(&path.trim_start_matches('/').replace('\\', "/"), data);
+        } else {
+            self.write_entry_deflated(path, data);
+        }
+    }
+
     fn write_entry(&mut self, name: &str, data: &[u8]) {
+        self.write_entry_with_method(name, 0, data, data.len() as u32, crc32_ieee(data));
+    }
+
+    fn write_entry_deflated(&mut self, name: &str, data: &[u8]) {
+        let crc = crc32_ieee(data);
+        let uncomp_size = data.len() as u32;
+        if data.len() >= 64 {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            if encoder.write_all(data).is_ok() {
+                if let Ok(compressed) = encoder.finish() {
+                    if compressed.len() < data.len() {
+                        self.write_entry_with_method(name, 8, &compressed, uncomp_size, crc);
+                        return;
+                    }
+                }
+            }
+        }
+        self.write_entry_with_method(name, 0, data, uncomp_size, crc);
+    }
+
+    fn write_entry_with_method(
+        &mut self,
+        name: &str,
+        method: u16,
+        payload: &[u8],
+        uncomp_size: u32,
+        crc: u32,
+    ) {
         let out = &mut self.out;
         let central_dir = &mut self.central_dir;
         let name_bytes = name.as_bytes();
-        let crc = crc32_ieee(data);
-        let size = data.len() as u32;
+        let comp_size = payload.len() as u32;
         let local_offset = out.len() as u32;
 
         // Local file header (0x04034b50)
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
         out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
+        out.extend_from_slice(payload);
 
         // Central directory header (0x02014b50)
         central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        central_dir.extend_from_slice(&method.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central_dir.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
         central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&size.to_le_bytes());
-        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&comp_size.to_le_bytes());
+        central_dir.extend_from_slice(&uncomp_size.to_le_bytes());
         central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
@@ -227,5 +308,36 @@ mod tests {
         legacy.add_file("/scan\\page1.jpg", b"123456789".to_vec());
         legacy.add_file("scan/page2.jpg", b"second".to_vec());
         assert_eq!(archive, legacy.finish());
+    }
+
+    #[test]
+    fn deflated_zip_entry_round_trips_and_shrinks_json() {
+        let payload = br#"{"pages":[{"id":"p1","elements":[{"kind":"Freehand","points":[[0,0],[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[7,7]]}]}]}"#.repeat(8);
+        let mut builder = ZipBuilder::new();
+        builder.add_file_deflated("workspace.json", payload.clone());
+        builder.add_file_deflated("tiny.txt", b"short".to_vec());
+        let archive = builder.into_bytes();
+
+        // First entry must use DEFLATE (method 8) and be strictly smaller than original
+        assert_eq!(&archive[..4], b"PK\x03\x04");
+        assert_eq!(&archive[8..10], &8u16.to_le_bytes());
+        assert_eq!(&archive[14..18], &crc32_ieee(&payload).to_le_bytes());
+        let comp_len = u32::from_le_bytes(archive[18..22].try_into().unwrap()) as usize;
+        let uncomp_len = u32::from_le_bytes(archive[22..26].try_into().unwrap()) as usize;
+        assert_eq!(uncomp_len, payload.len());
+        assert!(comp_len < uncomp_len);
+        let name_len = u16::from_le_bytes(archive[26..28].try_into().unwrap()) as usize;
+        let inflated = inflate_raw_deflate(&archive[30 + name_len..30 + name_len + comp_len]).unwrap();
+        assert_eq!(inflated, payload);
+
+        // Second entry ("short") falls back to STORE (method 0)
+        let second_off = 30 + name_len + comp_len;
+        assert_eq!(&archive[second_off..second_off + 4], b"PK\x03\x04");
+        assert_eq!(&archive[second_off + 8..second_off + 10], &0u16.to_le_bytes());
+
+        // Gzip helper round-trip
+        let gz = gzip_compress(&payload).unwrap();
+        assert!(gz.len() < payload.len());
+        assert_eq!(gzip_decompress(&gz).unwrap(), payload);
     }
 }

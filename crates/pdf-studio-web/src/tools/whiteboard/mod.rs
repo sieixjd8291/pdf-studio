@@ -1641,7 +1641,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
                                 retry_cb.as_ref().unchecked_ref(),
-                                300,
+                                900,
                             ) {
                                 persist_timer.set_value(Some(h));
                             }
@@ -1652,9 +1652,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     flush_now(local_dirty_rev.get_value(), false);
                 });
                 let debounce_ms = if auth.user.try_get_untracked().flatten().is_some() {
-                    120
+                    1500
                 } else {
-                    250
+                    1200
                 };
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
@@ -7323,7 +7323,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let cursor_style = Signal::derive(move || {
         if is_panning_ui.get() {
             "grabbing"
-        } else if notebook.get().view_mode
+        } else if notebook.with(|nb| nb.view_mode)
             || space_down.get()
             || active_tool.get() == WhiteboardTool::Hand
         {
@@ -7414,8 +7414,7 @@ pub fn WhiteboardView() -> impl IntoView {
     ];
 
     let show_properties = Signal::derive(move || {
-        let nb = notebook.get();
-        if nb.zen_mode || nb.view_mode {
+        if notebook.with(|nb| nb.zen_mode || nb.view_mode) {
             return false;
         }
         props_panel_pinned.get()
@@ -9269,12 +9268,19 @@ pub fn WhiteboardView() -> impl IntoView {
                 <div class="wb-topbar">
                 // Top-Left Sidebar Toggle (when collapsed) + Active File Indicator
                 {move || {
-                    let nb = notebook.get();
-                    (!nb.zen_mode && !sidebar_open.get()).then(|| {
-                        let active_name = nb
-                            .active_page()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "Notebook".to_string());
+                    let (zen_mode, active_name) = notebook.with(|nb| {
+                        (
+                            nb.zen_mode,
+                            if !nb.zen_mode {
+                                nb.active_page()
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_else(|| "Notebook".to_string())
+                            } else {
+                                String::new()
+                            },
+                        )
+                    });
+                    (!zen_mode && !sidebar_open.get()).then(|| {
                         view! {
                             <div class="wb-top-left">
                                 <button
@@ -9295,8 +9301,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 // Top Floating Excalidraw-Parity Tool Dock
                 {move || {
-                    let nb = notebook.get();
-                    (!nb.view_mode).then(|| {
+                    (!notebook.with(|nb| nb.view_mode)).then(|| {
                         let tools = tool_buttons.clone();
                         view! {
                             <div class="wb-dock" role="toolbar" aria-label="Whiteboard tools">
@@ -9540,7 +9545,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 // Top-Right Quick Controls (Grid, Snap, Canvas Settings & Export Menu)
                 {move || {
-                    let nb = notebook.get();
+                    let zen_mode = notebook.with(|nb| nb.zen_mode);
                     let persist_grid = Arc::clone(&persist_for_quick_controls);
                     let persist_snap = Arc::clone(&persist_for_quick_controls);
                     let persist_bg = Arc::clone(&persist_for_quick_controls);
@@ -9548,7 +9553,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let persist_view = Arc::clone(&persist_for_quick_controls);
                     let clr = clear_canvas.clone();
 
-                    (!nb.zen_mode).then(|| view! {
+                    (!zen_mode).then(|| view! {
                         <div class="wb-top-right">
                             <div class="wb-menu-wrap">
                                 <button
@@ -9877,8 +9882,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 // Two-Mode Eraser Sub-bar (Stroke delete vs Precision point split)
                 {move || {
-                    let nb = notebook.get();
-                    (!nb.view_mode && active_tool.get() == WhiteboardTool::Eraser).then(|| view! {
+                    (!notebook.with(|nb| nb.view_mode) && active_tool.get() == WhiteboardTool::Eraser).then(|| view! {
                         <div class="wb-eraser-bar" role="toolbar" aria-label="Eraser mode">
                             <button
                                 type="button"
@@ -9929,8 +9933,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
                 // Laser Pointer Context Bar (Color & Type selector)
                 {move || {
-                    let nb = notebook.get();
-                    (!nb.view_mode && active_tool.get() == WhiteboardTool::Laser).then(|| view! {
+                    (!notebook.with(|nb| nb.view_mode) && active_tool.get() == WhiteboardTool::Laser).then(|| view! {
                         <div class="wb-eraser-bar" role="toolbar" aria-label="Laser pointer options">
                             {["#ef4444", "#3b82f6", "#22c55e", "#f97316", "#a855f7"].into_iter().map(|c| {
                                 view! {
@@ -10007,29 +10010,32 @@ pub fn WhiteboardView() -> impl IntoView {
                         let tool = active_tool.get();
                         let sel = selected_ids.get();
                         if !sel.is_empty() {
-                            let nb_now = notebook.get();
-                            if let Some(p) = nb_now.active_page() {
-                                let mut has_pen = false;
-                                let mut has_shape = false;
-                                let mut has_line = false;
-                                let mut has_arrow = false;
-                                let mut has_text = false;
-                                let mut has_sticky = false;
-                                for e in p.elements.iter().filter(|e| sel.contains(&e.id)) {
-                                    match &e.kind {
-                                        ElementKind::Freehand { .. } => has_pen = true,
-                                        ElementKind::Rectangle
-                                        | ElementKind::Diamond
-                                        | ElementKind::Ellipse
-                                        | ElementKind::Frame { .. } => has_shape = true,
-                                        ElementKind::Line { .. } => has_line = true,
-                                        ElementKind::Arrow { .. } => has_arrow = true,
-                                        ElementKind::Text { .. } => has_text = true,
-                                        ElementKind::StickyNote { .. } => has_sticky = true,
-                                        _ => {}
+                            if let Some(res) = notebook.with(|nb_now| {
+                                nb_now.active_page().map(|p| {
+                                    let mut has_pen = false;
+                                    let mut has_shape = false;
+                                    let mut has_line = false;
+                                    let mut has_arrow = false;
+                                    let mut has_text = false;
+                                    let mut has_sticky = false;
+                                    for e in p.elements.iter().filter(|e| sel.contains(&e.id)) {
+                                        match &e.kind {
+                                            ElementKind::Freehand { .. } => has_pen = true,
+                                            ElementKind::Rectangle
+                                            | ElementKind::Diamond
+                                            | ElementKind::Ellipse
+                                            | ElementKind::Frame { .. } => has_shape = true,
+                                            ElementKind::Line { .. } => has_line = true,
+                                            ElementKind::Arrow { .. } => has_arrow = true,
+                                            ElementKind::Text { .. } => has_text = true,
+                                            ElementKind::StickyNote { .. } => has_sticky = true,
+                                            _ => {}
+                                        }
                                     }
-                                }
-                                return (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky);
+                                    (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky)
+                                })
+                            }) {
+                                return res;
                             }
                         }
                         (
@@ -10091,136 +10097,137 @@ pub fn WhiteboardView() -> impl IntoView {
                             text_align: default_text_align.get(),
                         };
                         if !sel.is_empty() {
-                            let nb_now = notebook.get();
-                            if let Some(p) = nb_now.active_page() {
-                                let selected: Vec<&WhiteboardElement> = p
-                                    .elements
-                                    .iter()
-                                    .filter(|e| sel.contains(&e.id))
-                                    .collect();
-                                if let Some(first) = selected.first() {
-                                    vals.opacity = first.style.opacity;
-                                    if let Some(el) = selected.iter().find(|e| {
-                                        matches!(
-                                            e.kind,
-                                            ElementKind::Freehand { .. }
-                                                | ElementKind::Rectangle
-                                                | ElementKind::Diamond
-                                                | ElementKind::Ellipse
-                                                | ElementKind::Frame { .. }
-                                                | ElementKind::Line { .. }
-                                                | ElementKind::Arrow { .. }
-                                                | ElementKind::Text { .. }
-                                                | ElementKind::StickyNote { .. }
-                                        )
-                                    }) {
-                                        vals.stroke_color = el.style.stroke_color.clone();
-                                    } else {
-                                        vals.stroke_color = first.style.stroke_color.clone();
-                                    }
-                                    if let Some(el) = selected.iter().find(|e| {
-                                        matches!(
-                                            e.kind,
-                                            ElementKind::Freehand { .. }
-                                                | ElementKind::Rectangle
-                                                | ElementKind::Diamond
-                                                | ElementKind::Ellipse
-                                                | ElementKind::Frame { .. }
-                                                | ElementKind::Line { .. }
-                                                | ElementKind::Arrow { .. }
-                                        )
-                                    }) {
-                                        vals.stroke_width = el.style.stroke_width;
-                                        vals.stroke_style = el.style.stroke_style;
-                                    }
-                                    if let Some(el) = selected
+                            notebook.with(|nb_now| {
+                                if let Some(p) = nb_now.active_page() {
+                                    let selected: Vec<&WhiteboardElement> = p
+                                        .elements
                                         .iter()
-                                        .find(|e| matches!(e.kind, ElementKind::Freehand { .. }))
-                                    {
-                                        vals.simulate_pressure = el.style.simulate_pressure;
-                                    }
-                                    if let Some(el) = selected.iter().find(|e| {
-                                        matches!(
-                                            e.kind,
-                                            ElementKind::Rectangle
-                                                | ElementKind::Diamond
-                                                | ElementKind::Ellipse
-                                                | ElementKind::Frame { .. }
-                                                | ElementKind::StickyNote { .. }
-                                        )
-                                    }) {
-                                        vals.fill_color = el.style.fill_color.clone();
-                                        vals.fill_style = el.style.fill_style;
-                                    }
-                                    if let Some(el) = selected.iter().find(|e| {
-                                        matches!(
-                                            e.kind,
-                                            ElementKind::Rectangle
-                                                | ElementKind::Diamond
-                                                | ElementKind::Ellipse
-                                                | ElementKind::Frame { .. }
-                                                | ElementKind::Line { .. }
-                                                | ElementKind::Arrow { .. }
-                                        )
-                                    }) {
-                                        vals.roughness = el.style.roughness;
-                                    }
-                                    if let Some(el) = selected.iter().find(|e| {
-                                        matches!(
-                                            e.kind,
-                                            ElementKind::Rectangle
-                                                | ElementKind::Diamond
-                                                | ElementKind::Ellipse
-                                                | ElementKind::Frame { .. }
-                                        )
-                                    }) {
-                                        vals.roundness = el.style.roundness;
-                                    }
-                                    if let Some(el) = selected
-                                        .iter()
-                                        .find(|e| matches!(e.kind, ElementKind::Arrow { .. }))
-                                    {
-                                        if let ElementKind::Arrow {
-                                            routing,
-                                            start_head,
-                                            end_head,
-                                            ..
-                                        } = &el.kind
-                                        {
-                                            vals.routing = *routing;
-                                            vals.start_head = *start_head;
-                                            vals.end_head = *end_head;
+                                        .filter(|e| sel.contains(&e.id))
+                                        .collect();
+                                    if let Some(first) = selected.first() {
+                                        vals.opacity = first.style.opacity;
+                                        if let Some(el) = selected.iter().find(|e| {
+                                            matches!(
+                                                e.kind,
+                                                ElementKind::Freehand { .. }
+                                                    | ElementKind::Rectangle
+                                                    | ElementKind::Diamond
+                                                    | ElementKind::Ellipse
+                                                    | ElementKind::Frame { .. }
+                                                    | ElementKind::Line { .. }
+                                                    | ElementKind::Arrow { .. }
+                                                    | ElementKind::Text { .. }
+                                                    | ElementKind::StickyNote { .. }
+                                            )
+                                        }) {
+                                            vals.stroke_color = el.style.stroke_color.clone();
+                                        } else {
+                                            vals.stroke_color = first.style.stroke_color.clone();
                                         }
-                                    }
-                                    if let Some(el) = selected.iter().find(|e| {
-                                        matches!(
-                                            e.kind,
-                                            ElementKind::Text { .. }
-                                                | ElementKind::StickyNote { .. }
-                                        )
-                                    }) {
-                                        match &el.kind {
-                                            ElementKind::Text {
-                                                font_size,
-                                                font_family,
-                                                align,
+                                        if let Some(el) = selected.iter().find(|e| {
+                                            matches!(
+                                                e.kind,
+                                                ElementKind::Freehand { .. }
+                                                    | ElementKind::Rectangle
+                                                    | ElementKind::Diamond
+                                                    | ElementKind::Ellipse
+                                                    | ElementKind::Frame { .. }
+                                                    | ElementKind::Line { .. }
+                                                    | ElementKind::Arrow { .. }
+                                            )
+                                        }) {
+                                            vals.stroke_width = el.style.stroke_width;
+                                            vals.stroke_style = el.style.stroke_style;
+                                        }
+                                        if let Some(el) = selected
+                                            .iter()
+                                            .find(|e| matches!(e.kind, ElementKind::Freehand { .. }))
+                                        {
+                                            vals.simulate_pressure = el.style.simulate_pressure;
+                                        }
+                                        if let Some(el) = selected.iter().find(|e| {
+                                            matches!(
+                                                e.kind,
+                                                ElementKind::Rectangle
+                                                    | ElementKind::Diamond
+                                                    | ElementKind::Ellipse
+                                                    | ElementKind::Frame { .. }
+                                                    | ElementKind::StickyNote { .. }
+                                            )
+                                        }) {
+                                            vals.fill_color = el.style.fill_color.clone();
+                                            vals.fill_style = el.style.fill_style;
+                                        }
+                                        if let Some(el) = selected.iter().find(|e| {
+                                            matches!(
+                                                e.kind,
+                                                ElementKind::Rectangle
+                                                    | ElementKind::Diamond
+                                                    | ElementKind::Ellipse
+                                                    | ElementKind::Frame { .. }
+                                                    | ElementKind::Line { .. }
+                                                    | ElementKind::Arrow { .. }
+                                            )
+                                        }) {
+                                            vals.roughness = el.style.roughness;
+                                        }
+                                        if let Some(el) = selected.iter().find(|e| {
+                                            matches!(
+                                                e.kind,
+                                                ElementKind::Rectangle
+                                                    | ElementKind::Diamond
+                                                    | ElementKind::Ellipse
+                                                    | ElementKind::Frame { .. }
+                                            )
+                                        }) {
+                                            vals.roundness = el.style.roundness;
+                                        }
+                                        if let Some(el) = selected
+                                            .iter()
+                                            .find(|e| matches!(e.kind, ElementKind::Arrow { .. }))
+                                        {
+                                            if let ElementKind::Arrow {
+                                                routing,
+                                                start_head,
+                                                end_head,
                                                 ..
+                                            } = &el.kind
+                                            {
+                                                vals.routing = *routing;
+                                                vals.start_head = *start_head;
+                                                vals.end_head = *end_head;
                                             }
-                                            | ElementKind::StickyNote {
-                                                font_size,
-                                                font_family,
-                                                align,
-                                                ..
-                                            } => {
-                                                vals.font_size = *font_size;
-                                                vals.font_family = *font_family;
-                                                vals.text_align = *align;
+                                        }
+                                        if let Some(el) = selected.iter().find(|e| {
+                                            matches!(
+                                                e.kind,
+                                                ElementKind::Text { .. }
+                                                    | ElementKind::StickyNote { .. }
+                                            )
+                                        }) {
+                                            match &el.kind {
+                                                ElementKind::Text {
+                                                    font_size,
+                                                    font_family,
+                                                    align,
+                                                    ..
+                                                }
+                                                | ElementKind::StickyNote {
+                                                    font_size,
+                                                    font_family,
+                                                    align,
+                                                    ..
+                                                } => {
+                                                    vals.font_size = *font_size;
+                                                    vals.font_family = *font_family;
+                                                    vals.text_align = *align;
+                                                }
+                                                _ => {}
                                             }
-                                            _ => {}
                                         }
                                     }
                                 }
-                            }
+                            });
                         }
                         vals
                     });
@@ -10999,14 +11006,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                         </div>
                                         {move || {
                                             let sel = selected_ids.get();
-                                            let nb_now = notebook.get();
-                                            let text_wrap_state = nb_now.active_page().and_then(|p| {
-                                                p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                                    if let ElementKind::Text { wrap_width, .. } = &e.kind {
-                                                        Some(wrap_width.is_some())
-                                                    } else {
-                                                        None
-                                                    }
+                                            let text_wrap_state = notebook.with(|nb_now| {
+                                                nb_now.active_page().and_then(|p| {
+                                                    p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
+                                                        if let ElementKind::Text { wrap_width, .. } = &e.kind {
+                                                            Some(wrap_width.is_some())
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
                                                 })
                                             });
                                             let u_wrap = u_wrap_outer.clone();
@@ -11053,27 +11061,28 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Interactive Multi-Page PDF Container Controls
                             {move || {
                                 let sel = selected_ids.get();
-                                let nb_now = notebook.get();
-                                let pdf_info = nb_now.active_page().and_then(|p| {
-                                    p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
-                                        if let ElementKind::PdfDocument {
-                                            pages,
-                                            current_page,
-                                            total_pages,
-                                            asset_id,
-                                            cover_asset_id,
-                                            ..
-                                        } = &e.kind {
-                                            Some((
-                                                e.id.clone(),
-                                                *current_page,
-                                                (*total_pages).max(pages.len()).max(1),
-                                                asset_id.clone(),
-                                                cover_asset_id.clone(),
-                                            ))
-                                        } else {
-                                            None
-                                        }
+                                let pdf_info = notebook.with(|nb_now| {
+                                    nb_now.active_page().and_then(|p| {
+                                        p.elements.iter().find(|e| sel.contains(&e.id)).and_then(|e| {
+                                            if let ElementKind::PdfDocument {
+                                                pages,
+                                                current_page,
+                                                total_pages,
+                                                asset_id,
+                                                cover_asset_id,
+                                                ..
+                                            } = &e.kind {
+                                                Some((
+                                                    e.id.clone(),
+                                                    *current_page,
+                                                    (*total_pages).max(pages.len()).max(1),
+                                                    asset_id.clone(),
+                                                    cover_asset_id.clone(),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        })
                                     })
                                 });
                                 let p_nav = p_pdf_nav.clone();
@@ -12174,14 +12183,14 @@ pub fn WhiteboardView() -> impl IntoView {
                 // Bottom-Right Minimap Panel (when toggled on) & Zen / View Mode Exit Pills
                 <div class="wb-bottom-right">
                     {move || {
-                        let nb = notebook.get();
+                        let (zen_mode, view_mode) = notebook.with(|nb| (nb.zen_mode, nb.view_mode));
                         let p_v = persist_for_mode_banners.clone();
                         let p_z = persist_for_mode_banners.clone();
                     let mm_down = on_minimap_pointer_down.clone();
                     let mm_move = on_minimap_pointer_move.clone();
                     let mm_up = on_minimap_pointer_up.clone();
                     view! {
-                        {(!nb.zen_mode && minimap_open.get()).then(move || {
+                        {(!zen_mode && minimap_open.get()).then(move || {
                             let mm_d = mm_down.clone();
                             let mm_m = mm_move.clone();
                             let mm_u = mm_up.clone();
@@ -12213,40 +12222,32 @@ pub fn WhiteboardView() -> impl IntoView {
                                 </div>
                             }
                         })}
-                            {nb.view_mode.then(|| view! {
+                            {view_mode.then(|| view! {
                                 <button
                                     type="button"
                                     class="wb-pill-btn active"
                                     title="Exit read-only View Mode (Alt+R)"
                                     on:click=move |_| {
-                                        let mut out = None;
                                         let _ = notebook.try_update(|nb_m| {
                                             nb_m.view_mode = false;
-                                            out = Some(nb_m.clone());
                                         });
-                                        if let Some(saved) = out {
-                                            p_v(&saved);
-                                        }
+                                        let _ = notebook.try_with_untracked(|saved| p_v(saved));
                                     }
                                 >
                                     <Icon kind=IconKind::Eye size=13 />
                                     <span>"View mode (Exit)"</span>
                                 </button>
                             })}
-                            {nb.zen_mode.then(|| view! {
+                            {zen_mode.then(|| view! {
                                 <button
                                     type="button"
                                     class="wb-pill-btn active"
                                     title="Exit Zen Mode (Alt+Z)"
                                     on:click=move |_| {
-                                        let mut out = None;
                                         let _ = notebook.try_update(|nb_m| {
                                             nb_m.zen_mode = false;
-                                            out = Some(nb_m.clone());
                                         });
-                                        if let Some(saved) = out {
-                                            p_z(&saved);
-                                        }
+                                        let _ = notebook.try_with_untracked(|saved| p_z(saved));
                                     }
                                 >
                                     <Icon kind=IconKind::Coffee size=13 />

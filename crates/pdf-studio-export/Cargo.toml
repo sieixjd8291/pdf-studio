@@ -11,3 +11,4 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 serde.workspace = true
 image.workspace = true
+flate2.workspace = true
