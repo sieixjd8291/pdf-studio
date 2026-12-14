@@ -16,4 +16,5 @@ Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust 
 
 ## Critical Rules
 - Zero unused imports/vars (`-D warnings` safe), balanced delimiters, valid WASM/SSR boundaries.
+- Pre-clone `Arc` callbacks (e.g. `persist_notebook`) in the `persist_for_*` block before `view!` in `mod.rs` so sibling `move ||` closures never hit `E0382`.
 - Never break `Cargo.lock` or Vercel Rust serverless routing.

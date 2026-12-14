@@ -7354,6 +7354,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
     let persist_for_pdf_bar = persist_notebook.clone();
+    let persist_for_nb_sheets = Arc::clone(&persist_notebook);
     let req_pdf_for_bar = Arc::clone(&request_pdf_page_render);
     let req_pdf_for_props = Arc::clone(&request_pdf_page_render);
     let del_for_ctx = delete_selected.clone();
@@ -11796,7 +11797,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             })
                         });
                         nb_info.map(|sheets| {
-                            let persist_add = Arc::clone(&persist_notebook);
+                            let persist_add = Arc::clone(&persist_for_nb_sheets);
                             view! {
                                 <div class="wb-pill-group">
                                     <span
