@@ -209,9 +209,11 @@ where
     });
     let pair = js_sys::Array::of2(&p_work, &p_timer);
     let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&pair)).await;
-    slot.borrow_mut()
+    let out = slot
+        .borrow_mut()
         .take()
-        .unwrap_or_else(|| Err(timeout_msg.to_string()))
+        .unwrap_or_else(|| Err(timeout_msg.to_string()));
+    out
 }
 
 async fn ensure_pdf_live_handle(
@@ -3719,6 +3721,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
+        let req_pdf_render = request_pdf_page_render.clone();
         move |ev: web_sys::PointerEvent| {
             if ev.button() == 2 {
                 *suppress_ctx_rc.borrow_mut() = false;
@@ -4444,7 +4447,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                     });
                                 } else {
-                                    request_pdf_page_render(
+                                    req_pdf_render(
                                         target_id,
                                         next_pg,
                                         pdf_aid,
@@ -4468,7 +4471,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some(ref aid) = asset_id {
                                 renderer::set_wb_asset_load_state(aid, None);
                             }
-                            request_pdf_page_render(
+                            req_pdf_render(
                                 hit.id.clone(),
                                 *current_page,
                                 asset_id.clone(),
