@@ -1126,12 +1126,21 @@ pub fn render_eraser_overlay(
 
     if eraser_trail.len() >= 2 {
         ctx.save();
-        let snap_x = (page.camera.x * dpr).round() / dpr;
-        let snap_y = (page.camera.y * dpr).round() / dpr;
-        let _ = ctx.translate(snap_x, snap_y);
-        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-        draw_eraser_trail(&ctx, eraser_trail, now_ms, page.camera.zoom, is_dark);
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let _ = ctx.translate(snap_x, snap_y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+    if let ElementKind::Freehand { points, pressures } = &active_el.kind {
+        ctx.save();
+        ctx.set_global_alpha((active_el.style.opacity as f64 / 100.0).clamp(0.05, 1.0));
+        apply_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
+        let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
+        draw_smooth_freehand_live(&ctx, active_el, points, pressures, stroke_col);
         ctx.restore();
+    } else {
+        draw_element(&ctx, active_el, is_dark, None, None, None, false);
+    }
+    ctx.restore();
     }
 
     if let Some(cur) = brush_cursor {
@@ -1219,8 +1228,8 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         ctx.set_line_width(1.3);
         ctx.stroke();
     } else {
-        // Single clean filled circular dot matching selected stroke color & proportional to brush width * zoom
-        let rad = cur.radius_px.clamp(2.0, 64.0);
+        // High-contrast circular dot cursor for mouse & stylus matching stroke color and size
+        let rad = cur.radius_px.clamp(2.5, 64.0);
         let fill_col = if cur.color == "transparent" {
             if is_dark {
                 "#e2e8f0".to_string()
@@ -1230,17 +1239,50 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         } else {
             resolve_theme_stroke(cur.color, is_dark)
         };
-        ctx.begin_path();
-        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
-        ctx.set_fill_style_str(&fill_col);
-        ctx.fill();
-        ctx.set_stroke_style_str(if is_dark {
-            "rgba(255, 255, 255, 0.35)"
+        let halo_col = if is_dark {
+            "rgba(0, 0, 0, 0.65)"
         } else {
-            "rgba(0, 0, 0, 0.25)"
-        });
-        ctx.set_line_width(1.0);
+            "rgba(255, 255, 255, 0.92)"
+        };
+
+        // Outer contrast halo so dot cursor remains legible over PDFs, images, and dark/light boards
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad + 1.0, 0.0, std::f64::consts::TAU);
+        ctx.set_stroke_style_str(halo_col);
+        ctx.set_line_width(2.0);
         ctx.stroke();
+
+        if rad <= 5.5 && !cur.is_stylus {
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+        } else if rad <= 4.0 {
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+        } else {
+            // Larger brush or stylus hover: translucent size ring + crisp center pinpoint dot
+            ctx.save();
+            ctx.set_global_alpha(0.22);
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+            ctx.restore();
+
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+            ctx.set_stroke_style_str(&fill_col);
+            ctx.set_line_width(1.35);
+            ctx.stroke();
+
+            ctx.begin_path();
+            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.8, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(&fill_col);
+            ctx.fill();
+        }
     }
     ctx.restore();
 }
@@ -2418,10 +2460,10 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         return clean;
     }
 
-    // 3-pass geometry-preserving interior Laplacian smoothing eliminates Android
-    // touch/stylus micro-jitter while keeping endpoints anchored and curves crisp.
+    // 2-pass geometry-preserving interior Laplacian smoothing eliminates touch/stylus
+    // micro-jitter while keeping tight handwriting crisp and minimizing live-stroke latency.
     let mut cur_pts = clean;
-    for _pass in 0..3 {
+    for _pass in 0..2 {
         let mut next_pts = Vec::with_capacity(m);
         next_pts.push(cur_pts[0]);
         for i in 1..m - 1 {
@@ -2822,6 +2864,55 @@ fn draw_ribbon_path(
 
     ctx.set_fill_style_str(stroke_color);
     ctx.fill();
+}
+
+fn draw_smooth_freehand_live(
+    ctx: &CanvasRenderingContext2d,
+    el: &WhiteboardElement,
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    stroke_color: &str,
+) {
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    let base_w = el.style.stroke_width.max(1.0);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+    if n == 1 {
+        ctx.begin_path();
+        let _ = ctx.arc(
+            el.x + points[0][0],
+            el.y + points[0][1],
+            base_w * 0.5,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.set_fill_style_str(stroke_color);
+        ctx.fill();
+        return;
+    }
+    let smooth = smooth_freehand_points(points, pressures);
+    if !el.style.simulate_pressure
+        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || smooth.len() < 3
+        || !has_pressure_variation(pressures)
+    {
+        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
+        return;
+    }
+    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon_local(&smooth, base_w);
+    draw_ribbon_path(
+        ctx,
+        el.x,
+        el.y,
+        &left_pts,
+        &right_pts,
+        start_cap,
+        end_cap,
+        stroke_color,
+    );
 }
 
 fn draw_smooth_freehand(

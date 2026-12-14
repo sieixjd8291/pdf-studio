@@ -2089,9 +2089,26 @@ where
     } else {
         sweep_pts.to_vec()
     };
+    let mut ls_min_x = f64::INFINITY;
+    let mut ls_min_y = f64::INFINITY;
+    let mut ls_max_x = f64::NEG_INFINITY;
+    let mut ls_max_y = f64::NEG_INFINITY;
+    for &(lx, ly) in &local_sweep {
+        ls_min_x = ls_min_x.min(lx);
+        ls_min_y = ls_min_y.min(ly);
+        ls_max_x = ls_max_x.max(lx);
+        ls_max_y = ls_max_y.max(ly);
+    }
+    let lx1 = ls_min_x - radius;
+    let ly1 = ls_min_y - radius;
+    let lx2 = ls_max_x + radius;
+    let ly2 = ls_max_y + radius;
     let r_sq = radius * radius;
 
     let hit_point = |wx: f64, wy: f64| -> bool {
+        if wx < lx1 || wx > lx2 || wy < ly1 || wy > ly2 {
+            return false;
+        }
         if local_sweep.len() == 1 {
             let (cx, cy) = local_sweep[0];
             (wx - cx).powi(2) + (wy - cy).powi(2) <= r_sq
@@ -2117,12 +2134,18 @@ where
             let prev = points[i - 1];
             let px = el.x + prev[0];
             let py = el.y + prev[1];
-            let mx = (px + wx) * 0.5;
-            let my = (py + wy) * 0.5;
-            hit = hit_point(mx, my)
-                || local_sweep
-                    .iter()
-                    .any(|&(cx, cy)| dist_to_segment(cx, cy, px, py, wx, wy) <= radius);
+            let seg_min_x = px.min(wx);
+            let seg_max_x = px.max(wx);
+            let seg_min_y = py.min(wy);
+            let seg_max_y = py.max(wy);
+            if seg_max_x >= lx1 && seg_min_x <= lx2 && seg_max_y >= ly1 && seg_min_y <= ly2 {
+                let mx = (px + wx) * 0.5;
+                let my = (py + wy) * 0.5;
+                hit = hit_point(mx, my)
+                    || local_sweep
+                        .iter()
+                        .any(|&(cx, cy)| dist_to_segment(cx, cy, px, py, wx, wy) <= radius);
+            }
         }
         if hit {
             erased_any = true;
@@ -2162,6 +2185,7 @@ where
         if idx > 0 {
             piece.id = next_id();
         }
+        piece.updated_at = el.updated_at.wrapping_add(1);
         piece.x = min_x;
         piece.y = min_y;
         piece.width = (max_x - min_x).max(2.0);

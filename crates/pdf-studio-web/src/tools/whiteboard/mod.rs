@@ -1039,6 +1039,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let pressure_manual_uniform = StoredValue::new_local(false);
     let last_erase_world: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
+    let cached_canvas_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_scale)
     let minimap_drag = StoredValue::new_local(Option::<(f64, f64, f64, f64, f64)>::None);
@@ -1905,6 +1906,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let active_fh_rc = active_freehand.clone();
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
+        let rect_rc = cached_canvas_rect.clone();
         move || {
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
                 return;
@@ -1913,9 +1915,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
-            let rect = main_canvas.get_bounding_client_rect();
-            let css_w = rect.width().max(1.0);
-            let css_h = rect.height().max(1.0);
+            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
+                (cw.max(1.0), ch.max(1.0))
+            } else {
+                let rect = main_canvas.get_bounding_client_rect();
+                (rect.width().max(1.0), rect.height().max(1.0))
+            };
             let dpr = canvas_dpr();
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let def_style = default_style.try_get_untracked().unwrap_or_default();
@@ -2070,6 +2075,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let fade_raf_rc = eraser_fade_raf.clone();
         let hover_rc = hover_cursor.clone();
         let active_fh_rc = active_freehand.clone();
+        let rect_rc = cached_canvas_rect.clone();
         let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let slot_clone = slot.clone();
         let f: Rc<dyn Fn()> = Rc::new(move || {
@@ -2082,9 +2088,13 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let rect = main_canvas.get_bounding_client_rect();
-            let css_w = rect.width().max(1.0);
-            let css_h = rect.height().max(1.0);
+            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
+            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
+                (cw.max(1.0), ch.max(1.0))
+            } else {
+                let rect = main_canvas.get_bounding_client_rect();
+                (rect.width().max(1.0), rect.height().max(1.0))
+            };
             let dpr = canvas_dpr();
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let now = now_ms() as f64;
@@ -2114,6 +2124,11 @@ pub fn WhiteboardView() -> impl IntoView {
             } else {
                 None
             };
+            let overlay_cursor = if cursor_canvas_opt.is_some() {
+                None
+            } else {
+                brush_cursor
+            };
             let _ = notebook.try_with_untracked(|nb| {
                 if let Some(page) = nb.active_page() {
                     render_eraser_overlay(
@@ -2124,11 +2139,14 @@ pub fn WhiteboardView() -> impl IntoView {
                         dpr,
                         &trail_snap,
                         now,
-                        brush_cursor,
+                        overlay_cursor,
                         dark,
                     );
                 }
             });
+            if let Some(ref cursor_canvas) = cursor_canvas_opt {
+                render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
+            }
             if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
                 *fade_raf_rc.borrow_mut() = true;
                 let flag = fade_raf_rc.clone();
@@ -3862,10 +3880,14 @@ pub fn WhiteboardView() -> impl IntoView {
         let laser_rc = laser_trail.clone();
         let laser_sid_rc = laser_stroke_id.clone();
         let eraser_rc = eraser_trail.clone();
+        let eraser_sid_rc = eraser_stroke_id.clone();
         let last_erase_rc = last_erase_world.clone();
+        let hover_rc = hover_cursor.clone();
+        let rect_rc = cached_canvas_rect.clone();
         let suppress_ctx_rc = suppress_next_context_menu.clone();
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
+        let draw_eraser_now = draw_eraser_overlay_now.clone();
         let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
@@ -3889,10 +3911,19 @@ pub fn WhiteboardView() -> impl IntoView {
             };
             let _ = canvas.set_pointer_capture(ev.pointer_id());
             let rect = canvas.get_bounding_client_rect();
+            *rect_rc.borrow_mut() = Some((
+                rect.left(),
+                rect.top(),
+                rect.width().max(1.0),
+                rect.height().max(1.0),
+            ));
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
             let sx = ev_cx - rect.left();
             let sy = ev_cy - rect.top();
             let ptype = ev.pointer_type();
+            if ptype != "touch" {
+                *hover_rc.borrow_mut() = Some((sx, sy, ptype == "pen"));
+            }
             let ts = now_ms();
 
             {
@@ -4306,74 +4337,81 @@ pub fn WhiteboardView() -> impl IntoView {
             }
 
             if tool == WhiteboardTool::Eraser {
+                let sid = {
+                    let mut s = eraser_sid_rc.borrow_mut();
+                    *s = s.wrapping_add(1);
+                    *s
+                };
                 eraser_rc.borrow_mut().push(TrailPoint {
                     x: raw_wx,
                     y: raw_wy,
                     t: ts as f64,
-                    stroke_id: 0,
+                    stroke_id: sid,
                 });
                 *last_erase_rc.borrow_mut() = Some((raw_wx, raw_wy));
                 let emode = eraser_mode.try_get_untracked().unwrap_or_default();
                 let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
                 let mut pushed_history = false;
                 let mut did_erase = false;
-                // Check if pointerdown hits an erasable annotation before pushing history
-                let will_hit = notebook
-                    .try_with_untracked(|nb_cur| {
-                        nb_cur.active_page().is_some_and(|p| match emode {
-                            EraserMode::Stroke => hit_test_erasable_page(p, raw_wx, raw_wy).is_some(),
+                let mut stroke_hit_id: Option<String> = None;
+                let mut point_replacements: Vec<(usize, Vec<WhiteboardElement>)> = Vec::new();
+                let _ = notebook.try_with_untracked(|nb_cur| {
+                    if let Some(p) = nb_cur.active_page() {
+                        match emode {
+                            EraserMode::Stroke => {
+                                stroke_hit_id = hit_test_erasable_page(p, raw_wx, raw_wy)
+                                    .map(|e| e.id.clone());
+                            }
                             EraserMode::Point => {
                                 let r = eradius / p.camera.zoom.max(0.25);
-                                p.elements.iter().any(|el| {
-                                    !el.locked
-                                        && !is_eraser_protected(el)
-                                        && erase_freehand_points(
+                                for (idx, el) in p.elements.iter().enumerate() {
+                                    if !el.locked && !is_eraser_protected(el) {
+                                        if let Some(pieces) = erase_freehand_points(
                                             el,
                                             raw_wx,
                                             raw_wy,
                                             r,
-                                            &mut || String::new(),
-                                        )
-                                        .is_some()
-                                })
+                                            &mut || next_uid("fh"),
+                                        ) {
+                                            point_replacements.push((idx, pieces));
+                                        }
+                                    }
+                                }
                             }
-                        })
-                    })
-                    .unwrap_or(false);
+                        }
+                    }
+                });
+                let will_hit = stroke_hit_id.is_some() || !point_replacements.is_empty();
                 if will_hit {
                     push();
                     pushed_history = true;
-                    let _ = notebook.try_update(|nb_mut| {
+                    notebook.update_untracked(|nb_mut| {
                         if let Some(p) = nb_mut.active_page_mut() {
                             match emode {
                                 EraserMode::Stroke => {
-                                    if let Some(hid) = hit_test_erasable_page(p, raw_wx, raw_wy)
-                                        .map(|e| e.id.clone())
-                                    {
+                                    if let Some(hid) = stroke_hit_id.take() {
                                         p.elements.retain(|e| e.id != hid);
                                         did_erase = true;
                                     }
                                 }
                                 EraserMode::Point => {
-                                    let r = eradius / p.camera.zoom.max(0.25);
-                                    let mut next_els = Vec::with_capacity(p.elements.len());
-                                    for el in p.elements.drain(..) {
-                                        if !el.locked && !is_eraser_protected(&el) {
-                                            if let Some(pieces) = erase_freehand_points(
-                                                &el,
-                                                raw_wx,
-                                                raw_wy,
-                                                r,
-                                                &mut || next_uid("fh"),
-                                            ) {
+                                    if !point_replacements.is_empty() {
+                                        let mut next_els = Vec::with_capacity(
+                                            p.elements.len() + point_replacements.len(),
+                                        );
+                                        let mut rep_iter =
+                                            point_replacements.drain(..).peekable();
+                                        for (idx, el) in p.elements.drain(..).enumerate() {
+                                            if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
+                                                let (_, pieces) = rep_iter.next().unwrap();
                                                 next_els.extend(pieces);
-                                                did_erase = true;
-                                                continue;
+                                            } else {
+                                                next_els.push(el);
                                             }
                                         }
-                                        next_els.push(el);
+                                        p.elements = next_els;
+                                        did_erase = true;
                                     }
-                                    p.elements = next_els;
                                 }
                             }
                         }
@@ -4383,7 +4421,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 *drag_rc.borrow_mut() = DragAction::Erase { pushed_history };
-                redraw();
+                draw_eraser_now();
+                if did_erase {
+                    redraw();
+                }
                 return;
             }
 
@@ -4911,6 +4952,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let eraser_sid_rc = eraser_stroke_id.clone();
         let last_erase_rc = last_erase_world.clone();
         let hover_rc = hover_cursor.clone();
+        let rect_rc = cached_canvas_rect.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
@@ -4920,20 +4962,36 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let rect = canvas.get_bounding_client_rect();
+            let is_idle = matches!(&*drag_rc.borrow(), DragAction::None);
+            let (rect_left, rect_top, rect_w, rect_h) = if !is_idle {
+                if let Some(cached) = *rect_rc.borrow() {
+                    cached
+                } else {
+                    let r = canvas.get_bounding_client_rect();
+                    let val = (r.left(), r.top(), r.width().max(1.0), r.height().max(1.0));
+                    *rect_rc.borrow_mut() = Some(val);
+                    val
+                }
+            } else {
+                let r = canvas.get_bounding_client_rect();
+                let val = (r.left(), r.top(), r.width().max(1.0), r.height().max(1.0));
+                *rect_rc.borrow_mut() = Some(val);
+                val
+            };
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
-            let sx = ev_cx - rect.left();
-            let sy = ev_cy - rect.top();
+            let sx = ev_cx - rect_left;
+            let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
 
             // Track live hover cursor (mouse & stylus proximity hover) for circular brush/eraser/laser indicator
             let is_stylus = ptype == "pen";
             if ptype != "touch" {
                 *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
-                if matches!(
-                    active_tool.try_get_untracked().unwrap_or_default(),
-                    WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
-                ) && matches!(&*drag_rc.borrow(), DragAction::None)
+                if is_idle
+                    && matches!(
+                        active_tool.try_get_untracked().unwrap_or_default(),
+                        WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                    )
                 {
                     draw_hover_now();
                 }
@@ -5124,8 +5182,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let new_cx = orig_cx + dx;
                     let new_cy = orig_cy + dy;
                     let mut fast_blitted = false;
-                    let css_w = rect.width().max(1.0);
-                    let css_h = rect.height().max(1.0);
+                    let css_w = rect_w;
+                    let css_h = rect_h;
                     let dpr = canvas_dpr();
                     let dark = is_dark.try_get_untracked().unwrap_or(false);
                     notebook.update_untracked(|nb| {
@@ -5154,7 +5212,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Freehand { .. } => {
-                    let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                    let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
                     let cam_opt = notebook
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
                         .flatten();
@@ -5177,11 +5235,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                             let is_pen = active.is_pen;
                             let (min_screen_px, streamline_alpha) = if is_pen {
-                                (1.1_f64, 0.78_f64)
+                                (1.25_f64, 0.72_f64)
                             } else if is_touch {
-                                (1.6_f64, 0.68_f64)
+                                (1.8_f64, 0.64_f64)
                             } else {
-                                (1.1_f64, 0.82_f64)
+                                (1.25_f64, 0.75_f64)
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -5302,6 +5360,29 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         if changed {
                             draw_active_now();
+                        } else if ptype != "touch" {
+                            if let Some(cursor_canvas) = cursor_canvas_ref.get_untracked() {
+                                let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                let def_style = default_style.try_get_untracked().unwrap_or_default();
+                                let cur = BrushCursorOverlay {
+                                    screen_x: sx,
+                                    screen_y: sy,
+                                    radius_px: (def_style.stroke_width * 0.5 * cam.zoom)
+                                        .clamp(2.5, 64.0),
+                                    color: &def_style.stroke_color,
+                                    is_eraser: false,
+                                    is_laser: false,
+                                    is_stylus,
+                                };
+                                render_cursor_to_overlay(
+                                    &cursor_canvas,
+                                    rect_w,
+                                    rect_h,
+                                    canvas_dpr(),
+                                    Some(cur),
+                                    dark,
+                                );
+                            }
                         }
                     }
                 }
@@ -5782,7 +5863,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 DragAction::Laser => {
                     let _ = notebook.try_with_untracked(|nb| {
                         if let Some(p) = nb.active_page() {
-                            let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                            let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
                             let t_now = now_ms() as f64;
                             let sid = *laser_sid_rc.borrow();
                             let mut tr = laser_rc.borrow_mut();
@@ -5803,7 +5884,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 DragAction::Erase { pushed_history } => {
                     let emode = eraser_mode.try_get_untracked().unwrap_or_default();
                     let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
-                    let samples = extract_coalesced_samples(&ev, rect.left(), rect.top());
+                    let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
                     let t_now = now_ms() as f64;
                     let cam_opt = notebook
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
@@ -5863,123 +5944,92 @@ pub fn WhiteboardView() -> impl IntoView {
                     let pad = (eradius.max(14.0) / z.max(0.25)) + 16.0;
                     let vis_x1 = -cam.x / z - pad;
                     let vis_y1 = -cam.y / z - pad;
-                    let vis_x2 = (rect.width().max(1.0) - cam.x) / z + pad;
-                    let vis_y2 = (rect.height().max(1.0) - cam.y) / z + pad;
+                    let vis_x2 = (rect_w - cam.x) / z + pad;
+                    let vis_y2 = (rect_h - cam.y) / z + pad;
                     let qx1 = (sw_x1 - pad).max(vis_x1);
                     let qy1 = (sw_y1 - pad).max(vis_y1);
                     let qx2 = (sw_x2 + pad).min(vis_x2);
                     let qy2 = (sw_y2 + pad).min(vis_y2);
 
-                    let will_hit = if pushed_history {
-                        true
-                    } else {
-                        notebook
-                            .try_with_untracked(|nb_cur| {
-                                nb_cur.active_page().is_some_and(|p| match emode {
-                                    EraserMode::Stroke => sweep
-                                        .iter()
-                                        .any(|&(rx, ry)| hit_test_erasable_page(p, rx, ry).is_some()),
-                                    EraserMode::Point => {
-                                        let r = eradius / p.camera.zoom.max(0.25);
-                                        p.elements.iter().any(|el| {
-                                            if el.locked || is_eraser_protected(el) {
-                                                return false;
-                                            }
-                                            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
-                                                el.bounds()
-                                            } else {
-                                                rotated_aabb(el)
-                                            };
-                                            if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
-                                                return false;
-                                            }
-                                            erase_freehand_along_sweep(
-                                                el,
-                                                &sweep,
-                                                r,
-                                                &mut || String::new(),
-                                            )
-                                            .is_some()
-                                        })
-                                    }
-                                })
-                            })
-                            .unwrap_or(false)
-                    };
-
-                    if will_hit && !pushed_history {
-                        push();
-                        if let DragAction::Erase {
-                            pushed_history: ref mut ph,
-                        } = *drag_rc.borrow_mut()
-                        {
-                            *ph = true;
-                        }
-                    }
-
-                    let mut any_changed = false;
-                    if will_hit {
-                        notebook.update_untracked(|nb| {
-                            if let Some(p) = nb.active_page_mut() {
-                                match emode {
-                                    EraserMode::Stroke => {
-                                        for &(raw_wx, raw_wy) in &sweep {
-                                            if let Some(hid) =
-                                                hit_test_erasable_page(p, raw_wx, raw_wy)
-                                                    .map(|e| e.id.clone())
-                                            {
-                                                p.elements.retain(|e| e.id != hid);
-                                                any_changed = true;
-                                            }
+                    // Single-pass erase computation: compute hits/splits once so point-erase never
+                    // runs erase_freehand_along_sweep twice per pointermove.
+                    let mut stroke_hit_ids: HashSet<String> = HashSet::new();
+                    let mut point_replacements: Vec<(usize, Vec<WhiteboardElement>)> = Vec::new();
+                    let _ = notebook.try_with_untracked(|nb_cur| {
+                        if let Some(p) = nb_cur.active_page() {
+                            match emode {
+                                EraserMode::Stroke => {
+                                    for &(raw_wx, raw_wy) in &sweep {
+                                        if let Some(el) = hit_test_erasable_page(p, raw_wx, raw_wy) {
+                                            stroke_hit_ids.insert(el.id.clone());
                                         }
                                     }
-                                    EraserMode::Point => {
-                                        let r = eradius / p.camera.zoom.max(0.25);
-                                        let mut replacements: Vec<(usize, Vec<WhiteboardElement>)> =
-                                            Vec::new();
-                                        for (idx, el) in p.elements.iter().enumerate() {
-                                            if el.locked || is_eraser_protected(el) {
-                                                continue;
-                                            }
-                                            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
-                                                el.bounds()
-                                            } else {
-                                                rotated_aabb(el)
-                                            };
-                                            if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
-                                                continue;
-                                            }
-                                            if let Some(pieces) = erase_freehand_along_sweep(
-                                                el,
-                                                &sweep,
-                                                r,
-                                                &mut || next_uid("fh"),
-                                            ) {
-                                                any_changed = true;
-                                                replacements.push((idx, pieces));
-                                            }
+                                }
+                                EraserMode::Point => {
+                                    let r = eradius / p.camera.zoom.max(0.25);
+                                    for (idx, el) in p.elements.iter().enumerate() {
+                                        if el.locked || is_eraser_protected(el) {
+                                            continue;
                                         }
-                                        if any_changed {
-                                            let mut next_els =
-                                                Vec::with_capacity(p.elements.len() + replacements.len());
-                                            let mut rep_iter = replacements.into_iter().peekable();
-                                            for (idx, el) in p.elements.drain(..).enumerate() {
-                                                if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
-                                                    let (_, pieces) = rep_iter.next().unwrap();
-                                                    next_els.extend(pieces);
-                                                } else {
-                                                    next_els.push(el);
-                                                }
-                                            }
-                                            p.elements = next_els;
+                                        let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                                            el.bounds()
+                                        } else {
+                                            rotated_aabb(el)
+                                        };
+                                        if ex2 < qx1 || ex1 > qx2 || ey2 < qy1 || ey1 > qy2 {
+                                            continue;
+                                        }
+                                        if let Some(pieces) = erase_freehand_along_sweep(
+                                            el,
+                                            &sweep,
+                                            r,
+                                            &mut || next_uid("fh"),
+                                        ) {
+                                            point_replacements.push((idx, pieces));
                                         }
                                     }
                                 }
                             }
-                        });
-                        if any_changed {
-                            scene_cache_sig.set_value(None);
                         }
+                    });
+
+                    let any_changed = !stroke_hit_ids.is_empty() || !point_replacements.is_empty();
+                    if any_changed {
+                        if !pushed_history {
+                            push();
+                            if let DragAction::Erase {
+                                pushed_history: ref mut ph,
+                            } = *drag_rc.borrow_mut()
+                            {
+                                *ph = true;
+                            }
+                        }
+                        notebook.update_untracked(|nb| {
+                            if let Some(p) = nb.active_page_mut() {
+                                match emode {
+                                    EraserMode::Stroke => {
+                                        p.elements.retain(|e| !stroke_hit_ids.contains(&e.id));
+                                    }
+                                    EraserMode::Point => {
+                                        let mut next_els = Vec::with_capacity(
+                                            p.elements.len() + point_replacements.len(),
+                                        );
+                                        let mut rep_iter =
+                                            point_replacements.drain(..).peekable();
+                                        for (idx, el) in p.elements.drain(..).enumerate() {
+                                            if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
+                                                let (_, pieces) = rep_iter.next().unwrap();
+                                                next_els.extend(pieces);
+                                            } else {
+                                                next_els.push(el);
+                                            }
+                                        }
+                                        p.elements = next_els;
+                                    }
+                                }
+                            }
+                        });
+                        scene_cache_sig.set_value(None);
                     }
                     // Render eraser trail + cursor on lightweight overlay at native refresh rate;
                     // only rebuild the main scene when elements were actually erased.
