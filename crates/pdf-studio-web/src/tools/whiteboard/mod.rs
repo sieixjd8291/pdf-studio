@@ -1546,7 +1546,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     p.camera = cam.clone();
                                                 }
                                             }
-                                            if merged_nb.pages.iter().any(|p| p.id == local_active) {
+                                            if local_active
+                                                .as_deref()
+                                                .is_some_and(|id| merged_nb.pages.iter().any(|p| p.id == id))
+                                            {
                                                 merged_nb.active_page_id = local_active;
                                             }
                                             *local = merged_nb.clone();
@@ -1814,7 +1817,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 p.camera = cam.clone();
                                             }
                                         }
-                                        if merged.pages.iter().any(|p| p.id == local.active_page_id) {
+                                        if local
+                                            .active_page_id
+                                            .as_deref()
+                                            .is_some_and(|id| merged.pages.iter().any(|p| p.id == id))
+                                        {
                                             merged.active_page_id = local.active_page_id.clone();
                                         }
                                     }
@@ -3861,6 +3868,39 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if let Some(nb) = updated_nb {
                                     persist_kb(&nb);
                                 }
+                            } else if matches!(lower.as_str(), "arrowup" | "arrowdown") {
+                                let step_y = if lower == "arrowdown" { -80.0 } else { 80.0 };
+                                let mut scrolled = false;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(page) = nb.active_page_mut() {
+                                        if page.is_notebook_mode() {
+                                            let total_h = page.notebook_total_height() * page.camera.zoom;
+                                            let min_y = -(total_h - 240.0).max(0.0);
+                                            page.camera.y = (page.camera.y + step_y).clamp(min_y, 64.0);
+                                            scrolled = true;
+                                        }
+                                    }
+                                });
+                                if scrolled {
+                                    ev.prevent_default();
+                                }
+                            }
+                        }
+                        "pagedown" | "pageup" => {
+                            let step_y = if lower == "pagedown" { -480.0 } else { 480.0 };
+                            let mut scrolled = false;
+                            let _ = notebook.try_update(|nb| {
+                                if let Some(page) = nb.active_page_mut() {
+                                    if page.is_notebook_mode() {
+                                        let total_h = page.notebook_total_height() * page.camera.zoom;
+                                        let min_y = -(total_h - 240.0).max(0.0);
+                                        page.camera.y = (page.camera.y + step_y).clamp(min_y, 64.0);
+                                        scrolled = true;
+                                    }
+                                }
+                            });
+                            if scrolled {
+                                ev.prevent_default();
                             }
                         }
                         _ => {}
@@ -6918,11 +6958,17 @@ pub fn WhiteboardView() -> impl IntoView {
             let sy = ev.client_y() as f64 - rect.top();
             let dx = ev.delta_x();
             let dy = ev.delta_y();
-            let zoom_gesture = ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01;
+            let vh = rect.height().max(1.0);
 
             let mut live_z_opt = None;
             notebook.update_untracked(|nb| {
                 if let Some(page) = nb.active_page_mut() {
+                    let is_nb = page.is_notebook_mode();
+                    let zoom_gesture = if is_nb {
+                        ev.ctrl_key() || ev.meta_key()
+                    } else {
+                        ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01
+                    };
                     if zoom_gesture {
                         let step = (-dy * 0.0022).clamp(-0.22, 0.22);
                         let factor = step.exp();
@@ -6936,6 +6982,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         page.camera.x -= dx;
                         page.camera.y -= dy;
+                        if is_nb {
+                            let total_h = page.notebook_total_height() * page.camera.zoom;
+                            let min_y = -(total_h - vh * 0.35).max(0.0);
+                            page.camera.y = page.camera.y.clamp(min_y, 64.0);
+                        }
                     }
                 }
             });
@@ -11736,8 +11787,85 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 })}
 
-                // Bottom-Left Compact Zoom Bar (with Zoom Menu) & Undo/Redo Controls
+                // Bottom-Left Compact Zoom Bar (with Zoom Menu) & Notebook Mode Sheet Controls
                 <div class="wb-bottom-left">
+                    {move || {
+                        let nb_info = notebook.with(|nb| {
+                            nb.active_page().and_then(|p| {
+                                p.is_notebook_mode().then_some(p.sheet_count.max(1))
+                            })
+                        });
+                        nb_info.map(|sheets| {
+                            let persist_add = Arc::clone(&persist_notebook);
+                            view! {
+                                <div class="wb-pill-group">
+                                    <span
+                                        class="wb-ctrl-btn"
+                                        style="pointer-events: none; font-size: 11px; padding: 0 8px; width: auto;"
+                                        title="Notebook Mode (paged vertical document)"
+                                    >
+                                        {format!("{sheets} {}", if sheets == 1 { "Sheet" } else { "Sheets" })}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        class="wb-ctrl-btn"
+                                        style="width: auto; padding: 0 8px; gap: 4px; font-size: 11px;"
+                                        title="Add new page sheet below"
+                                        aria-label="Add new notebook sheet"
+                                        on:click=move |_| {
+                                            let ts = now_ms();
+                                            let mut saved = None;
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    p.sheet_count = p.sheet_count.max(1).saturating_add(1);
+                                                    let new_idx = (p.sheet_count - 1) as f64;
+                                                    let sheet_step = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT
+                                                        + pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+                                                    p.camera.y = -(new_idx * sheet_step * p.camera.zoom) + 28.0;
+                                                    p.updated_at = ts;
+                                                    nb.updated_at = ts;
+                                                    saved = Some(nb.clone());
+                                                }
+                                            });
+                                            if let Some(nb) = saved {
+                                                persist_add(&nb);
+                                            }
+                                            scene_cache_sig.set_value(None);
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        }
+                                    >
+                                        <Icon kind=IconKind::Plus size=12 />
+                                        <span>"Page"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-ctrl-btn"
+                                        style="width: auto; padding: 0 8px; font-size: 11px;"
+                                        title="Fit page width to screen"
+                                        aria-label="Fit notebook width"
+                                        on:click=move |_| {
+                                            let vw = canvas_ref
+                                                .get_untracked()
+                                                .map(|c| c.get_bounding_client_rect().width())
+                                                .unwrap_or(1024.0)
+                                                .max(320.0);
+                                            let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+                                            let new_z = ((vw - 48.0) / sheet_w).clamp(0.25, 2.0);
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    p.camera.zoom = new_z;
+                                                    p.camera.x = (vw - sheet_w * new_z) * 0.5;
+                                                }
+                                            });
+                                            let _ = live_zoom_pct.try_set((new_z * 100.0).round() as i32);
+                                            scene_cache_sig.set_value(None);
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        }
+                                    >"Fit"</button>
+                                </div>
+                            }
+                        })
+                    }}
                     <div class="wb-pill-group" style="position: relative;">
                         <button
                             type="button"

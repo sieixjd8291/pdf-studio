@@ -544,12 +544,17 @@ pub fn render_page_to_canvas(
         (_, true) => "#000000",
         (_, false) => "#ffffff",
     };
-    ctx.set_fill_style_str(bg);
-    ctx.fill_rect(0.0, 0.0, css_w, css_h);
-
-    // Optional infinite grid
-    if page.grid_enabled {
-        draw_grid(&ctx, page, css_w, css_h, overlay.is_dark);
+    if page.is_notebook_mode() {
+        let desk_bg = if overlay.is_dark { "#0d1016" } else { "#e8edf3" };
+        ctx.set_fill_style_str(desk_bg);
+        ctx.fill_rect(0.0, 0.0, css_w, css_h);
+    } else {
+        ctx.set_fill_style_str(bg);
+        ctx.fill_rect(0.0, 0.0, css_w, css_h);
+        // Optional infinite grid
+        if page.grid_enabled {
+            draw_grid(&ctx, page, css_w, css_h, overlay.is_dark);
+        }
     }
 
     // Apply device-pixel-snapped camera world transform to eliminate pan shimmer/jitter
@@ -558,6 +563,72 @@ pub fn render_page_to_canvas(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+
+    if page.is_notebook_mode() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+        let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+        let count = page.sheet_count.max(1);
+        let border_col = if overlay.is_dark { "#2a3140" } else { "#cbd5e1" };
+        let grid_col = if overlay.is_dark {
+            "rgba(255,255,255,0.08)"
+        } else {
+            "rgba(15,23,42,0.08)"
+        };
+        let num_col = if overlay.is_dark {
+            "rgba(148,163,184,0.65)"
+        } else {
+            "rgba(100,116,139,0.75)"
+        };
+        let step = page.grid_size.max(8.0);
+        for idx in 0..count {
+            let sy = idx as f64 * (sheet_h + sheet_gap);
+            ctx.save();
+            ctx.set_shadow_color(if overlay.is_dark {
+                "rgba(0,0,0,0.45)"
+            } else {
+                "rgba(15,23,42,0.12)"
+            });
+            ctx.set_shadow_blur(14.0);
+            ctx.set_shadow_offset_y(3.0);
+            ctx.set_fill_style_str(bg);
+            ctx.fill_rect(0.0, sy, sheet_w, sheet_h);
+            ctx.restore();
+
+            ctx.set_stroke_style_str(border_col);
+            ctx.set_line_width(1.0 / page.camera.zoom.max(0.25));
+            ctx.stroke_rect(0.0, sy, sheet_w, sheet_h);
+
+            if page.grid_enabled {
+                ctx.save();
+                ctx.set_stroke_style_str(grid_col);
+                ctx.set_line_width(0.8 / page.camera.zoom.max(0.25));
+                ctx.begin_path();
+                let mut gx = step;
+                while gx < sheet_w {
+                    ctx.move_to(gx, sy);
+                    ctx.line_to(gx, sy + sheet_h);
+                    gx += step;
+                }
+                let mut gy = step;
+                while gy < sheet_h {
+                    ctx.move_to(0.0, sy + gy);
+                    ctx.line_to(sheet_w, sy + gy);
+                    gy += step;
+                }
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            ctx.save();
+            ctx.set_fill_style_str(num_col);
+            ctx.set_font("500 11px Inter, system-ui, sans-serif");
+            ctx.set_text_align("right");
+            ctx.set_text_baseline("bottom");
+            let _ = ctx.fill_text(&format!("Page {}", idx + 1), sheet_w - 18.0, sy + sheet_h - 12.0);
+            ctx.restore();
+        }
+    }
 
     // Viewport culling BEFORE sorting so thousands of offscreen elements stay 60fps
     let z = page.camera.zoom.max(0.05);
@@ -1042,7 +1113,16 @@ pub fn render_active_stroke_to_overlay(
     let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-    draw_element(&ctx, active_el, is_dark, None, None, None, false);
+    if let ElementKind::Freehand { points, pressures } = &active_el.kind {
+        ctx.save();
+        ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));
+        set_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
+        let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
+        draw_smooth_freehand_live(&ctx, active_el, points, pressures, stroke_col);
+        ctx.restore();
+    } else {
+        draw_element(&ctx, active_el, is_dark, None, None, None, false);
+    }
     ctx.restore();
 
     if let Some(cur) = brush_cursor {
@@ -1126,21 +1206,12 @@ pub fn render_eraser_overlay(
 
     if eraser_trail.len() >= 2 {
         ctx.save();
-    let snap_x = (page.camera.x * dpr).round() / dpr;
-    let snap_y = (page.camera.y * dpr).round() / dpr;
-    let _ = ctx.translate(snap_x, snap_y);
-    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-    if let ElementKind::Freehand { points, pressures } = &active_el.kind {
-        ctx.save();
-        ctx.set_global_alpha((active_el.style.opacity as f64 / 100.0).clamp(0.05, 1.0));
-        apply_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
-        let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
-        draw_smooth_freehand_live(&ctx, active_el, points, pressures, stroke_col);
+        let snap_x = (page.camera.x * dpr).round() / dpr;
+        let snap_y = (page.camera.y * dpr).round() / dpr;
+        let _ = ctx.translate(snap_x, snap_y);
+        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+        draw_eraser_trail(&ctx, eraser_trail, now_ms, page.camera.zoom, is_dark);
         ctx.restore();
-    } else {
-        draw_element(&ctx, active_el, is_dark, None, None, None, false);
-    }
-    ctx.restore();
     }
 
     if let Some(cur) = brush_cursor {
