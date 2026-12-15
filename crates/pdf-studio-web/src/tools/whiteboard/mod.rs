@@ -2110,11 +2110,11 @@ pub fn WhiteboardView() -> impl IntoView {
     }
 
     // Schedule dirty-redraw on requestAnimationFrame
-    let is_unmounted = Rc::new(std::cell::Cell::new(false));
+    let is_unmounted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let unmounted_clean = is_unmounted.clone();
+        let unmounted_clean = Arc::clone(&is_unmounted);
         on_cleanup(move || {
-            unmounted_clean.set(true);
+            unmounted_clean.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(win) = web_sys::window() {
                 if let Some(h) = wheel_sync_timer.get_value() {
                     win.clear_timeout_with_handle(h);
@@ -2135,9 +2135,9 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         let rect_rc = cached_canvas_rect.clone();
-        let unmounted_rc = is_unmounted.clone();
+        let unmounted_rc = Arc::clone(&is_unmounted);
         move || {
-            if unmounted_rc.get() || is_document_hidden() {
+            if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
             }
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
@@ -2219,21 +2219,21 @@ pub fn WhiteboardView() -> impl IntoView {
     let active_stroke_raf_pending = Rc::new(std::cell::Cell::new(false));
     let schedule_active_stroke_draw: Rc<dyn Fn()> = {
         let pending = active_stroke_raf_pending.clone();
-        let unmounted = is_unmounted.clone();
+        let unmounted = Arc::clone(&is_unmounted);
         let raf_cb: Rc<Closure<dyn FnMut()>> = {
             let pending_cb = pending.clone();
             let draw_cb = draw_active_stroke_now.clone();
-            let unmounted_cb = unmounted.clone();
+            let unmounted_cb = Arc::clone(&unmounted);
             Rc::new(Closure::new(move || {
                 pending_cb.set(false);
-                if unmounted_cb.get() || is_document_hidden() {
+                if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                     return;
                 }
                 draw_cb();
             }))
         };
         Rc::new(move || {
-            if unmounted.get() || pending.get() {
+            if unmounted.load(std::sync::atomic::Ordering::Relaxed) || pending.get() {
                 return;
             }
             pending.set(true);
@@ -2257,9 +2257,12 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         let rect_rc = cached_canvas_rect.clone();
-        let unmounted_rc = is_unmounted.clone();
+        let unmounted_rc = Arc::clone(&is_unmounted);
         move || {
-            if unmounted_rc.get() || is_document_hidden() || active_fh_rc.borrow().is_some() {
+            if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed)
+                || is_document_hidden()
+                || active_fh_rc.borrow().is_some()
+            {
                 return;
             }
             let Some(target_canvas) = cursor_canvas_ref
@@ -2338,21 +2341,21 @@ pub fn WhiteboardView() -> impl IntoView {
     let hover_raf_pending = Rc::new(std::cell::Cell::new(false));
     let schedule_hover_cursor_draw: Rc<dyn Fn()> = {
         let pending = hover_raf_pending.clone();
-        let unmounted = is_unmounted.clone();
+        let unmounted = Arc::clone(&is_unmounted);
         let raf_cb: Rc<Closure<dyn FnMut()>> = {
             let pending_cb = pending.clone();
             let draw_cb = draw_hover_cursor_now.clone();
-            let unmounted_cb = unmounted.clone();
+            let unmounted_cb = Arc::clone(&unmounted);
             Rc::new(Closure::new(move || {
                 pending_cb.set(false);
-                if unmounted_cb.get() || is_document_hidden() {
+                if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                     return;
                 }
                 draw_cb();
             }))
         };
         Rc::new(move || {
-            if unmounted.get() || pending.get() {
+            if unmounted.load(std::sync::atomic::Ordering::Relaxed) || pending.get() {
                 return;
             }
             pending.set(true);
@@ -2376,16 +2379,16 @@ pub fn WhiteboardView() -> impl IntoView {
         let hover_rc = hover_cursor.clone();
         let active_fh_rc = active_freehand.clone();
         let rect_rc = cached_canvas_rect.clone();
-        let unmounted_rc = is_unmounted.clone();
+        let unmounted_rc = Arc::clone(&is_unmounted);
         let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let slot_clone = slot.clone();
         let fade_cb: Rc<Closure<dyn FnMut()>> = {
             let flag = fade_raf_rc.clone();
             let next_slot = slot_clone.clone();
-            let unmounted_cb = unmounted_rc.clone();
+            let unmounted_cb = Arc::clone(&unmounted_rc);
             Rc::new(Closure::new(move || {
                 *flag.borrow_mut() = false;
-                if unmounted_cb.get() || is_document_hidden() {
+                if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                     return;
                 }
                 if let Some(func) = next_slot.borrow().as_ref().cloned() {
@@ -2394,7 +2397,10 @@ pub fn WhiteboardView() -> impl IntoView {
             }))
         };
         let f: Rc<dyn Fn()> = Rc::new(move || {
-            if unmounted_rc.get() || is_document_hidden() || active_fh_rc.borrow().is_some() {
+            if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed)
+                || is_document_hidden()
+                || active_fh_rc.borrow().is_some()
+            {
                 return;
             }
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
@@ -2486,11 +2492,11 @@ pub fn WhiteboardView() -> impl IntoView {
         let mm_tf_inner = minimap_transform.clone();
         let need_img_inner = Arc::clone(&ensure_image_asset_hydrated);
         let need_pdf_inner = Arc::clone(&request_pdf_page_render);
-        let unmounted_cb = is_unmounted.clone();
-        let unmounted_sched = is_unmounted.clone();
+        let unmounted_cb = Arc::clone(&is_unmounted);
+        let unmounted_sched = Arc::clone(&is_unmounted);
         let raf_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
             *flag_inner.borrow_mut() = false;
-            if unmounted_cb.get() || is_document_hidden() {
+            if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
             }
             let Some(canvas) = canvas_ref.get_untracked() else {
@@ -2758,7 +2764,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
         }));
         move || {
-            if unmounted_sched.get() || *raf_flag.borrow() {
+            if unmounted_sched.load(std::sync::atomic::Ordering::Relaxed) || *raf_flag.borrow() {
                 return;
             }
             *raf_flag.borrow_mut() = true;
@@ -7203,10 +7209,10 @@ pub fn WhiteboardView() -> impl IntoView {
     let on_wheel = {
         let redraw = schedule_redraw.clone();
         let rect_rc = cached_canvas_rect.clone();
-        let unmounted_w = is_unmounted.clone();
+        let unmounted_w = Arc::clone(&is_unmounted);
         let wheel_sync_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
             wheel_sync_timer.set_value(None);
-            if unmounted_w.get() {
+            if unmounted_w.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             let _ = notebook.try_update(|_| {});
