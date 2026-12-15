@@ -52,11 +52,11 @@ use pdf_studio_core::whiteboard::{
     WhiteboardTool,
 };
 use renderer::{
-    clear_overlay_canvas, minimap_viewport_rect, preload_whiteboard_image,
+    clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect, preload_whiteboard_image,
     render_active_stroke_to_overlay, render_cursor_to_overlay, render_eraser_overlay,
-    render_minimap, render_page_to_canvas, render_pan_preview_from_cache,
-    render_single_element_overlay, snapshot_canvas_to_cache, sync_text_element_bounds,
-    AssetLoadStatus, BrushCursorOverlay, LaserStyle, RenderOverlay, TrailPoint,
+    render_minimap, render_page_to_canvas, render_single_element_overlay,
+    snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
+    LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
 use sidebar::{NotebookSidebar, SidebarTab};
 use std::cell::RefCell;
@@ -136,10 +136,35 @@ enum DragAction {
     },
 }
 
-fn canvas_dpr() -> f64 {
+fn canvas_dpr_for_size(css_w: f64, css_h: f64) -> f64 {
+    interactive_canvas_dpr(css_w, css_h)
+}
+
+fn measure_canvas_rect(
+    canvas: &HtmlCanvasElement,
+    rect_rc: &Rc<RefCell<Option<(f64, f64, f64, f64)>>>,
+) -> Option<(f64, f64, f64, f64)> {
+    let cached = *rect_rc.borrow();
+    if let Some(val) = cached {
+        if val.2 >= 2.0 && val.3 >= 2.0 {
+            return Some(val);
+        }
+    }
+    let rect = canvas.get_bounding_client_rect();
+    let w = rect.width();
+    let h = rect.height();
+    if !w.is_finite() || !h.is_finite() || w < 2.0 || h < 2.0 {
+        return None;
+    }
+    let val = (rect.left(), rect.top(), w, h);
+    *rect_rc.borrow_mut() = Some(val);
+    Some(val)
+}
+
+fn is_document_hidden() -> bool {
     web_sys::window()
-        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.0))
-        .unwrap_or(1.0)
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.hidden())
 }
 
 #[derive(Clone)]
@@ -1201,8 +1226,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let cached_canvas_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
-    // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_scale)
-    let minimap_drag = StoredValue::new_local(Option::<(f64, f64, f64, f64, f64)>::None);
+    // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_tf)
+    let minimap_drag = StoredValue::new_local(Option::<(f64, f64, f64, f64, (f64, f64, f64))>::None);
     // Reusable offscreen bitmap cache for O(1) GPU-blitted panning & incremental stroke commits
     let pan_cache_canvas = StoredValue::new_local(Option::<HtmlCanvasElement>::None);
     let pan_cache_origin = StoredValue::new_local(Option::<(f64, f64)>::None);
@@ -2085,6 +2110,24 @@ pub fn WhiteboardView() -> impl IntoView {
     }
 
     // Schedule dirty-redraw on requestAnimationFrame
+    let is_unmounted = Rc::new(std::cell::Cell::new(false));
+    {
+        let unmounted_clean = is_unmounted.clone();
+        on_cleanup(move || {
+            unmounted_clean.set(true);
+            if let Some(win) = web_sys::window() {
+                if let Some(h) = wheel_sync_timer.get_value() {
+                    win.clear_timeout_with_handle(h);
+                    wheel_sync_timer.set_value(None);
+                }
+                if let Some(h) = hold_shape_timer.get_value() {
+                    win.clear_timeout_with_handle(h);
+                    hold_shape_timer.set_value(None);
+                }
+            }
+        });
+    }
+
     // Direct synchronous active-stroke renderer onto the dedicated transparent overlay
     // canvas for near-zero input-to-pixel latency on mouse, touch, and stylus.
     let draw_active_stroke_now = {
@@ -2092,7 +2135,11 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         let rect_rc = cached_canvas_rect.clone();
+        let unmounted_rc = is_unmounted.clone();
         move || {
+            if unmounted_rc.get() || is_document_hidden() {
+                return;
+            }
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
                 return;
             };
@@ -2100,13 +2147,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
-            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
-                (cw.max(1.0), ch.max(1.0))
-            } else {
-                let rect = main_canvas.get_bounding_client_rect();
-                (rect.width().max(1.0), rect.height().max(1.0))
+            let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
+                return;
             };
-            let dpr = canvas_dpr();
+            let dpr = canvas_dpr_for_size(css_w, css_h);
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let def_style = default_style.try_get_untracked().unwrap_or_default();
             let is_space = space_down.try_get_untracked().unwrap_or(false);
@@ -2171,30 +2215,37 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     // Coalesce high-frequency pointermove active-stroke redraws to at most 1 per animation frame
-    // so 120Hz/240Hz mice & styluses never stall the main thread re-rasterizing mid-frame.
+    // using a single reusable Closure (zero per-frame Closure leaks).
     let active_stroke_raf_pending = Rc::new(std::cell::Cell::new(false));
     let schedule_active_stroke_draw: Rc<dyn Fn()> = {
         let pending = active_stroke_raf_pending.clone();
-        let draw_fn = draw_active_stroke_now.clone();
+        let unmounted = is_unmounted.clone();
+        let raf_cb: Rc<Closure<dyn FnMut()>> = {
+            let pending_cb = pending.clone();
+            let draw_cb = draw_active_stroke_now.clone();
+            let unmounted_cb = unmounted.clone();
+            Rc::new(Closure::new(move || {
+                pending_cb.set(false);
+                if unmounted_cb.get() || is_document_hidden() {
+                    return;
+                }
+                draw_cb();
+            }))
+        };
         Rc::new(move || {
-            if pending.get() {
+            if unmounted.get() || pending.get() {
                 return;
             }
             pending.set(true);
-            let pending_cb = pending.clone();
-            let draw_cb = draw_fn.clone();
             if let Some(win) = web_sys::window() {
-                let cb = Closure::once(move || {
-                    pending_cb.set(false);
-                    draw_cb();
-                });
-                if win.request_animation_frame(cb.as_ref().unchecked_ref()).is_ok() {
-                    cb.forget();
+                if win
+                    .request_animation_frame(raf_cb.as_ref().as_ref().unchecked_ref())
+                    .is_ok()
+                {
                     return;
                 }
             }
             pending.set(false);
-            draw_fn();
         })
     };
 
@@ -2206,8 +2257,9 @@ pub fn WhiteboardView() -> impl IntoView {
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         let rect_rc = cached_canvas_rect.clone();
+        let unmounted_rc = is_unmounted.clone();
         move || {
-            if active_fh_rc.borrow().is_some() {
+            if unmounted_rc.get() || is_document_hidden() || active_fh_rc.borrow().is_some() {
                 return;
             }
             let Some(target_canvas) = cursor_canvas_ref
@@ -2219,15 +2271,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
-                (cw.max(1.0), ch.max(1.0))
-            } else {
-                let rect = main_canvas.get_bounding_client_rect();
-                let val = (rect.left(), rect.top(), rect.width().max(1.0), rect.height().max(1.0));
-                *rect_rc.borrow_mut() = Some(val);
-                (val.2, val.3)
+            let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
+                return;
             };
-            let dpr = canvas_dpr();
+            let dpr = canvas_dpr_for_size(css_w, css_h);
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
             let cur_style = default_style.try_get_untracked().unwrap_or_default();
@@ -2287,6 +2334,40 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    // Coalesce hover cursor draws to at most 1 per animation frame using a reusable Closure.
+    let hover_raf_pending = Rc::new(std::cell::Cell::new(false));
+    let schedule_hover_cursor_draw: Rc<dyn Fn()> = {
+        let pending = hover_raf_pending.clone();
+        let unmounted = is_unmounted.clone();
+        let raf_cb: Rc<Closure<dyn FnMut()>> = {
+            let pending_cb = pending.clone();
+            let draw_cb = draw_hover_cursor_now.clone();
+            let unmounted_cb = unmounted.clone();
+            Rc::new(Closure::new(move || {
+                pending_cb.set(false);
+                if unmounted_cb.get() || is_document_hidden() {
+                    return;
+                }
+                draw_cb();
+            }))
+        };
+        Rc::new(move || {
+            if unmounted.get() || pending.get() {
+                return;
+            }
+            pending.set(true);
+            if let Some(win) = web_sys::window() {
+                if win
+                    .request_animation_frame(raf_cb.as_ref().as_ref().unchecked_ref())
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            pending.set(false);
+        })
+    };
+
     // Lightweight O(1) overlay-only eraser trail + cursor renderer & self-stopping fade rAF.
     // Never touches the main scene canvas or invalidates scene_cache during eraser drags.
     let draw_eraser_overlay_now: Rc<dyn Fn()> = {
@@ -2295,20 +2376,25 @@ pub fn WhiteboardView() -> impl IntoView {
         let hover_rc = hover_cursor.clone();
         let active_fh_rc = active_freehand.clone();
         let rect_rc = cached_canvas_rect.clone();
+        let unmounted_rc = is_unmounted.clone();
         let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let slot_clone = slot.clone();
         let fade_cb: Rc<Closure<dyn FnMut()>> = {
             let flag = fade_raf_rc.clone();
             let next_slot = slot_clone.clone();
+            let unmounted_cb = unmounted_rc.clone();
             Rc::new(Closure::new(move || {
                 *flag.borrow_mut() = false;
+                if unmounted_cb.get() || is_document_hidden() {
+                    return;
+                }
                 if let Some(func) = next_slot.borrow().as_ref().cloned() {
                     func();
                 }
             }))
         };
         let f: Rc<dyn Fn()> = Rc::new(move || {
-            if active_fh_rc.borrow().is_some() {
+            if unmounted_rc.get() || is_document_hidden() || active_fh_rc.borrow().is_some() {
                 return;
             }
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
@@ -2318,13 +2404,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
-            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
-                (cw.max(1.0), ch.max(1.0))
-            } else {
-                let rect = main_canvas.get_bounding_client_rect();
-                (rect.width().max(1.0), rect.height().max(1.0))
+            let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
+                return;
             };
-            let dpr = canvas_dpr();
+            let dpr = canvas_dpr_for_size(css_w, css_h);
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let now = now_ms() as f64;
             {
@@ -2378,8 +2461,12 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
                 *fade_raf_rc.borrow_mut() = true;
-                if let Some(win) = web_sys::window() {
-                    let _ = win.request_animation_frame(fade_cb.as_ref().as_ref().unchecked_ref());
+                let ok = web_sys::window().is_some_and(|win| {
+                    win.request_animation_frame(fade_cb.as_ref().as_ref().unchecked_ref())
+                        .is_ok()
+                });
+                if !ok {
+                    *fade_raf_rc.borrow_mut() = false;
                 }
             }
         });
@@ -2399,20 +2486,20 @@ pub fn WhiteboardView() -> impl IntoView {
         let mm_tf_inner = minimap_transform.clone();
         let need_img_inner = Arc::clone(&ensure_image_asset_hydrated);
         let need_pdf_inner = Arc::clone(&request_pdf_page_render);
+        let unmounted_cb = is_unmounted.clone();
+        let unmounted_sched = is_unmounted.clone();
         let raf_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
             *flag_inner.borrow_mut() = false;
+            if unmounted_cb.get() || is_document_hidden() {
+                return;
+            }
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
-                (cw.max(1.0), ch.max(1.0))
-            } else {
-                let rect = canvas.get_bounding_client_rect();
-                let val = (rect.left(), rect.top(), rect.width().max(1.0), rect.height().max(1.0));
-                *rect_rc.borrow_mut() = Some(val);
-                (val.2, val.3)
+            let Some((_, _, css_w, css_h)) = measure_canvas_rect(&canvas, &rect_rc) else {
+                return;
             };
-            let dpr = canvas_dpr();
+            let dpr = canvas_dpr_for_size(css_w, css_h);
 
                     let _ = notebook.try_with_untracked(|nb| {
                         let blank_page = WhiteboardPage::new_draft(
@@ -2647,13 +2734,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                 render_cursor_to_overlay(&cc, css_w, css_h, dpr, brush_cursor, dark);
                             }
                         }
-                        let is_gesturing = is_panning
-                            || wheel_sync_timer.get_value().is_some()
-                            || !matches!(&*drag_inner.borrow(), DragAction::None);
-                        if !is_gesturing && minimap_open.try_get_untracked().unwrap_or(false) {
+                        if minimap_open.try_get_untracked().unwrap_or(false) {
                             if let Some(mm_canvas) = minimap_ref.get_untracked() {
-                                let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
-                                *mm_tf_inner.borrow_mut() = tf;
+                                let frozen_tf = minimap_drag.get_value().map(|(_, _, _, _, tf)| tf);
+                                let tf = render_minimap(
+                                    &mm_canvas,
+                                    page,
+                                    css_w,
+                                    css_h,
+                                    dark,
+                                    frozen_tf,
+                                );
+                                if frozen_tf.is_none() {
+                                    *mm_tf_inner.borrow_mut() = tf;
+                                }
                             }
                         }
                         if !laser_snap.is_empty()
@@ -2664,20 +2758,28 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
         }));
         move || {
-            if *raf_flag.borrow() {
+            if unmounted_sched.get() || *raf_flag.borrow() {
                 return;
             }
             *raf_flag.borrow_mut() = true;
-            if let Some(win) = web_sys::window() {
-                let _ = win.request_animation_frame(raf_cb.as_ref().as_ref().unchecked_ref());
+            let ok = web_sys::window().is_some_and(|win| {
+                win.request_animation_frame(raf_cb.as_ref().as_ref().unchecked_ref())
+                    .is_ok()
+            });
+            if !ok {
+                *raf_flag.borrow_mut() = false;
             }
         }
     };
 
-    // Reactive redraw trigger whenever signals change (including sidebar open/close)
+    // Reactive redraw trigger whenever signals or canvas mount state change
     {
         let redraw = schedule_redraw.clone();
+        let rect_eff = cached_canvas_rect.clone();
+        let prev_sidebar = Rc::new(std::cell::Cell::new(None::<bool>));
         Effect::new(move |_| {
+            let _ = canvas_ref.get();
+            let _ = minimap_ref.get();
             notebook.with(|nb| {
                 if let Some(p) = nb.active_page() {
                     let pct = (p.camera.zoom * 100.0).round() as i32;
@@ -2689,10 +2791,67 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = selected_ids.get();
             let _ = is_dark.get();
             let _ = editing_text.get();
-            let _ = sidebar_open.get();
+            let sb = sidebar_open.get();
+            if prev_sidebar.get() != Some(sb) {
+                prev_sidebar.set(Some(sb));
+                *rect_eff.borrow_mut() = None;
+            }
             let _ = minimap_open.get();
             let _ = render_tick.get();
             redraw();
+        });
+    }
+
+    // Observe actual stage layout changes (initial settle, sidebar animation, split-screen)
+    // via browser ResizeObserver without adding web-sys/Cargo.lock dependencies.
+    {
+        let redraw_ro = schedule_redraw.clone();
+        let rect_ro = cached_canvas_rect.clone();
+        let ro_holder: StoredValue<Option<(JsValue, Closure<dyn FnMut(JsValue)>)>, LocalStorage> =
+            StoredValue::new_local(None);
+        Effect::new(move |_| {
+            let Some(stage_el) = stage_ref.get() else {
+                return;
+            };
+            if ro_holder.with_value(|v| v.is_some()) {
+                return;
+            }
+            let Some(win) = web_sys::window() else {
+                return;
+            };
+            let Ok(ctor_val) = js_sys::Reflect::get(&win, &JsValue::from_str("ResizeObserver")) else {
+                return;
+            };
+            let Ok(ctor) = ctor_val.dyn_into::<js_sys::Function>() else {
+                return;
+            };
+            let r_cb = rect_ro.clone();
+            let d_cb = redraw_ro.clone();
+            let cb = Closure::<dyn FnMut(JsValue)>::new(move |_entries: JsValue| {
+                *r_cb.borrow_mut() = None;
+                d_cb();
+            });
+            let args = js_sys::Array::of1(cb.as_ref().unchecked_ref());
+            if let Ok(observer) = js_sys::Reflect::construct(&ctor, &args) {
+                if let Ok(obs_fn) = js_sys::Reflect::get(&observer, &JsValue::from_str("observe"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    let _ = obs_fn.call1(&observer, stage_el.as_ref());
+                    ro_holder.set_value(Some((observer, cb)));
+                }
+            }
+        });
+        on_cleanup(move || {
+            ro_holder.update_value(|slot| {
+                if let Some((observer, _cb)) = slot.take() {
+                    if let Ok(disc_fn) =
+                        js_sys::Reflect::get(&observer, &JsValue::from_str("disconnect"))
+                            .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    {
+                        let _ = disc_fn.call0(&observer);
+                    }
+                }
+            });
         });
     }
 
@@ -3500,6 +3659,21 @@ pub fn WhiteboardView() -> impl IntoView {
                 "resize",
                 on_resize.as_ref().unchecked_ref(),
             );
+            let rect_vis = cached_canvas_rect.clone();
+            let redraw_vis = schedule_redraw.clone();
+            let on_vis_redraw = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                if !is_document_hidden() {
+                    *rect_vis.borrow_mut() = None;
+                    redraw_vis();
+                }
+            });
+            let doc_vis = win.document();
+            if let Some(ref doc) = doc_vis {
+                let _ = doc.add_event_listener_with_callback(
+                    "visibilitychange",
+                    on_vis_redraw.as_ref().unchecked_ref(),
+                );
+            }
 
             let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
                 move |ev: web_sys::KeyboardEvent| {
@@ -3994,32 +4168,47 @@ pub fn WhiteboardView() -> impl IntoView {
                 on_paste.as_ref().unchecked_ref(),
             );
 
-            let listeners =
-                StoredValue::new_local((on_theme, on_resize, on_keydown, on_keyup, on_paste));
+            let listeners = StoredValue::new_local((
+                on_theme,
+                on_resize,
+                on_keydown,
+                on_keyup,
+                on_paste,
+                on_vis_redraw,
+                doc_vis,
+            ));
             on_cleanup(move || {
                 if let Some(w) = web_sys::window() {
-                    listeners.with_value(|(on_theme, on_resize, on_keydown, on_keyup, on_paste)| {
-                        let _ = w.remove_event_listener_with_callback(
-                            THEME_EVENT,
-                            on_theme.as_ref().unchecked_ref(),
-                        );
-                        let _ = w.remove_event_listener_with_callback(
-                            "resize",
-                            on_resize.as_ref().unchecked_ref(),
-                        );
-                        let _ = w.remove_event_listener_with_callback(
-                            "keydown",
-                            on_keydown.as_ref().unchecked_ref(),
-                        );
-                        let _ = w.remove_event_listener_with_callback(
-                            "keyup",
-                            on_keyup.as_ref().unchecked_ref(),
-                        );
-                        let _ = w.remove_event_listener_with_callback(
-                            "paste",
-                            on_paste.as_ref().unchecked_ref(),
-                        );
-                    });
+                    listeners.with_value(
+                        |(on_theme, on_resize, on_keydown, on_keyup, on_paste, on_vis_redraw, doc_vis)| {
+                            let _ = w.remove_event_listener_with_callback(
+                                THEME_EVENT,
+                                on_theme.as_ref().unchecked_ref(),
+                            );
+                            let _ = w.remove_event_listener_with_callback(
+                                "resize",
+                                on_resize.as_ref().unchecked_ref(),
+                            );
+                            let _ = w.remove_event_listener_with_callback(
+                                "keydown",
+                                on_keydown.as_ref().unchecked_ref(),
+                            );
+                            let _ = w.remove_event_listener_with_callback(
+                                "keyup",
+                                on_keyup.as_ref().unchecked_ref(),
+                            );
+                            let _ = w.remove_event_listener_with_callback(
+                                "paste",
+                                on_paste.as_ref().unchecked_ref(),
+                            );
+                            if let Some(ref doc) = doc_vis {
+                                let _ = doc.remove_event_listener_with_callback(
+                                    "visibilitychange",
+                                    on_vis_redraw.as_ref().unchecked_ref(),
+                                );
+                            }
+                        },
+                    );
                 }
             });
         }
@@ -4152,12 +4341,11 @@ pub fn WhiteboardView() -> impl IntoView {
             };
             let _ = canvas.set_pointer_capture(ev.pointer_id());
             let rect = canvas.get_bounding_client_rect();
-            *rect_rc.borrow_mut() = Some((
-                rect.left(),
-                rect.top(),
-                rect.width().max(1.0),
-                rect.height().max(1.0),
-            ));
+            let rw = rect.width();
+            let rh = rect.height();
+            if rw.is_finite() && rh.is_finite() && rw >= 2.0 && rh >= 2.0 {
+                *rect_rc.borrow_mut() = Some((rect.left(), rect.top(), rw, rh));
+            }
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
             let sx = ev_cx - rect.left();
             let sy = ev_cy - rect.top();
@@ -4269,7 +4457,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mut el = active.element;
                             normalize_element_bounds(&mut el);
                             el.updated_at = ts;
-                            let dpr = canvas_dpr();
+                            let dpr = canvas_ref
+                                .get_untracked()
+                                .and_then(|c| measure_canvas_rect(&c, &rect_rc))
+                                .map(|(_, _, cw, ch)| canvas_dpr_for_size(cw, ch))
+                                .unwrap_or_else(|| canvas_dpr_for_size(1280.0, 800.0));
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             notebook.update_untracked(|nb_m| {
                                 if let Some(p) = nb_m.active_page_mut() {
@@ -5208,20 +5400,17 @@ pub fn WhiteboardView() -> impl IntoView {
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
         let draw_active_raf = schedule_active_stroke_draw.clone();
-        let draw_hover_now = draw_hover_cursor_now.clone();
+        let draw_hover_raf = schedule_hover_cursor_draw.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
         move |ev: web_sys::PointerEvent| {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
             let is_idle = matches!(&*drag_rc.borrow(), DragAction::None);
-            let (rect_left, rect_top, rect_w, rect_h) = if let Some(cached) = *rect_rc.borrow() {
-                cached
-            } else {
-                let r = canvas.get_bounding_client_rect();
-                let val = (r.left(), r.top(), r.width().max(1.0), r.height().max(1.0));
-                *rect_rc.borrow_mut() = Some(val);
-                val
+            let Some((rect_left, rect_top, _rect_w, _rect_h)) =
+                measure_canvas_rect(&canvas, &rect_rc)
+            else {
+                return;
             };
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
             let sx = ev_cx - rect_left;
@@ -5238,7 +5427,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
                     )
                 {
-                    draw_hover_now();
+                    draw_hover_raf();
                 }
             }
 
@@ -5426,35 +5615,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let new_cx = orig_cx + dx;
                     let new_cy = orig_cy + dy;
-                    let mut fast_blitted = false;
-                    let css_w = rect_w;
-                    let css_h = rect_h;
-                    let dpr = canvas_dpr();
-                    let dark = is_dark.try_get_untracked().unwrap_or(false);
                     notebook.update_untracked(|nb| {
                         if let Some(p) = nb.active_page_mut() {
                             p.camera.x = new_cx;
                             p.camera.y = new_cy;
-                            if let Some((snap_cx, snap_cy)) = pan_cache_origin.get_value() {
-                                let cdx = new_cx - snap_cx;
-                                let cdy = new_cy - snap_cy;
-                                if cdx.abs() <= css_w * 0.65 && cdy.abs() <= css_h * 0.65 {
-                                    pan_cache_canvas.with_value(|cache_opt| {
-                                        if let Some(cache) = cache_opt.as_ref() {
-                                            fast_blitted = render_pan_preview_from_cache(
-                                                &canvas, cache, p, cdx, cdy, css_w, css_h, dpr, dark,
-                                            );
-                                        }
-                                    });
-                                } else {
-                                    pan_cache_origin.set_value(None);
-                                }
-                            }
                         }
                     });
-                    if !fast_blitted {
-                        redraw();
-                    }
+                    pan_cache_origin.set_value(None);
+                    redraw();
                 }
                 DragAction::Freehand { .. } => {
                     let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
@@ -5627,28 +5795,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         if changed {
                             draw_active_raf();
                         } else if ptype != "touch" {
-                            if let Some(cursor_canvas) = cursor_canvas_ref.get_untracked() {
-                                let dark = is_dark.try_get_untracked().unwrap_or(false);
-                                let def_style = default_style.try_get_untracked().unwrap_or_default();
-                                let cur = BrushCursorOverlay {
-                                    screen_x: sx,
-                                    screen_y: sy,
-                                    radius_px: (def_style.stroke_width * 0.5 * cam.zoom)
-                                        .clamp(2.5, 64.0),
-                                    color: &def_style.stroke_color,
-                                    is_eraser: false,
-                                    is_laser: false,
-                                    is_stylus,
-                                };
-                                render_cursor_to_overlay(
-                                    &cursor_canvas,
-                                    rect_w,
-                                    rect_h,
-                                    canvas_dpr(),
-                                    Some(cur),
-                                    dark,
-                                );
-                            }
+                            draw_active_raf();
                         }
                     }
                 }
@@ -6547,7 +6694,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
                             // the main canvas and the valid scene_cache bitmap BEFORE clearing
                             // the overlay so pointerup never flickers or triggers a full redraw.
-                            let dpr = canvas_dpr();
+                            let rect_up = cached_canvas_rect.clone();
+                            let dpr = canvas_ref
+                                .get_untracked()
+                                .and_then(|c| measure_canvas_rect(&c, &rect_up))
+                                .map(|(_, _, cw, ch)| canvas_dpr_for_size(cw, ch))
+                                .unwrap_or_else(|| canvas_dpr_for_size(1280.0, 800.0));
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             let mut did_update = false;
                             notebook.update_untracked(|nb| {
@@ -7050,17 +7202,27 @@ pub fn WhiteboardView() -> impl IntoView {
     // Smooth cursor-centered wheel zoom & trackpad two-finger pan
     let on_wheel = {
         let redraw = schedule_redraw.clone();
+        let rect_rc = cached_canvas_rect.clone();
+        let unmounted_w = is_unmounted.clone();
+        let wheel_sync_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
+            wheel_sync_timer.set_value(None);
+            if unmounted_w.get() {
+                return;
+            }
+            let _ = notebook.try_update(|_| {});
+        }));
         move |ev: web_sys::WheelEvent| {
             ev.prevent_default();
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let rect = canvas.get_bounding_client_rect();
-            let sx = ev.client_x() as f64 - rect.left();
-            let sy = ev.client_y() as f64 - rect.top();
+            let Some((rect_left, rect_top, _vw, vh)) = measure_canvas_rect(&canvas, &rect_rc) else {
+                return;
+            };
+            let sx = ev.client_x() as f64 - rect_left;
+            let sy = ev.client_y() as f64 - rect_top;
             let dx = ev.delta_x();
             let dy = ev.delta_y();
-            let vh = rect.height().max(1.0);
 
             let mut live_z_opt = None;
             notebook.update_untracked(|nb| {
@@ -7104,17 +7266,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 if let Some(prev) = wheel_sync_timer.get_value() {
                     win.clear_timeout_with_handle(prev);
                 }
-                let cb = Closure::once(move || {
-                    wheel_sync_timer.set_value(None);
-                    let _ = notebook.try_update(|_| {});
-                });
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                    cb.as_ref().unchecked_ref(),
+                    wheel_sync_cb.as_ref().as_ref().unchecked_ref(),
                     180,
                 ) {
                     wheel_sync_timer.set_value(Some(handle));
                 }
-                cb.forget();
             }
         }
     };
@@ -7290,8 +7447,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = mm.set_pointer_capture(ev.pointer_id());
             let mrect = mm.get_bounding_client_rect();
             let srect = stage.get_bounding_client_rect();
-            let mx = ev.client_x() as f64 - mrect.left();
-            let my = ev.client_y() as f64 - mrect.top();
+            let sx_scale = MINIMAP_WIDTH / mrect.width().max(1.0);
+            let sy_scale = MINIMAP_HEIGHT / mrect.height().max(1.0);
+            let mx = (ev.client_x() as f64 - mrect.left()) * sx_scale;
+            let my = (ev.client_y() as f64 - mrect.top()) * sy_scale;
             let tf = mm_tf_sv.with_value(|tf| *tf.borrow());
             let (ox_w, oy_w, scale) = tf;
             let mut jumped = false;
@@ -7311,7 +7470,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         p.camera.y = srect.height() * 0.5 - wy * z;
                         jumped = true;
                     }
-                    minimap_drag.set_value(Some((mx, my, p.camera.x, p.camera.y, scale)));
+                    minimap_drag.set_value(Some((mx, my, p.camera.x, p.camera.y, tf)));
                 }
             });
             if jumped {
@@ -7321,7 +7480,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let on_minimap_pointer_move = {
         move |ev: web_sys::PointerEvent| {
-            let Some((start_mx, start_my, start_cx, start_cy, frozen_scale)) =
+            let Some((start_mx, start_my, start_cx, start_cy, frozen_tf)) =
                 minimap_drag.get_value()
             else {
                 return;
@@ -7331,10 +7490,13 @@ pub fn WhiteboardView() -> impl IntoView {
             };
             ev.stop_propagation();
             let mrect = mm.get_bounding_client_rect();
-            let mx = ev.client_x() as f64 - mrect.left();
-            let my = ev.client_y() as f64 - mrect.top();
+            let sx_scale = MINIMAP_WIDTH / mrect.width().max(1.0);
+            let sy_scale = MINIMAP_HEIGHT / mrect.height().max(1.0);
+            let mx = (ev.client_x() as f64 - mrect.left()) * sx_scale;
+            let my = (ev.client_y() as f64 - mrect.top()) * sy_scale;
             let dmx = mx - start_mx;
             let dmy = my - start_my;
+            let frozen_scale = frozen_tf.2;
             notebook.update_untracked(|nb| {
                 if let Some(p) = nb.active_page_mut() {
                     let z = p.camera.zoom.max(0.05);

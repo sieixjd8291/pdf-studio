@@ -570,6 +570,21 @@ pub struct RenderOverlay<'a> {
     pub on_need_pdf_page: Option<Rc<dyn Fn(String, usize, Option<String>, Option<String>)>>,
 }
 
+pub const MINIMAP_WIDTH: f64 = 176.0;
+pub const MINIMAP_HEIGHT: f64 = 112.0;
+
+/// Interactive backing-buffer DPR bounded so huge HiDPI screens don't allocate
+/// excessive GPU memory or burn battery across stacked canvases.
+pub fn interactive_canvas_dpr(css_w: f64, css_h: f64) -> f64 {
+    let raw = web_sys::window()
+        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.0))
+        .unwrap_or(1.0);
+    let area = (css_w.max(1.0)) * (css_h.max(1.0));
+    const MAX_INTERACTIVE_PIXELS: f64 = 2_600_000.0;
+    let max_dpr = (MAX_INTERACTIVE_PIXELS / area).sqrt();
+    raw.min(max_dpr).max(1.0)
+}
+
 pub fn render_page_to_canvas(
     canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -668,8 +683,21 @@ pub fn render_page_to_canvas(
             "rgba(100,116,139,0.75)"
         };
         let step = page.grid_size.max(8.0);
-        for idx in 0..count {
-            let sy = idx as f64 * (sheet_h + sheet_gap);
+        let stride = sheet_h + sheet_gap;
+        let start_idx = if vis_y1 <= sheet_h {
+            0
+        } else {
+            ((vis_y1 - sheet_h) / stride).floor().max(0.0) as u32
+        };
+        let end_idx = if vis_y2 < 0.0 {
+            0
+        } else {
+            ((vis_y2 / stride).floor().max(0.0) as u32)
+                .saturating_add(1)
+                .min(count)
+        };
+        for idx in start_idx.min(count)..end_idx {
+            let sy = idx as f64 * stride;
             if sy + sheet_h < vis_y1 || sy > vis_y2 {
                 continue;
             }
@@ -1052,6 +1080,7 @@ pub fn snapshot_canvas_to_cache(
 
 /// Ultra-fast O(1) GPU-blitted pan frame: shifts the cached scene bitmap by `(dx_css, dy_css)`
 /// with zero per-frame allocations, sorting, or element tessellation.
+#[allow(dead_code)]
 pub fn render_pan_preview_from_cache(
     canvas: &HtmlCanvasElement,
     cache: &HtmlCanvasElement,
@@ -1666,17 +1695,46 @@ pub fn draw_eraser_trail(
     ctx.restore();
 }
 
-/// Computes world-to-minimap transform `(min_x, min_y, scale)` and renders a lightweight minimap.
-#[allow(dead_code)]
+thread_local! {
+    static MINIMAP_CACHE: RefCell<Option<MinimapContentCache>> = const { RefCell::new(None) };
+}
+
+struct MinimapContentCache {
+    canvas: HtmlCanvasElement,
+    key: (String, bool, bool, u32, usize, u64, u64, u64, u64),
+}
+
+fn minimap_elements_fingerprint(elements: &[WhiteboardElement]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for el in elements {
+        let (x1, y1, x2, y2) = el.bounds();
+        for v in [
+            (x1 * 4.0).round() as i64 as u64,
+            (y1 * 4.0).round() as i64 as u64,
+            (x2 * 4.0).round() as i64 as u64,
+            (y2 * 4.0).round() as i64 as u64,
+            el.z_index as u64,
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Computes world-to-minimap transform `(origin_x, origin_y, scale)` and renders a lightweight minimap.
+/// When `frozen_tf` is `Some`, keeps world-to-minimap bounds stable (used during minimap drag)
+/// and reuses a tiny offscreen content layer across camera-only frames.
 pub fn render_minimap(
     canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
     viewport_w: f64,
     viewport_h: f64,
     is_dark: bool,
+    frozen_tf: Option<(f64, f64, f64)>,
 ) -> (f64, f64, f64) {
-    let mw = 176.0_f64;
-    let mh = 112.0_f64;
+    let mw = MINIMAP_WIDTH;
+    let mh = MINIMAP_HEIGHT;
     if canvas.width() != mw as u32 {
         canvas.set_width(mw as u32);
     }
@@ -1689,52 +1747,107 @@ pub fn render_minimap(
     let vx2 = (viewport_w - page.camera.x) / z;
     let vy2 = (viewport_h - page.camera.y) / z;
 
-    let mut min_x = vx1;
-    let mut min_y = vy1;
-    let mut max_x = vx2;
-    let mut max_y = vy2;
-    for el in &page.elements {
-        let (x1, y1, x2, y2) = el.bounds();
-        min_x = min_x.min(x1);
-        min_y = min_y.min(y1);
-        max_x = max_x.max(x2);
-        max_y = max_y.max(y2);
-    }
-    let pad = 160.0;
-    min_x -= pad;
-    min_y -= pad;
-    max_x += pad;
-    max_y += pad;
+    let (origin_x, origin_y, scale) = if let Some(tf) = frozen_tf {
+        (tf.0, tf.1, tf.2.max(1e-6))
+    } else {
+        let mut min_x = vx1;
+        let mut min_y = vy1;
+        let mut max_x = vx2;
+        let mut max_y = vy2;
+        if page.is_notebook_mode() {
+            let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+            let total_h = page.notebook_total_height();
+            min_x = min_x.min(0.0);
+            min_y = min_y.min(0.0);
+            max_x = max_x.max(sheet_w);
+            max_y = max_y.max(total_h);
+        }
+        for el in &page.elements {
+            let (x1, y1, x2, y2) = el.bounds();
+            min_x = min_x.min(x1);
+            min_y = min_y.min(y1);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
+        }
+        let pad = 160.0;
+        min_x -= pad;
+        min_y -= pad;
+        max_x += pad;
+        max_y += pad;
 
-    let world_w = (max_x - min_x).max(400.0);
-    let world_h = (max_y - min_y).max(300.0);
-    let scale = ((mw - 12.0) / world_w).min((mh - 12.0) / world_h);
-    let ox = (mw - world_w * scale) * 0.5;
-    let oy = (mh - world_h * scale) * 0.5;
+        let world_w = (max_x - min_x).max(400.0);
+        let world_h = (max_y - min_y).max(300.0);
+        let s = (((mw - 12.0) / world_w).min((mh - 12.0) / world_h)).max(1e-6);
+        let ox = (mw - world_w * s) * 0.5;
+        let oy = (mh - world_h * s) * 0.5;
+        (min_x - ox / s, min_y - oy / s, s)
+    };
+
+    let cache_key = (
+        page.id.clone(),
+        is_dark,
+        page.is_notebook_mode(),
+        page.sheet_count.max(1),
+        page.elements.len(),
+        minimap_elements_fingerprint(&page.elements),
+        (origin_x * 10.0).round() as i64 as u64,
+        (origin_y * 10.0).round() as i64 as u64,
+        (scale * 100_000.0).round() as i64 as u64,
+    );
 
     if let Ok(Some(raw_ctx)) = canvas.get_context("2d") {
         if let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() {
-            ctx.set_fill_style_str(if is_dark { "#18181b" } else { "#f8fafc" });
-            ctx.fill_rect(0.0, 0.0, mw, mh);
-
-            // Elements simplified
-            ctx.set_fill_style_str(if is_dark {
-                "rgba(148, 163, 184, 0.55)"
-            } else {
-                "rgba(71, 85, 105, 0.45)"
+            let drew_from_cache = MINIMAP_CACHE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let need_rebuild = guard.as_ref().is_none_or(|c| c.key != cache_key);
+                if need_rebuild {
+                    let off = if let Some(existing) = guard.as_ref() {
+                        existing.canvas.clone()
+                    } else if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                        match doc
+                            .create_element("canvas")
+                            .ok()
+                            .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
+                        {
+                            Some(c) => {
+                                c.set_width(mw as u32);
+                                c.set_height(mh as u32);
+                                c
+                            }
+                            None => return false,
+                        }
+                    } else {
+                        return false;
+                    };
+                    if let Ok(Some(raw_off)) = off.get_context("2d") {
+                        if let Ok(octx) = raw_off.dyn_into::<CanvasRenderingContext2d>() {
+                            draw_minimap_content(&octx, page, origin_x, origin_y, scale, mw, mh, is_dark);
+                            *guard = Some(MinimapContentCache {
+                                canvas: off,
+                                key: cache_key.clone(),
+                            });
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                if let Some(cached) = guard.as_ref() {
+                    let _ = ctx.draw_image_with_html_canvas_element(&cached.canvas, 0.0, 0.0);
+                    true
+                } else {
+                    false
+                }
             });
-            for el in &page.elements {
-                let (x1, y1, x2, y2) = el.bounds();
-                let rx = ox + (x1 - min_x) * scale;
-                let ry = oy + (y1 - min_y) * scale;
-                let rw = ((x2 - x1) * scale).max(2.0);
-                let rh = ((y2 - y1) * scale).max(2.0);
-                ctx.fill_rect(rx, ry, rw, rh);
+
+            if !drew_from_cache {
+                draw_minimap_content(&ctx, page, origin_x, origin_y, scale, mw, mh, is_dark);
             }
 
             // Viewport box
-            let bx = ox + (vx1 - min_x) * scale;
-            let by = oy + (vy1 - min_y) * scale;
+            let bx = (vx1 - origin_x) * scale;
+            let by = (vy1 - origin_y) * scale;
             let bw = ((vx2 - vx1) * scale).max(8.0);
             let bh = ((vy2 - vy1) * scale).max(6.0);
             ctx.set_fill_style_str("rgba(99, 102, 241, 0.14)");
@@ -1744,7 +1857,56 @@ pub fn render_minimap(
             ctx.stroke_rect(bx, by, bw, bh);
         }
     }
-    (min_x - ox / scale.max(1e-6), min_y - oy / scale.max(1e-6), scale)
+    (origin_x, origin_y, scale)
+}
+
+fn draw_minimap_content(
+    ctx: &CanvasRenderingContext2d,
+    page: &WhiteboardPage,
+    origin_x: f64,
+    origin_y: f64,
+    scale: f64,
+    mw: f64,
+    mh: f64,
+    is_dark: bool,
+) {
+    ctx.set_fill_style_str(if is_dark { "#18181b" } else { "#f8fafc" });
+    ctx.fill_rect(0.0, 0.0, mw, mh);
+
+    // Notebook paper sheets
+    if page.is_notebook_mode() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+        let stride = sheet_h + pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+        let count = page.sheet_count.max(1);
+        ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#ffffff" });
+        ctx.set_stroke_style_str(if is_dark { "#3f3f46" } else { "#cbd5e1" });
+        ctx.set_line_width(0.75);
+        for idx in 0..count {
+            let sy = idx as f64 * stride;
+            let rx = (0.0 - origin_x) * scale;
+            let ry = (sy - origin_y) * scale;
+            let rw = (sheet_w * scale).max(3.0);
+            let rh = (sheet_h * scale).max(3.0);
+            ctx.fill_rect(rx, ry, rw, rh);
+            ctx.stroke_rect(rx, ry, rw, rh);
+        }
+    }
+
+    // Elements simplified
+    ctx.set_fill_style_str(if is_dark {
+        "rgba(148, 163, 184, 0.65)"
+    } else {
+        "rgba(71, 85, 105, 0.52)"
+    });
+    for el in &page.elements {
+        let (x1, y1, x2, y2) = el.bounds();
+        let rx = (x1 - origin_x) * scale;
+        let ry = (y1 - origin_y) * scale;
+        let rw = ((x2 - x1) * scale).max(2.0);
+        let rh = ((y2 - y1) * scale).max(2.0);
+        ctx.fill_rect(rx, ry, rw, rh);
+    }
 }
 
 /// Returns the minimap-space `(x, y, width, height)` of the purplish viewport rectangle
