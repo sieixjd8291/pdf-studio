@@ -29,7 +29,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 
 ## Task Checklist (Cost-Sorted, Bottom-Up, Build-Safe)
 
-- [ ] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
+- [x] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
   - Export module from `crates/pdf-studio-core/src/lib.rs` (zero new heavy dependencies; reuse `serde` and existing workspace deps, or pure-Rust varint/ZigZag + SHA-256 helper so `Cargo.lock` stays untouched unless a tiny crate is already in workspace).
   - Define `ChunkedNotebookManifest` (`schema_version: 2`, `updated_at`, `folders`, `notebooks` with metadata + ordered `page_ids`, `page_hashes: BTreeMap<String, PageChunkMeta>` where `PageChunkMeta { hash, updated_at, byte_len }`, `tombstones`).
   - Implement fixed-point quantization + delta ZigZag varint encoding for `ElementKind::Freehand` stroke points:
@@ -39,13 +39,13 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - Implement `encode_page_chunk(&WhiteboardPage) -> Vec<u8>` and `decode_page_chunk(&[u8]) -> Result<WhiteboardPage, String>` with full round-trip fidelity (non-stroke fields exact, stroke coords within `<= 0.05 px`).
   - Implement deterministic `compute_content_hash(bytes: &[u8]) -> String` (hex SHA-256) for both page chunks and deduplicated assets.
 
-- [ ] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
+- [x] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
   - Audit `WhiteboardPage` / `ElementKind::Image` / PDF background page fields in `whiteboard.rs` for any inline base64/data-URL blobs.
   - Add optional `asset_hash: Option<String>` (SHA-256 hex) reference on image/PDF-backed elements and page PDF references, while keeping backward-compatible deserialization (`#[serde(default)]`) for existing inline `data_url` / `src` fields.
   - Add helper `extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>, String)>` (returns `(sha256_hex, raw_bytes, mime_type)`) that strips heavy binary payloads out of the page struct and replaces them with `asset_hash` references.
   - Ensure identical images/PDFs/templates imported across multiple pages produce the exact same `sha256_hex` and are stored only once.
 
-- [ ] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
+- [x] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
   - Create an IndexedDB database `pdf_studio_whiteboard_v2` with 4 object stores:
     1. `manifest` (key `"current"` -> `ChunkedNotebookManifest`)
     2. `pages` (key `page_id` -> gzipped `WBPG` bytes + `hash`)
@@ -54,7 +54,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - Expose async helpers: `idb_save_manifest`, `idb_load_manifest`, `idb_save_page_chunk`, `idb_load_page_chunk`, `idb_save_asset`, `idb_load_asset`, `idb_enqueue_dirty`, `idb_take_dirty`.
   - Keep graceful fallback to existing `WHITEBOARD_STORAGE_KEY` if IndexedDB is unavailable (e.g., restricted private browsing).
 
-- [ ] **Task 4: Implement incremental chunked Supabase sync (`crates/pdf-studio-web/src/supabase.rs`)**
+- [x] **Task 4: Implement incremental chunked Supabase sync (`crates/pdf-studio-web/src/supabase.rs`)**
   - Use existing `BUCKET` (`"workspace-files"`) and existing `flate2` gzip helpers under user-scoped paths:
     - `<uid>/wb_v2/manifest.json.gz`
     - `<uid>/wb_v2/pages/<page_id>.bin.gz`
@@ -69,7 +69,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
     3. Lazy-load `assets/<sha256>.bin` on demand when a page referencing that hash becomes active (and cache permanently in IndexedDB `assets` store).
     4. Merge per-page using existing LWW (`updated_at` / element-level LWW merge in `whiteboard.rs`) so two devices editing different pages never clobber each other.
 
-- [ ] **Task 5: Wire dirty-page tracking & lazy asset hydration into Whiteboard UI (`crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
+- [x] **Task 5: Wire dirty-page tracking & lazy asset hydration into Whiteboard UI (`crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
   - Track `dirty_page_ids: StoredValue<HashSet<String>>` whenever a stroke finishes, element edits/deletes, or page properties change (mark only the active `page_id` dirty — never mark all pages dirty).
   - Update `persist_notebook` (preserve pre-cloned `Arc` pattern in `persist_for_*` block before `view!`) to:
     1. Save only the dirty page chunk(s) + manifest to IndexedDB immediately (sub-millisecond, zero UI jank).
@@ -77,7 +77,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - On page switch / notebook open, hydrate referenced `asset_hash` blobs from IndexedDB first, falling back to Supabase Storage download once and caching locally.
   - On `online` browser event and on startup, flush any queued items from IndexedDB `sync_queue`.
 
-- [ ] **Task 6: Backward-compatible migration from legacy `whiteboard_notebook_v1` & final verification**
+- [x] **Task 6: Backward-compatible migration from legacy `whiteboard_notebook_v1` & final verification**
   - On startup, if `wb_v2/manifest.json.gz` does not exist in IndexedDB or Supabase, check legacy `WHITEBOARD_STORAGE_KEY` (localStorage) and legacy cloud `CLOUD_NOTEBOOK_FILE_ID` (`whiteboard_notebook_v1`):
     - Automatically convert all pages via `extract_inline_assets` + `encode_page_chunk`, save to IndexedDB `v2`, and upload chunked `wb_v2/` without deleting legacy v1 immediately (safe rollback).
   - Run `cargo check --workspace` and WASM check (`RUSTFLAGS="-D warnings" cargo check --target wasm32-unknown-unknown -p pdf-studio-web`) to verify 0 warnings, 0 errors, and intact `Cargo.lock`.

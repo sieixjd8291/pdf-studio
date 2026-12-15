@@ -3150,13 +3150,13 @@ fn draw_element(
             let body_y = y1 + header_h;
             let body_h = (h - header_h).max(1.0);
             let active_url = get_cached_pdf_page_url(&el.id, cur)
-                .or_else(|| pages.get(cur).filter(|s| !s.is_empty()).cloned())
+                .or_else(|| pages.get(cur).and_then(crate::storage::pdf_snapshot_url))
                 .or_else(|| {
                     if cur == 0 {
                         cover_asset_id
                             .as_deref()
                             .and_then(crate::storage::get_wb_asset_data_url_sync)
-                            .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                            .or_else(|| pages.first().and_then(crate::storage::pdf_snapshot_url))
                     } else {
                         None
                     }
@@ -3175,7 +3175,8 @@ fn draw_element(
             } else {
                 ctx.set_fill_style_str(if is_dark { "#27272a" } else { "#f8fafc" });
                 ctx.fill_rect(x1, body_y, w, body_h);
-                let page_state = get_pdf_page_load_state(&el.id, cur).or_else(|| {
+                let snapshot = pages.get(cur).and_then(|url| url.strip_prefix("wb:"));
+                let page_state = snapshot.and_then(get_wb_asset_load_state).or_else(|| get_pdf_page_load_state(&el.id, cur)).or_else(|| {
                     if cur == 0 && asset_id.is_none() {
                         cover_asset_id.as_deref().and_then(get_wb_asset_load_state)
                     } else {
@@ -3204,7 +3205,9 @@ fn draw_element(
                         );
                     }
                     _ => {
-                        if let Some(cb) = on_need_pdf_page {
+                        if let (Some(id), Some(cb)) = (snapshot, on_need_image_asset) {
+                            cb(id.to_owned());
+                        } else if let Some(cb) = on_need_pdf_page {
                             cb(el.id.clone(), cur, asset_id.clone(), cover_asset_id.clone());
                         }
                         ctx.set_fill_style_str(if is_dark { "#a1a1aa" } else { "#64748b" });
