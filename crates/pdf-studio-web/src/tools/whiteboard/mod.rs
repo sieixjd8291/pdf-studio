@@ -695,15 +695,9 @@ fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
 }
 
 /// Reads sub-pixel `clientX`/`clientY` as `f64` from any `PointerEvent` (avoiding `i32`
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(method, getter, js_name = "clientX")]
-    fn pointer_client_x_f64(this: &web_sys::PointerEvent) -> f64;
-    #[wasm_bindgen(method, getter, js_name = "clientY")]
-    fn pointer_client_y_f64(this: &web_sys::PointerEvent) -> f64;
-}
-
 thread_local! {
+    static CLIENT_X_KEY: JsValue = JsValue::from_str("clientX");
+    static CLIENT_Y_KEY: JsValue = JsValue::from_str("clientY");
     static GET_COALESCED_KEY: JsValue = JsValue::from_str("getCoalescedEvents");
     static DOM_CURSOR_CACHE: RefCell<DomCursorCache> = RefCell::new(DomCursorCache::default());
 }
@@ -730,7 +724,7 @@ fn hide_dom_cursor(cursor_ref: &NodeRef<leptos::html::Div>) {
         return;
     }
     if let Some(el) = cursor_ref.get_untracked() {
-        let _ = el.style().set_property("display", "none");
+        let _ = HtmlElement::style(&el).set_property("display", "none");
     }
 }
 
@@ -750,7 +744,7 @@ fn update_dom_cursor(
     let r = cur.radius_px.clamp(2.5, 64.0);
     let tx = cur.screen_x - r;
     let ty = cur.screen_y - r;
-    let style = el.style();
+    let style = HtmlElement::style(&el);
     let _ = style.set_property(
         "transform",
         &format!("translate3d({tx:.2}px,{ty:.2}px,0)"),
@@ -846,7 +840,7 @@ fn update_dom_cursor(
     let _ = style.set_property("box-shadow", &shadow);
 
     if let Some(dot) = dot_ref.get_untracked() {
-        let dstyle = dot.style();
+        let dstyle = HtmlElement::style(&dot);
         if show_dot {
             let _ = dstyle.set_property("display", "block");
             let _ = dstyle.set_property("background", &dot_bg);
@@ -856,16 +850,23 @@ fn update_dom_cursor(
     }
 }
 
-/// Zero-reflection sub-pixel `clientX`/`clientY` getter preserving fractional coordinates
+/// Cached-key sub-pixel `clientX`/`clientY` getter preserving fractional coordinates
 /// on high-DPI displays and styluses without per-event JS string allocations.
 #[inline]
 fn pointer_client_xy(ev: &web_sys::PointerEvent) -> (f64, f64) {
-    let cx = ev.pointer_client_x_f64();
-    let cy = ev.pointer_client_y_f64();
-    (
-        if cx.is_finite() { cx } else { ev.client_x() as f64 },
-        if cy.is_finite() { cy } else { ev.client_y() as f64 },
-    )
+    let cx = CLIENT_X_KEY
+        .with(|k| js_sys::Reflect::get(ev.as_ref(), k))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| ev.client_x() as f64);
+    let cy = CLIENT_Y_KEY
+        .with(|k| js_sys::Reflect::get(ev.as_ref(), k))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| ev.client_y() as f64);
+    (cx, cy)
 }
 
 /// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
@@ -1453,7 +1454,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let overlay_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let cursor_dom_ref = NodeRef::<leptos::html::Div>::new();
     let cursor_dot_ref = NodeRef::<leptos::html::Div>::new();
-    let last_pointer_activity_ms = StoredValue::new_value(0u64);
+    let last_pointer_activity_ms = StoredValue::new(0u64);
     let minimap_ref = NodeRef::<leptos::html::Canvas>::new();
     let stage_ref = NodeRef::<leptos::html::Div>::new();
     let image_input_ref = NodeRef::<leptos::html::Input>::new();
