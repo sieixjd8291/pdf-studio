@@ -24,7 +24,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: wasm-build
+          shared-key: wasm-check
 
       - name: Check WASM frontend (-D warnings)
         env:
