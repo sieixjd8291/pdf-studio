@@ -694,7 +694,6 @@ fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
     }
 }
 
-/// Reads sub-pixel `clientX`/`clientY` as `f64` from any `PointerEvent` (avoiding `i32`
 thread_local! {
     static CLIENT_X_KEY: JsValue = JsValue::from_str("clientX");
     static CLIENT_Y_KEY: JsValue = JsValue::from_str("clientY");
