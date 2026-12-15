@@ -826,10 +826,10 @@ fn update_dom_cursor(
             "0 0 0 1px rgba(255,255,255,0.9)"
         };
         (
-            format!("1.5px solid {stroke_col}"),
-            "transparent".to_string(),
+            "none".to_string(),
+            stroke_col.to_string(),
             halo.to_string(),
-            cur.is_stylus || r >= 8.0,
+            false,
             stroke_col.to_string(),
         )
     };
@@ -6392,13 +6392,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         true,
                                                     )
                                                 } else {
-                                                    resolve_brush_pressure_damped(
-                                                        0.5,
-                                                        screen_dist,
-                                                        dt,
-                                                        active.smooth_pressure,
-                                                        false,
-                                                    )
+                                                    0.5
                                                 };
                                                 active.smooth_pressure = next_p;
                                                 next_p

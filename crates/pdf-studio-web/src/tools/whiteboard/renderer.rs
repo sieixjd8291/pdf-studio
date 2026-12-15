@@ -1951,37 +1951,10 @@ fn draw_brush_cursor(ctx: &CanvasRenderingContext2d, cur: BrushCursorOverlay<'_>
         ctx.set_line_width(2.0);
         ctx.stroke();
 
-        if rad <= 5.5 && !cur.is_stylus {
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
-            ctx.set_fill_style_str(&fill_col);
-            ctx.fill();
-        } else if rad <= 4.0 {
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
-            ctx.set_fill_style_str(&fill_col);
-            ctx.fill();
-        } else {
-            // Larger brush or stylus hover: translucent size ring + crisp center pinpoint dot
-            ctx.save();
-            ctx.set_global_alpha(0.22);
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
-            ctx.set_fill_style_str(&fill_col);
-            ctx.fill();
-            ctx.restore();
-
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
-            ctx.set_stroke_style_str(&fill_col);
-            ctx.set_line_width(1.35);
-            ctx.stroke();
-
-            ctx.begin_path();
-            let _ = ctx.arc(cur.screen_x, cur.screen_y, 1.8, 0.0, std::f64::consts::TAU);
-            ctx.set_fill_style_str(&fill_col);
-            ctx.fill();
-        }
+        ctx.begin_path();
+        let _ = ctx.arc(cur.screen_x, cur.screen_y, rad, 0.0, std::f64::consts::TAU);
+        ctx.set_fill_style_str(&fill_col);
+        ctx.fill();
     }
     ctx.restore();
 }
