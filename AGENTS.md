@@ -4,6 +4,7 @@ Preview: `sh scripts/preview.sh` (auto-installs pinned Rust from `rust-toolchain
 Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust (`--locked`, keep `Cargo.lock` synced if deps change).
 
 ## Key Files
+- `crates/pdf-studio-core/src/whiteboard_codec.rs` — WBPG v2 page codec, manifest and storage-only asset references.
 - `crates/pdf-studio-core/src/whiteboard.rs` — Whiteboard/notebook data models & stroke types.
 - `crates/pdf-studio-web/src/tools/whiteboard/mod.rs` — Whiteboard UI, pointer events, PDF import, sync state.
 - `crates/pdf-studio-web/src/tools/whiteboard/renderer.rs` — Canvas rendering & freehand stroke smoothing/drawing.

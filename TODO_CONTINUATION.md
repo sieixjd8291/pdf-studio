@@ -29,7 +29,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 
 ## Task Checklist (Cost-Sorted, Bottom-Up, Build-Safe)
 
-- [ ] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
+- [x] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
   - Export module from `crates/pdf-studio-core/src/lib.rs` (zero new heavy dependencies; reuse `serde` and existing workspace deps, or pure-Rust varint/ZigZag + SHA-256 helper so `Cargo.lock` stays untouched unless a tiny crate is already in workspace).
   - Define `ChunkedNotebookManifest` (`schema_version: 2`, `updated_at`, `folders`, `notebooks` with metadata + ordered `page_ids`, `page_hashes: BTreeMap<String, PageChunkMeta>` where `PageChunkMeta { hash, updated_at, byte_len }`, `tombstones`).
   - Implement fixed-point quantization + delta ZigZag varint encoding for `ElementKind::Freehand` stroke points:
@@ -93,5 +93,6 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 - **Offline safety:** Local strokes must always persist to IndexedDB immediately even when offline or logged out; cloud sync only runs when authenticated + online.
 
 ## Changes & Status
-- **Status:** Plan created; ready for implementation starting at **Task 1**.
-- **Next files to read for Task 1:** `crates/pdf-studio-core/Cargo.toml`, `crates/pdf-studio-core/src/lib.rs`, `crates/pdf-studio-core/src/whiteboard.rs` (around `ElementKind::Freehand`, `WhiteboardPage`, `NotebookWorkspace`).
+- **Task 1 implemented, compilation pending:** `whiteboard_codec.rs` adds WBPG v2, gzip, SHA-256, manifest with trash refs and global page order. Cargo unavailable here; verify locked build and round trips in Rust environment. Quantization is not bit-exact.
+- **Task 2 partial:** `extract_inline_assets` deduplicates base64 image/PDF data on a storage copy, retaining existing asset IDs and using `wb-asset:<hash>;<mime>` in image URLs and indexed PDF preview slots. No separate PDF field on WhiteboardPage. `compress_page` expects extraction first. Existing runtime is unchanged.
+- **Next:** Inspect `crates/pdf-studio-web/src/tools/whiteboard/mod.rs` and existing asset storage for original PDF bytes, import-time references and hydration. Preserve v1 until v2 can restore all assets. Then implement Task 3 in `storage.rs`.
