@@ -1,0 +1,296 @@
+use super::*;
+use crate::storage::{self, chunks as db};
+use pdf_studio_core::{
+    whiteboard::{merge_notebooks, ElementKind, NotebookWorkspace},
+    whiteboard_codec::{
+        compute_content_hash, gzip, inflate, is_hash, ChunkedNotebookManifest as Manifest,
+    },
+};
+
+const INDEX: &str = "wb_v2/manifest.json.gz";
+fn valid(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn page_path(id: &str, hash: &str) -> Result<String, String> {
+    if !valid(id) || !is_hash(hash) {
+        return Err("Invalid notebook page key".into());
+    }
+    // A failed or concurrent write must not invalidate the previous manifest.
+    Ok(format!("wb_v2/pages/{id}-{hash}.bin.gz"))
+}
+pub(super) fn asset_path(id: &str) -> Result<String, String> {
+    if !valid(id) {
+        return Err("Invalid asset key".into());
+    }
+    Ok(if is_hash(id) {
+        format!("wb_v2/assets/{id}.bin")
+    } else {
+        format!("wb_assets/{id}")
+    })
+}
+async fn object(uid: &str, path: &str, body: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+    let (base, key) = resolve_supabase_config();
+    if !valid(uid) || !is_supabase_configured(&base, &key) || !is_online() {
+        return Err("Cloud unavailable".into());
+    }
+    let win = web_sys::window().ok_or("No window")?;
+    let mut url = format!("{base}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
+    if body.is_none() {
+        url.push_str(&format!("?t={}", now_ms()))
+    }
+    for attempt in 0..2 {
+        if get_access_token().is_none() && get_refresh_token().is_some() {
+            let _ = refresh_supabase_session().await;
+        }
+        let token = get_access_token().ok_or("Sign in to sync")?;
+        let opts = web_sys::RequestInit::new();
+        let headers = web_sys::Headers::new().map_err(|_| "Headers unavailable")?;
+        for (k, v) in [
+            ("apikey", key.as_str()),
+            ("Authorization", &format!("Bearer {token}")),
+        ] {
+            headers.set(k, v).map_err(|_| "Invalid headers")?;
+        }
+        if let Some(data) = body {
+            opts.set_method("POST");
+            opts.set_body(&js_sys::Uint8Array::from(data).into());
+            headers
+                .set("Content-Type", "application/gzip")
+                .map_err(|_| "Invalid content type")?;
+            headers
+                .set("cache-control", "0")
+                .map_err(|_| "Invalid cache control")?;
+            headers
+                .set("x-upsert", "true")
+                .map_err(|_| "Invalid upload")?;
+        }
+        opts.set_headers(&headers);
+        let resp = fetch_with_timeout(&win, &url, &opts, 30000).await?;
+        let status = resp.status();
+        if resp.ok() && body.is_some() {
+            return Ok(None);
+        }
+        if body.is_none() && status == 404 {
+            return Ok(None);
+        }
+        if resp.ok() || status == 400 {
+            let buf = JsFuture::from(resp.array_buffer().map_err(|_| "Missing response")?)
+                .await
+                .map_err(|_| "Incomplete response")?;
+            let data = js_sys::Uint8Array::new(&buf).to_vec();
+            if resp.ok() {
+                return Ok(Some(data));
+            }
+            if body.is_none()
+                && serde_json::from_slice::<serde_json::Value>(&data).is_ok_and(|e| {
+                    e["statusCode"] == "404" || e["statusCode"] == 404 || e["code"] == "NoSuchKey"
+                })
+            {
+                return Ok(None);
+            }
+        }
+        if attempt == 0 && matches!(status, 400 | 401 | 403) && get_refresh_token().is_some() {
+            let _ = refresh_supabase_session().await;
+            continue;
+        }
+        return Err(format!("Notebook storage HTTP {status}"));
+    }
+    Err("Session expired".into())
+}
+async fn index(uid: &str) -> Result<Option<Manifest>, String> {
+    let Some(data) = object(uid, INDEX, None).await? else {
+        return Ok(None);
+    };
+    let m: Manifest = serde_json::from_slice(&inflate(&data)?).map_err(|e| e.to_string())?;
+    if m.schema_version != 2
+        || m.page_hashes.len() != m.page_ids.len() + m.metadata.deleted_pages.len()
+    {
+        return Err("Invalid notebook index".into());
+    }
+    Ok(Some(m))
+}
+async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
+    let mut loaded = HashMap::new();
+    for (id, meta) in &m.page_hashes {
+        let path = page_path(id, &meta.hash)?;
+        let data = match db::idb_load_page_chunk(uid, id, meta).await {
+            Some(bytes) => bytes,
+            None => object(uid, &path, None)
+                .await?
+                .ok_or("Missing remote page")?,
+        };
+        loaded.insert(id.clone(), db::unpack(id, meta, &data)?);
+    }
+    Ok(CloudNotebookPayload {
+        notebook: db::assemble(m, loaded)?,
+        tombstones: m.tombstones.clone().into_iter().collect(),
+    })
+}
+async fn legacy(uid: &str) -> Result<Option<CloudNotebookPayload>, String> {
+    let Some(bytes) = object(uid, CLOUD_NOTEBOOK_FILE_ID, None).await? else {
+        return Ok(None);
+    };
+    let mut payload: CloudNotebookPayload =
+        serde_json::from_str(&decode_maybe_gzipped(&bytes)).map_err(|e| e.to_string())?;
+    storage::offload_notebook_media_in_place(&mut payload.notebook);
+    Ok(Some(payload))
+}
+async fn migrate_ids(uid: &str, ws: &mut NotebookWorkspace) -> Result<(), String> {
+    let mut remap = HashMap::new();
+    for id in db::pages(ws)
+        .flat_map(db::refs)
+        .filter(|id| !is_hash(id))
+        .collect::<HashSet<_>>()
+    {
+        let (mime, data) = download_wb_asset_bytes(uid, &id).await?;
+        let hash = compute_content_hash(&data);
+        storage::cache_wb_asset_bytes(&hash, &mime, data);
+        remap.insert(id, hash);
+    }
+    let replace = |field: &mut Option<String>| {
+        if let Some(hash) = field.as_ref().and_then(|id| remap.get(id)) {
+            *field = Some(hash.clone())
+        }
+    };
+    for page in ws
+        .pages
+        .iter_mut()
+        .chain(ws.deleted_pages.iter_mut().map(|r| &mut r.page))
+    {
+        for el in &mut page.elements {
+            match &mut el.kind {
+                ElementKind::Image { asset_id, .. } | ElementKind::FileCard { asset_id, .. } => {
+                    replace(asset_id)
+                }
+                ElementKind::PdfDocument {
+                    asset_id,
+                    cover_asset_id,
+                    ..
+                } => {
+                    replace(asset_id);
+                    replace(cover_asset_id)
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+fn tag(m: &Manifest) -> Result<String, String> {
+    Ok(compute_content_hash(
+        &serde_json::to_vec(m).map_err(|e| e.to_string())?,
+    ))
+}
+pub(super) async fn pull_whiteboard_chunks_from_cloud(
+    uid: &str,
+    known: Option<&str>,
+) -> Result<CloudNotebookFetch, String> {
+    let Some(m) = index(uid).await? else {
+        let Some(old) = legacy(uid).await? else {
+            return Ok(CloudNotebookFetch::NotFound);
+        };
+        let result = sync_whiteboard_chunks_to_cloud(uid, old, None).await?;
+        let (notebook, tombstones) = result.merged_remote.ok_or("Missing migration result")?;
+        return Ok(CloudNotebookFetch::Updated {
+            notebook,
+            tombstones,
+            etag: result.etag,
+        });
+    };
+    let etag = tag(&m)?;
+    if known == Some(etag.as_str()) {
+        return Ok(CloudNotebookFetch::NotModified);
+    }
+    let payload = load(uid, &m).await?;
+    Ok(CloudNotebookFetch::Updated {
+        notebook: payload.notebook,
+        tombstones: payload.tombstones,
+        etag: Some(etag),
+    })
+}
+pub(super) async fn sync_whiteboard_chunks_to_cloud(
+    uid: &str,
+    mut local: CloudNotebookPayload,
+    known: Option<&str>,
+) -> Result<CloudNotebookSaveOutcome, String> {
+    for attempt in 0..3 {
+        let base = index(uid).await?;
+        let remote = match &base {
+            Some(m) if attempt == 0 && known == Some(tag(m)?.as_str()) => None,
+            Some(m) => Some(load(uid, m).await?),
+            None => legacy(uid).await?,
+        };
+        if let Some(remote) = remote {
+            for (id, ts) in remote.tombstones {
+                let v = local.tombstones.entry(id).or_default();
+                *v = (*v).max(ts);
+            }
+            local.notebook = merge_notebooks(&local.notebook, &remote.notebook, &local.tombstones);
+        }
+        let ws = &mut local.notebook;
+        storage::offload_notebook_media_in_place(ws);
+        migrate_ids(uid, ws).await?;
+        let mut m = db::manifest(ws, &local.tombstones);
+        let mut changes = Vec::new();
+        for page in db::pages(ws) {
+            let previous = base.as_ref().and_then(|b| b.page_hashes.get(&page.id));
+            let cached = db::cached_meta(uid, page);
+            let meta = match cached {
+                Some(meta) if Some(&meta) == previous => meta,
+                _ => {
+                    let (meta, data) = db::pack(page)?;
+                    if Some(&meta) != previous {
+                        changes.push((page_path(&page.id, &meta.hash)?, data));
+                    }
+                    meta
+                }
+            };
+            m.page_hashes.insert(page.id.clone(), meta);
+        }
+        let known: HashSet<_> = base
+            .iter()
+            .flat_map(|b| b.page_hashes.values())
+            .flat_map(|p| p.assets.iter())
+            .collect();
+        for id in m
+            .page_hashes
+            .values()
+            .flat_map(|p| p.assets.iter())
+            .collect::<HashSet<_>>()
+        {
+            if known.contains(id) {
+                continue;
+            }
+            if !is_hash(id) {
+                return Err("Invalid media reference".into());
+            }
+            let (mime, bytes) = storage::get_wb_asset_bytes(id)
+                .await
+                .ok_or("Media not yet available")?;
+            if compute_content_hash(&bytes) != *id {
+                return Err("Media checksum mismatch".into());
+            }
+            upload_wb_asset_bytes(uid, id, &mime, &bytes).await?;
+        }
+        for (path, data) in changes {
+            object(uid, &path, Some(&data)).await?;
+        }
+        if index(uid).await? != base {
+            continue;
+        }
+        if base.as_ref() != Some(&m) {
+            let data = gzip(&serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
+            object(uid, INDEX, Some(&data)).await?;
+            notify_whiteboard_realtime(uid, m.updated_at);
+        }
+        return Ok(CloudNotebookSaveOutcome {
+            merged_remote: Some((local.notebook, local.tombstones)),
+            etag: Some(tag(&m)?),
+        });
+    }
+    Err("Notebook changed during sync; retrying later".into())
+}

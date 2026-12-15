@@ -16,11 +16,11 @@ use crate::storage::{
     cache_wb_asset_bytes, compute_wb_asset_id, decode_base64_data_url, encode_bytes_to_data_url,
     get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync,
     load_cloud_cached_notebook, load_local_notebook, next_uid, now_ms,
-    offload_notebook_media_in_place, save_cloud_cached_notebook, save_local_notebook,
+    offload_notebook_media_in_place, chunks,
 };
 use crate::supabase::{
     connect_whiteboard_realtime, disconnect_whiteboard_realtime, download_wb_asset_bytes,
-    enqueue_cloud_notebook_save_with_callback, flush_cloud_notebook_keepalive,
+    enqueue_cloud_notebook_save_with_callback,
     load_cloud_notebook_conditional, use_auth, CloudNotebookFetch,
 };
 use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
@@ -1713,15 +1713,19 @@ pub fn WhiteboardView() -> impl IntoView {
         })
     };
 
-    // Fast coalescing local + cloud persistence: short 250ms debounce so edits flush rapidly
-    // without stalling behind requestIdleCallback, and cloud_status only reports "synced"
-    // after a confirmed 2xx Supabase Storage upload.
+    let restoring = StoredValue::new(true);
+    let save_chunks = move |ws: &NotebookWorkspace| {
+        if restoring.get_value() { return; }
+        let uid = active_mode_uid.get_value().unwrap_or_default();
+        sync_element_tombstones(ws);
+        chunks::save(&uid, ws, &page_tombstones.get_value(), !uid.is_empty());
+    };
     let flush_persist_now = move |expected_rev: u64, show_error_toast: bool| {
+        if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u|u.uid) { return; }
         let _ = notebook.try_with_untracked(|latest| {
             sync_element_tombstones(latest);
             if let Some(u) = auth.user.try_get_untracked().flatten() {
                 let uid = u.uid.clone();
-                save_cloud_cached_notebook(&uid, latest);
                 let tombs = page_tombstones.get_value();
                 upload_in_flight.set_value(true);
                 upload_started_ms.set_value(now_ms());
@@ -1730,6 +1734,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     uid.clone(),
                     latest.clone(),
                     tombs,
+                    last_cloud_etag.get_value(),
                     move |res| {
                         if !auth
                             .user
@@ -1743,9 +1748,11 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         match res {
                             Ok(outcome) => {
-                                if let Some(etag) = outcome.etag {
-                                    last_cloud_etag.set_value(Some(etag));
+                                if local_dirty_rev.get_value() != expected_rev || is_drawing_freehand.get_value() || editing_text.try_get_untracked().flatten().is_some() {
+                                    upload_in_flight.set_value(false);
+                                    return;
                                 }
+                                last_cloud_etag.set_value(outcome.etag);
                                 if let Some((mut merged_nb, merged_tombs)) = outcome.merged_remote {
                                     if !is_drawing_freehand.get_value()
                                         && editing_text.try_get_untracked().flatten().is_none()
@@ -1775,7 +1782,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         });
                                         page_tombstones.set_value(merged_tombs);
                                         refresh_known_element_ids(&merged_nb);
-                                        save_cloud_cached_notebook(&uid, &merged_nb);
+                                        chunks::save(&uid, &merged_nb, &page_tombstones.get_value(), false);
                                         scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                     }
@@ -1798,7 +1805,6 @@ pub fn WhiteboardView() -> impl IntoView {
                     },
                 );
             } else {
-                save_local_notebook(latest);
                 upload_in_flight.set_value(false);
                 if local_dirty_rev.get_value() == expected_rev {
                     local_dirty.set_value(false);
@@ -1818,16 +1824,7 @@ pub fn WhiteboardView() -> impl IntoView {
         if !local_dirty.get_value() {
             return;
         }
-        let _ = notebook.try_with_untracked(|latest| {
-            sync_element_tombstones(latest);
-            if let Some(u) = auth.user.try_get_untracked().flatten() {
-                save_cloud_cached_notebook(&u.uid, latest);
-                let tombs = page_tombstones.get_value();
-                flush_cloud_notebook_keepalive(&u.uid, latest, &tombs);
-            } else {
-                save_local_notebook(latest);
-            }
-        });
+        let _ = notebook.try_with_untracked(save_chunks);
     };
 
     let schedule_persist = {
@@ -1870,11 +1867,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = if auth.user.try_get_untracked().flatten().is_some() {
-                    450
-                } else {
-                    900
-                };
+                let debounce_ms = 900;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -1887,7 +1880,8 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> = {
         let schedule_persist = schedule_persist.clone();
-        Arc::new(move |_nb: &NotebookWorkspace| {
+        Arc::new(move |nb: &NotebookWorkspace| {
+            save_chunks(nb);
             schedule_persist();
         })
     };
@@ -1921,7 +1915,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let drag_sync = drag_sync.clone();
             let pull_in_flight = pull_in_flight.clone();
             Rc::new(move |show_syncing: bool| {
-                if pull_in_flight.get() {
+                if restoring.get_value() || local_dirty.get_value() || pull_in_flight.get() {
                     return;
                 }
                 let Some(u) = auth.user.try_get_untracked().flatten() else {
@@ -1968,12 +1962,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             tombstones: mut cloud_tombs,
                             etag,
                         } => {
-                            if etag.is_some() {
-                                last_cloud_etag.set_value(etag);
-                            }
                             let local_changed_during_pull = local_dirty_rev.get_value() != rev_before
                                 || persist_timer.get_value().is_some()
-                                || (!show_syncing && local_dirty.get_value());
+                                || local_dirty.get_value();
                             if !local_changed_during_pull
                                 && auth
                                     .user
@@ -2004,7 +1995,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     && local_dirty_rev.get_value() == 0
                                     && !cloud_nb.pages.is_empty();
                                 let _ = notebook.try_update(|local| {
-                                    let prev_json = serde_json::to_string(local).ok();
+                                    last_cloud_etag.set_value(etag);
                                     let local_is_blank_default = is_untouched_fresh_local
                                         && local.pages.len() == 1
                                         && local.pages[0].elements.is_empty()
@@ -2044,11 +2035,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                             merged.active_page_id = local.active_page_id.clone();
                                         }
                                     }
-                                    let next_json = serde_json::to_string(&merged).ok();
-                                    if next_json != prev_json || show_syncing {
+                                    if merged != *local || show_syncing || cloud_tombs != page_tombstones.get_value() {
+                                        chunks::save(&uid, &merged, &cloud_tombs, false);
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
-                                        save_cloud_cached_notebook(&uid, &merged);
                                         *local = merged;
                                         changed = true;
                                     }
@@ -2096,8 +2086,59 @@ pub fn WhiteboardView() -> impl IntoView {
 
         let pull_on_auth = pull_cloud_now.clone();
         let pull_in_flight_auth = pull_in_flight.clone();
+        let restore_epoch = StoredValue::new(0u64);
+        let mut previous_mode = None;
         Effect::new(move |_| {
-            let Some(u) = auth.user.get() else {
+            let user = auth.user.get();
+            let mode = user.as_ref().map(|u|u.uid.clone());
+            if previous_mode.as_ref() == Some(&mode) { return; }
+            previous_mode = Some(mode.clone());
+            restoring.set_value(true);
+            let epoch = restore_epoch.get_value().wrapping_add(1);
+            restore_epoch.set_value(epoch);
+            page_tombstones.set_value(HashMap::new());
+            upload_in_flight.set_value(false);
+            if let (Some(win),Some(timer))=(web_sys::window(),persist_timer.get_value()) {
+                win.clear_timeout_with_handle(timer);
+                persist_timer.set_value(None);
+            }
+            let pull = pull_on_auth.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let uid = mode.unwrap_or_default();
+                let result = chunks::restore(&uid).await;
+                if restore_epoch.try_get_value()!=Some(epoch) {return;}
+                let mut pending = local_dirty.get_value();
+                match result {
+                    Ok(Some((mut ws, mut tombs, queued))) => {
+                        if pending {
+                            tombs.extend(page_tombstones.get_value());
+                            notebook.with_untracked(|cur|ws=merge_notebooks(cur,&ws,&tombs));
+                        }
+                        pending |= queued;
+                        page_tombstones.set_value(tombs);
+                        refresh_known_element_ids(&ws);
+                        notebook.set(ws);
+                        scene_cache_sig.set_value(None);
+                        render_tick.update(|t|*t=t.wrapping_add(1));
+                    }
+                    Ok(None) => {
+                        pending |= !uid.is_empty() && load_cloud_cached_notebook(&uid).is_some();
+                        notebook.update(offload_notebook_media_in_place);
+                    }
+                    Err(err) => {
+                        toast.error(err);
+                        cloud_status.set("error");
+                        return;
+                    }
+                }
+                restoring.set_value(false);
+                local_dirty.set_value(pending && !uid.is_empty());
+                if pending || uid.is_empty() {notebook.with_untracked(save_chunks);}
+                if !uid.is_empty() {
+                    if pending {flush_persist_now(local_dirty_rev.get_value(),false)} else {pull(true)}
+                }
+            });
+            let Some(u) = user else {
                 disconnect_whiteboard_realtime();
                 last_cloud_etag.set_value(None);
                 cloud_hydrated_uid.set_value(None);
@@ -2133,7 +2174,6 @@ pub fn WhiteboardView() -> impl IntoView {
             renderer::clear_all_asset_failures();
             scene_cache_sig.set_value(None);
             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-            pull_on_auth(true);
             let pull_rt = pull_on_auth.clone();
             let pull_flag_rt = pull_in_flight_auth.clone();
             connect_whiteboard_realtime(u.uid, move || {
@@ -3693,12 +3733,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                     ..
                                 } => {
                                     if let Some(url) = renderer::get_cached_pdf_page_url(&el.id, *current_page)
-                                        .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned())
+                                        .or_else(|| pages.get(*current_page).and_then(crate::storage::pdf_snapshot_url))
                                         .or_else(|| {
                                             cover_asset_id
                                                 .as_deref()
                                                 .and_then(get_wb_asset_data_url_sync)
-                                                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                                .or_else(|| pages.first().and_then(crate::storage::pdf_snapshot_url))
                                         })
                                     {
                                         preload_urls.push(url);
@@ -3787,12 +3827,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                     ..
                                 } => {
                                     if let Some(url) = renderer::get_cached_pdf_page_url(&el.id, *current_page)
-                                        .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned())
+                                        .or_else(|| pages.get(*current_page).and_then(crate::storage::pdf_snapshot_url))
                                         .or_else(|| {
                                             cover_asset_id
                                                 .as_deref()
                                                 .and_then(get_wb_asset_data_url_sync)
-                                                .or_else(|| pages.first().filter(|s| !s.is_empty()).cloned())
+                                                .or_else(|| pages.first().and_then(crate::storage::pdf_snapshot_url))
                                         })
                                     {
                                         preload_urls.push(url);
@@ -5565,7 +5605,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     renderer::set_wb_asset_load_state(aid, None);
                                 }
                                 let preload_url = renderer::get_cached_pdf_page_url(&target_id, next_pg)
-                                    .or_else(|| pages.get(next_pg).filter(|s| !s.is_empty()).cloned());
+                                    .or_else(|| pages.get(next_pg).and_then(crate::storage::pdf_snapshot_url));
                                 let mut updated_nb = None;
                                 let _ = notebook.try_update(|nb_mut| {
                                     if let Some(p) = nb_mut.active_page_mut() {
@@ -9891,7 +9931,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         }
                                                     } else {
                                                         renderer::get_cached_pdf_page_url(&eid, 0)
-                                                            .or_else(|| pages_fallback.first().filter(|s| !s.is_empty()).cloned())
+                                                            .or_else(|| pages_fallback.first().and_then(crate::storage::pdf_snapshot_url))
                                                             .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
                                                     }
                                                 } else {
@@ -10061,7 +10101,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         }
                                                     } else {
                                                         renderer::get_cached_pdf_page_url(&eid, 0)
-                                                            .or_else(|| pages_fallback.first().filter(|s| !s.is_empty()).cloned())
+                                                            .or_else(|| pages_fallback.first().and_then(crate::storage::pdf_snapshot_url))
                                                             .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
                                                     }
                                                 } else {
@@ -11986,7 +12026,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                             *current_page -= 1;
                                                                             target_pg = Some(*current_page);
                                                                             preload_url = renderer::get_cached_pdf_page_url(&id_prev, *current_page)
-                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
+                                                                                .or_else(|| pages.get(*current_page).and_then(crate::storage::pdf_snapshot_url));
                                                                             el.updated_at = now_ms();
                                                                         }
                                                                     }
@@ -12041,7 +12081,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                             *current_page += 1;
                                                                             target_pg = Some(*current_page);
                                                                             preload_url = renderer::get_cached_pdf_page_url(&id_next, *current_page)
-                                                                                .or_else(|| pages.get(*current_page).filter(|s| !s.is_empty()).cloned());
+                                                                                .or_else(|| pages.get(*current_page).and_then(crate::storage::pdf_snapshot_url));
                                                                             el.updated_at = now_ms();
                                                                         }
                                                                     }
@@ -12152,7 +12192,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                             }
                                                                         } else {
                                                                             renderer::get_cached_pdf_page_url(&eid, 0)
-                                                                                .or_else(|| pages_fb.first().filter(|s| !s.is_empty()).cloned())
+                                                                                .or_else(|| pages_fb.first().and_then(crate::storage::pdf_snapshot_url))
                                                                                 .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
                                                                         }
                                                                     } else {
@@ -12317,7 +12357,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                             }
                                                                         } else {
                                                                             renderer::get_cached_pdf_page_url(&eid, 0)
-                                                                                .or_else(|| pages_fb.first().filter(|s| !s.is_empty()).cloned())
+                                                                                .or_else(|| pages_fb.first().and_then(crate::storage::pdf_snapshot_url))
                                                                                 .and_then(|u| decode_base64_data_url(&u).map(|(m, b)| (m, b, u)))
                                                                         }
                                                                     } else {

@@ -14,6 +14,9 @@ Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust 
 - `crates/pdf-studio-web/src/storage.rs` — IndexedDB/local persistence.
 - `crates/pdf-studio-web/src/supabase.rs` — Cloud sync & Supabase storage/DB calls.
 
+- `crates/pdf-studio-core/src/whiteboard_codec.rs` — WBPG v2 frames and SHA-256 references.
+- `crates/pdf-studio-web/src/{storage,supabase}/chunks.rs` — IndexedDB queue and manifest-last sync; retain v1 for rollback.
+
 ## Critical Rules
 - Zero unused imports/vars (`-D warnings` safe), balanced delimiters, valid WASM/SSR boundaries.
 - Pre-clone `Arc` callbacks (e.g. `persist_notebook`) in the `persist_for_*` block before `view!` in `mod.rs` so sibling `move ||` closures never hit `E0382`.
