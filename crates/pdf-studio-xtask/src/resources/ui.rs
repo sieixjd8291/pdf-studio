@@ -7222,69 +7222,103 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     max-width: calc(100vw - 24px);
     max-height: min(60dvh, calc(100dvh - 140px));
   }
+  /* Open More-tools menu upward above the bottom dock so overflow-x:auto never clips it */
+  .wb-more-menu {
+    position: fixed !important;
+    top: auto !important;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px)) !important;
+    right: 12px !important;
+    left: auto !important;
+    z-index: 65;
+  }
   .wb-minimap-canvas {
     width: 140px;
     height: 88px;
   }
-  /* Tidy compact inspector styling for all portrait sizes */
+}
+
+/* Tablets & Phones ONLY (touch devices + portrait tablets/phones; never PC/laptop):
+   Compact single-row horizontal formatting ribbon for stroke/style properties */
+@media (hover: none) and (pointer: coarse), (orientation: portrait) and (max-width: 1180px) {
   .wb-props {
-    gap: 9px;
-    padding: 11px 12px;
-    border-radius: 16px;
+    position: absolute;
+    top: 54px;
+    left: 50%;
+    right: auto;
+    bottom: auto;
+    transform: translateX(-50%);
+    width: fit-content;
+    max-width: calc(100% - 20px);
+    height: auto;
+    max-height: 54px;
+    margin: 0;
+    padding: 6px 10px;
+    border-radius: 14px;
     z-index: 28;
     box-shadow: var(--shadow-lg);
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 10px;
+  }
+  .wb-props::-webkit-scrollbar {
+    display: none;
+  }
+  .wb-props .wb-prop-group {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    padding-right: 10px;
+    border-right: 1px solid var(--line);
+  }
+  .wb-props .wb-prop-group:last-child {
+    border-right: none;
+    padding-right: 0;
+  }
+  .wb-props .wb-prop-label {
+    font-size: 10.5px;
+    margin-bottom: 0;
+    white-space: nowrap;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .wb-props .wb-swatches {
+    flex-wrap: nowrap;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .wb-props .wb-seg {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    width: auto;
   }
   .wb-props .wb-seg-btn {
     height: 28px;
     min-height: 28px;
-    font-size: 11.5px;
-  }
-  .wb-props .wb-prop-label {
+    min-width: 28px;
+    padding: 0 7px;
     font-size: 11px;
-    margin-bottom: 4px;
-  }
-  .wb-swatches {
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-}
-
-/* Portrait Tablets (660px - 1180px portrait): anchor Inspector as a sleek top-right popover under the blue toggle */
-@media (orientation: portrait) and (min-width: 660px) {
-  .wb-props {
-    top: 54px;
-    right: 10px;
-    left: auto;
-    bottom: auto;
-    width: 268px;
-    max-width: calc(100% - 20px);
-    max-height: calc(100dvh - 134px);
-    margin: 0;
-  }
-}
-
-/* Portrait Phones & Narrow Split-Screen (< 660px): compact bottom sheet right above the single tool dock */
-@media (max-width: 659px) {
-  .wb-props {
-    top: auto;
-    bottom: calc(62px + env(safe-area-inset-bottom, 0px));
-    left: 8px;
-    right: 8px;
-    width: auto;
-    max-width: 420px;
-    margin: 0 auto;
-    max-height: min(40dvh, calc(100% - 132px));
-    padding-top: 14px;
-  }
-  .wb-props::before {
-    content: "";
-    display: block;
-    width: 34px;
-    height: 3.5px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--text, #e2e8f0) 24%, transparent);
-    margin: -4px auto 4px;
     flex-shrink: 0;
+  }
+  .wb-props input[type="range"] {
+    width: 72px;
+    flex-shrink: 0;
+  }
+  .wb-props .wb-brush-num {
+    width: 38px;
+    flex-shrink: 0;
+  }
+}
+
+/* Landscape touch tablets: place 1-row ribbon neatly under the top tool dock */
+@media (hover: none) and (pointer: coarse) and (orientation: landscape) {
+  .wb-props {
+    top: 58px;
   }
 }
 
@@ -7342,9 +7376,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     bottom: 58px;
     right: 8px;
   }
+  .wb-more-menu {
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px)) !important;
+    right: 8px !important;
+  }
   .wb-props {
-    bottom: calc(56px + env(safe-area-inset-bottom, 0px));
-    max-height: min(42dvh, calc(100% - 122px));
+    top: 48px;
+    max-width: calc(100% - 16px);
+    padding: 5px 8px;
   }
   .wb-eraser-bar {
     top: 48px;

@@ -2304,12 +2304,12 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     let bh = (max_y - min_y).max(0.0);
     let diag = bw.hypot(bh);
     // Reject tiny cramped letters (e, a, o, s, 8, m, w) and short strokes
-    if axis_reversals < 3 || path_len < 85.0 || bw.max(bh) < 22.0 || diag < 24.0 {
+    if axis_reversals < 2 || path_len < 75.0 || bw.max(bh) < 22.0 || diag < 24.0 {
         return false;
     }
     // Deliberate scratch-outs pack significantly more ink per bounding diagonal than normal writing
     let density = path_len / diag;
-    if density < 2.75 {
+    if density < 2.2 {
         return false;
     }
 
@@ -2335,7 +2335,7 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
 
     // Count back-and-forth oscillation passes along the dominant axis with hysteresis
     let first = points[0];
-    let min_swing = (u_span * 0.22).max(9.0);
+    let min_swing = (u_span * 0.24).max(10.0);
     let mut passes: Vec<(f64, f64, f64)> = Vec::new();
     let mut dir_sign: i8 = 0;
     let mut extreme_u = first[0] * ux + first[1] * uy;
@@ -2398,17 +2398,17 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             pass_v_sum / (pass_v_cnt as f64),
         ));
     }
-    // Need at least 4 deliberate passes (3 reversals)
-    if passes.len() < 4 {
+    // Need at least 3 deliberate back-and-forth passes (2 reversals)
+    if passes.len() < 3 {
         return false;
     }
     let avg_swing =
         passes.iter().map(|&(a, b, _)| b - a).sum::<f64>() / (passes.len() as f64);
-    if avg_swing < u_span * 0.36 {
+    if avg_swing < u_span * 0.44 {
         return false;
     }
 
-    // Measure consecutive-pass overlap along the oscillation axis
+    // Measure consecutive-pass overlap along the oscillation axis and perpendicular progression
     let mut overlap_sum = 0.0;
     let mut overlap_pairs = 0usize;
     let mut v_step_sum = 0.0;
@@ -2426,17 +2426,27 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
     } else {
         0.0
     };
-    if avg_overlap < 0.50 {
+    if avg_overlap < 0.52 {
         return false;
     }
 
-    // Perpendicular progression check: normal handwriting ("m", "w", "M", "W", cursive words)
-    // marches monotonically along v across a wide baseline, whereas scribbles stay compact or retrace.
+    // Hard handwriting/cursive rejection (applies regardless of loop self-crossings):
+    // Cursive words and wide-baseline handwriting ("hello", "minimum", "m", "w", loops)
+    // march monotonically along the perpendicular baseline `v` across a span comparable to
+    // or wider than the oscillation height `u_span`. Real scribbles either oscillate along
+    // their dominant/long axis (`v_span <= u_span * 0.85`) or repeatedly retrace along `v`.
     let v_drift = (passes[passes.len() - 1].2 - passes[0].2).abs();
     let v_monotonicity = v_drift / v_step_sum.max(1e-3);
+    if v_monotonicity > 0.62 && v_span > u_span * 0.80 {
+        return false;
+    }
+    // Also reject wide horizontal cursive words whose oscillations are strictly along the short axis
+    if v_span > u_span * 1.15 && v_monotonicity > 0.48 {
+        return false;
+    }
 
-    // Resample to compact chords
-    let step = (diag * 0.07).clamp(4.0, 12.0);
+    // Resample to compact chords for self-crossing / retrace check
+    let step = (diag * 0.07).clamp(4.0, 14.0);
     let mut chords: Vec<[f64; 2]> = Vec::with_capacity(48);
     chords.push(first);
     let mut anchor = first;
@@ -2451,43 +2461,7 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             chords.push(last);
         }
     }
-    if chords.len() < 5 {
-        return false;
-    }
-
-    // Count direction reversals over 1-step (sharp) or 2-step (fast rounded U-turn) chords
-    let mut sharp_reversals = 0usize;
-    let mut idx = 0usize;
-    while idx + 2 < chords.len() {
-        let d1x = chords[idx + 1][0] - chords[idx][0];
-        let d1y = chords[idx + 1][1] - chords[idx][1];
-        let d2x = chords[idx + 2][0] - chords[idx + 1][0];
-        let d2y = chords[idx + 2][1] - chords[idx + 1][1];
-        let l1 = d1x.hypot(d1y);
-        let l2 = d2x.hypot(d2y);
-        let mut reversed = false;
-        if l1 > 1e-3 && l2 > 1e-3 {
-            let cos_1 = (d1x * d2x + d1y * d2y) / (l1 * l2);
-            if cos_1 < -0.25 {
-                reversed = true;
-            } else if idx + 3 < chords.len() {
-                let d3x = chords[idx + 3][0] - chords[idx + 2][0];
-                let d3y = chords[idx + 3][1] - chords[idx + 2][1];
-                let l3 = d3x.hypot(d3y);
-                if l3 > 1e-3 && (d1x * d3x + d1y * d3y) / (l1 * l3) < -0.45 {
-                    reversed = true;
-                    idx += 1;
-                }
-            }
-        }
-        if reversed {
-            sharp_reversals += 1;
-            idx += 2;
-        } else {
-            idx += 1;
-        }
-    }
-    if sharp_reversals < 3 {
+    if chords.len() < 4 {
         return false;
     }
 
@@ -2503,7 +2477,7 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
         let o4 = orient(c, d, b);
         o1 * o2 < 0.0 && o3 * o4 < 0.0
     };
-    let close_band = (v_span * 0.22).clamp(4.0, 10.0);
+    let close_band = (v_span * 0.24).clamp(4.0, 12.0);
     let mut self_crossings = 0usize;
     let mut close_retraces = 0usize;
     for i in 0..max_chords.saturating_sub(1) {
@@ -2520,18 +2494,28 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
         }
     }
 
-    // Reject monotonic wide-baseline handwriting ("mmm", "www", "M", "W", cursive words)
-    if v_monotonicity > 0.78 && v_span > u_span * 0.62 && self_crossings < 3 {
-        return false;
-    }
+    // 1. Classic back-and-forth scratch-out (horizontal, diagonal, or vertical):
+    //    >= 4 overlapping passes along the dominant axis, compact perpendicular band
+    let standard_scratch = passes.len() >= 4
+        && avg_overlap >= 0.55
+        && v_span <= u_span * 0.85
+        && (density >= 2.35 || self_crossings >= 1 || close_retraces >= 2);
 
-    // Accept dense crossing scribbles OR tight-band back-and-forth scratch-outs
-    (self_crossings >= 3 && density >= 2.85)
-        || (sharp_reversals >= 3
-            && passes.len() >= 4
-            && avg_overlap >= 0.55
-            && v_span <= u_span * 0.72
-            && (self_crossings >= 1 || close_retraces >= 2 || density >= 3.1))
+    // 2. Quick tight 3-pass Z/back-and-forth scratch-out over a word or stroke
+    let tight_three_pass = passes.len() == 3
+        && avg_swing >= u_span * 0.58
+        && avg_overlap >= 0.65
+        && v_span <= u_span * 0.55
+        && density >= 2.45
+        && (self_crossings >= 1 || close_retraces >= 2 || density >= 2.75);
+
+    // 3. Dense chaotic/overlapping scribble patch (retracts over itself, low monotonic drift)
+    let dense_patch = passes.len() >= 4
+        && v_monotonicity <= 0.52
+        && self_crossings >= 3
+        && density >= 2.75;
+
+    standard_scratch || tight_three_pass || dense_patch
 }
 
 fn segments_intersect_2d(
