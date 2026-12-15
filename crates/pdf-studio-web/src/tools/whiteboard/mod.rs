@@ -2193,9 +2193,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     } else {
                         brush_cursor
                     };
-                    // Clear and redraw only the single active stroke on the transparent overlay
-                    // canvas using the exact same smooth quadratic Bézier midpoint / tapered
-                    // ribbon curve math as committed Freehand strokes (1:1 parity on pointerup).
+                    // Keep the in-progress preview separate from the committed scene.
                     render_active_stroke_to_overlay(
                         &overlay_canvas,
                         page,
@@ -2709,10 +2707,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
                         scene_cache_sig.set_value(None);
-                        let want_scroll_back = !page.elements.is_empty()
-                            && !has_visible_elements_in_viewport(page, css_w, css_h);
-                        if show_scroll_back.try_get_untracked().unwrap_or(false) != want_scroll_back {
-                            let _ = show_scroll_back.try_set(want_scroll_back);
+                        let camera_gesture = is_panning || wheel_sync_timer.get_value().is_some();
+                        if !camera_gesture {
+                            let want_scroll_back = !page.elements.is_empty()
+                                && !has_visible_elements_in_viewport(page, css_w, css_h);
+                            if show_scroll_back.try_get_untracked().unwrap_or(false) != want_scroll_back {
+                                let _ = show_scroll_back.try_set(want_scroll_back);
+                            }
                         }
                         if let Some(ov) = overlay_canvas_opt {
                             let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
@@ -2750,6 +2751,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     css_h,
                                     dark,
                                     frozen_tf,
+                                    camera_gesture,
                                 );
                                 if frozen_tf.is_none() {
                                     *mm_tf_inner.borrow_mut() = tf;
@@ -5404,7 +5406,44 @@ pub fn WhiteboardView() -> impl IntoView {
         let rect_rc = cached_canvas_rect.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
-        let draw_active_now = draw_active_stroke_now.clone();
+        let hold_stroke_id = Rc::new(RefCell::new(None::<String>));
+        let hold_callback: Closure<dyn FnMut()> = {
+            let target = hold_stroke_id.clone();
+            let active_fh = active_freehand.clone();
+            let draw = draw_active_stroke_now.clone();
+            let unmounted = Arc::clone(&is_unmounted);
+            Closure::new(move || {
+                if unmounted.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                hold_shape_timer.set_value(None);
+                let Some(stroke_id) = target.borrow_mut().take() else { return };
+                if !is_drawing_freehand.get_value()
+                    || !hold_to_shape.try_get_untracked().unwrap_or(false)
+                {
+                    return;
+                }
+                {
+                    let mut guard = active_fh.borrow_mut();
+                    let Some(active) = guard.as_mut() else { return };
+                    if active.element.id != stroke_id || active.hold_converted {
+                        return;
+                    }
+                    let ElementKind::Freehand { points, .. } = &active.element.kind else { return };
+                    let Some((kind, x, y, width, height)) =
+                        try_recognize_drawn_shape(active.element.x, active.element.y, points)
+                    else { return };
+                    active.element.kind = kind;
+                    active.element.x = x;
+                    active.element.y = y;
+                    active.element.width = width;
+                    active.element.height = height;
+                    normalize_element_bounds(&mut active.element);
+                    active.hold_converted = true;
+                }
+                draw();
+            })
+        };
         let draw_active_raf = schedule_active_stroke_draw.clone();
         let draw_hover_raf = schedule_hover_cursor_draw.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
@@ -5750,57 +5789,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if let Some(prev) = hold_shape_timer.get_value() {
                                     win.clear_timeout_with_handle(prev);
                                 }
-                                let fh_timer_rc = active_fh_rc.clone();
-                                let draw_timer_fn = draw_active_now.clone();
-                                let cb = Closure::once(move || {
-                                    hold_shape_timer.set_value(None);
-                                    if !is_drawing_freehand.get_value()
-                                        || !hold_to_shape.try_get_untracked().unwrap_or(false)
-                                    {
-                                        return;
-                                    }
-                                    let mut converted_now = false;
-                                    if let Some(active) = fh_timer_rc.borrow_mut().as_mut() {
-                                        if active.element.id == stroke_id && !active.hold_converted
-                                        {
-                                            if let ElementKind::Freehand { ref points, .. } =
-                                                active.element.kind
-                                            {
-                                                if let Some((new_kind, nx, ny, nw, nh)) =
-                                                    try_recognize_drawn_shape(
-                                                        active.element.x,
-                                                        active.element.y,
-                                                        points,
-                                                    )
-                                                {
-                                                    active.element.kind = new_kind;
-                                                    active.element.x = nx;
-                                                    active.element.y = ny;
-                                                    active.element.width = nw;
-                                                    active.element.height = nh;
-                                                    normalize_element_bounds(&mut active.element);
-                                                    active.hold_converted = true;
-                                                    converted_now = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if converted_now {
-                                        draw_timer_fn();
-                                    }
-                                });
+                                hold_shape_timer.set_value(None);
+                                *hold_stroke_id.borrow_mut() = Some(stroke_id);
                                 if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                    cb.as_ref().unchecked_ref(),
+                                    hold_callback.as_ref().unchecked_ref(),
                                     1000,
                                 ) {
                                     hold_shape_timer.set_value(Some(h));
                                 }
-                                cb.forget();
                             }
                         }
                         if changed {
-                            draw_active_raf();
-                        } else if ptype != "touch" {
+                            renderer::note_ink_input(ev.time_stamp());
+                        }
+                        if changed || ptype != "touch" {
                             draw_active_raf();
                         }
                     }

@@ -81,6 +81,7 @@ features = [
   "Navigator",
   "Node",
   "NodeList",
+  "Performance",
   "PointerEvent",
   "Request",
   "RequestCredentials",
