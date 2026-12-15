@@ -38,17 +38,7 @@ jobs:
       - name: Build production WASM bundle (-D warnings, single pass)
         env:
           RUSTFLAGS: "-D warnings"
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || secrets.NEXT_PUBLIC_SUPABASE_URL || '' }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || '' }}
         run: cargo run --locked -p pdf-studio-xtask -- build-web
-
-      - name: Upload prebuilt dist/ for Vercel deploy
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/rust-branch' || github.ref == 'refs/heads/main')
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: dist/
-          retention-days: 1
 
   native-check-and-test:
     name: Native check, unit tests & preview server
@@ -82,54 +72,3 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo build --locked -p pdf-studio-server
-
-  deploy-vercel:
-    name: Fast Vercel deploy (prebuilt WASM)
-    needs: [wasm-build, native-check-and-test]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/rust-branch' || github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check Vercel deploy secrets
-        id: check-secrets
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-        run: |
-          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping auto-deploy: add VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID repo secrets to enable ~20-30s prebuilt deploys."
-          fi
-
-      - uses: actions/checkout@v4
-        if: steps.check-secrets.outputs.enabled == 'true'
-
-      - name: Download prebuilt dist/
-        if: steps.check-secrets.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: dist/
-
-      - name: Install pinned Rust toolchain
-        if: steps.check-secrets.outputs.enabled == 'true'
-        run: rustup show
-
-      - uses: Swatinem/rust-cache@v2
-        if: steps.check-secrets.outputs.enabled == 'true'
-        with:
-          shared-key: native
-
-      - name: Deploy prebuilt bundle to Vercel
-        if: steps.check-secrets.outputs.enabled == 'true'
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-          PDF_STUDIO_PREBUILT_DIST: "1"
-        run: |
-          npx --yes vercel@latest pull --yes --environment=production --token="$VERCEL_TOKEN"
-          npx --yes vercel@latest build --prod --token="$VERCEL_TOKEN"
-          npx --yes vercel@latest deploy --prebuilt --prod --token="$VERCEL_TOKEN"

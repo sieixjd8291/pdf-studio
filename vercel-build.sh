@@ -1,11 +1,6 @@
 #!/bin/sh
 set -eu
 
-if [ "${PDF_STUDIO_PREBUILT_DIST:-}" = "1" ] && [ -f "$PWD/dist/index.html" ]; then
-    echo "[vercel-build] Reusing prebuilt dist/ from CI."
-    exit 0
-fi
-
 cache_dir="$PWD/node_modules/.cache/rust-build"
 export CARGO_HOME="$cache_dir/cargo"
 export RUSTUP_HOME="$cache_dir/rustup"
