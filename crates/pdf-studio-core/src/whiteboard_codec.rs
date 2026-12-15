@@ -1,342 +1,162 @@
-//! WBPG v2: length-prefixed JSON metadata followed by binary ink in element order.
-use crate::whiteboard::{
-    ElementKind, NotebookFolder, NotebookWorkspace, QuickNoteRecord, WhiteboardNotebook,
-    WhiteboardPage,
-};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use crate::whiteboard::{ElementKind, NotebookWorkspace, WhiteboardPage};
+use base64::Engine;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::{collections::{BTreeMap, BTreeSet}, io::{Read, Write}};
 
-const HEADER: &[u8] = b"WBPG\x02";
-const MAX_FRAME: usize = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PageChunkMeta {
-    /// SHA-256 of the uncompressed WBPG frame, independent of compression settings.
     pub hash: String,
     pub updated_at: u64,
-    pub byte_len: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub assets: BTreeMap<String, String>, // hash -> MIME type
+    pub byte_len: usize,
+    pub assets: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NotebookEntry {
-    #[serde(flatten)]
-    pub metadata: WhiteboardNotebook,
-    pub page_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Tombstone {
-    pub page_id: String,
-    pub deleted_at: u64,
-    pub original_notebook_id: Option<String>,
-    pub original_notebook_name: Option<String>,
-    pub original_folder_id: Option<String>,
-    pub original_folder_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ChunkedNotebookManifest {
-    pub schema_version: u32,
+    pub schema_version: u8,
     pub updated_at: u64,
-    pub folders: Vec<NotebookFolder>,
-    pub notebooks: Vec<NotebookEntry>,
-    /// Global order includes drafts, loose pages and quick notes.
+    pub metadata: NotebookWorkspace,
     pub page_ids: Vec<String>,
     pub page_hashes: BTreeMap<String, PageChunkMeta>,
-    pub tombstones: Vec<Tombstone>,
-    pub quick_notes: Vec<QuickNoteRecord>,
-    pub active_page_id: Option<String>,
-    pub view_mode: bool,
-    pub zen_mode: bool,
-    pub extensions: BTreeMap<String, serde_json::Value>,
-}
-
-impl ChunkedNotebookManifest {
-    pub fn from_workspace(
-        ws: &NotebookWorkspace,
-        mut page_hashes: BTreeMap<String, PageChunkMeta>,
-    ) -> Result<Self, String> {
-        let mut by_notebook: BTreeMap<&str, Vec<&WhiteboardPage>> = BTreeMap::new();
-        let mut referenced = BTreeMap::new();
-        for page in ws.pages.iter().chain(ws.deleted_pages.iter().map(|d| &d.page)) {
-            let meta = page_hashes.remove(&page.id)
-                .ok_or_else(|| format!("Missing or duplicate chunk: {}", page.id))?;
-            referenced.insert(page.id.clone(), meta);
-        }
-        for page in &ws.pages {
-            if let Some(id) = page.notebook_id.as_deref() {
-                by_notebook.entry(id).or_default().push(page);
-            }
-        }
-        let notebooks = ws.notebooks.iter().map(|book| {
-            let mut pages = by_notebook.remove(book.id.as_str()).unwrap_or_default();
-            pages.sort_by_key(|p| p.order);
-            NotebookEntry {
-                metadata: book.clone(),
-                page_ids: pages.into_iter().map(|p| p.id.clone()).collect(),
-            }
-        }).collect();
-        Ok(Self {
-            schema_version: 2,
-            updated_at: ws.updated_at,
-            folders: ws.folders.clone(),
-            notebooks,
-            page_ids: ws.pages.iter().map(|p| p.id.clone()).collect(),
-            page_hashes: referenced,
-            tombstones: ws.deleted_pages.iter().map(|d| Tombstone {
-                page_id: d.page.id.clone(),
-                deleted_at: d.deleted_at,
-                original_notebook_id: d.original_notebook_id.clone(),
-                original_notebook_name: d.original_notebook_name.clone(),
-                original_folder_id: d.original_folder_id.clone(),
-                original_folder_name: d.original_folder_name.clone(),
-            }).collect(),
-            quick_notes: ws.quick_notes.clone(),
-            active_page_id: ws.active_page_id.clone(),
-            view_mode: ws.view_mode,
-            zen_mode: ws.zen_mode,
-            extensions: ws.extensions.clone(),
-        })
-    }
+    pub tombstones: BTreeMap<String, u64>,
 }
 
 pub fn compute_content_hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn put(mut value: u64, out: &mut Vec<u8>) {
-    while value >= 128 {
-        out.push(value as u8 | 128);
-        value >>= 7;
-    }
-    out.push(value as u8);
+pub fn is_hash(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn take(input: &mut &[u8]) -> Result<u64, String> {
-    let mut value = 0;
+pub fn gzip(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
+}
+
+pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    const LIMIT: u64 = 64 << 20;
+    let mut out = Vec::new();
+    GzDecoder::new(data).take(LIMIT + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    if out.len() as u64 > LIMIT { return Err("Whiteboard chunk too large".into()); }
+    Ok(out)
+}
+
+fn put(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn get(input: &mut &[u8]) -> Result<u64, String> {
+    let mut n = 0;
     for shift in (0..64).step_by(7) {
-        let (&byte, rest) = input.split_first().ok_or("Truncated WBPG varint")?;
+        let (&b, rest) = input.split_first().ok_or("Short varint")?;
         *input = rest;
-        if shift == 63 && byte > 1 {
-            return Err("WBPG varint overflow".into());
-        }
-        value |= u64::from(byte & 127) << shift;
-        if byte < 128 {
-            return Ok(value);
-        }
+        if shift == 63 && b > 1 { break; }
+        n |= u64::from(b & 127) << shift;
+        if b < 128 { return Ok(n); }
     }
-    Err("Invalid WBPG varint".into())
+    Err("Invalid varint".into())
 }
 
-fn length(input: &mut &[u8]) -> Result<usize, String> {
-    usize::try_from(take(input)?).map_err(|_| "WBPG length overflow".into())
+fn delta(value: i64, last: &mut i64, out: &mut Vec<u8>) {
+    let d = value.wrapping_sub(*last);
+    put(((d << 1) ^ (d >> 63)) as u64, out);
+    *last = value;
 }
 
-fn write_delta(value: i64, previous: &mut i64, out: &mut Vec<u8>) {
-    let delta = value.wrapping_sub(*previous);
-    put(((delta << 1) ^ (delta >> 63)) as u64, out);
-    *previous = value;
-}
-
-fn read_delta(input: &mut &[u8], previous: &mut i64) -> Result<i64, String> {
-    let n = take(input)?;
-    let delta = (n >> 1) as i64 ^ -((n & 1) as i64);
-    *previous = previous.wrapping_add(delta);
-    Ok(*previous)
+fn next(input: &mut &[u8], last: &mut i64) -> Result<i64, String> {
+    let d = get(input)?;
+    *last = last.wrapping_add(((d >> 1) as i64) ^ -((d & 1) as i64));
+    Ok(*last)
 }
 
 pub fn encode_page_chunk(page: &WhiteboardPage) -> Vec<u8> {
-    let mut metadata = page.clone();
+    let mut envelope = page.clone();
     let mut ink = Vec::new();
-    for element in &mut metadata.elements {
-        if let ElementKind::Freehand { points, pressures } = &mut element.kind {
-            // Independent lengths preserve missing and partial pressure samples.
+    for el in &mut envelope.elements {
+        if let ElementKind::Freehand { points, pressures } = &mut el.kind {
             put(points.len() as u64, &mut ink);
             put(pressures.len() as u64, &mut ink);
             let (mut x, mut y, mut p) = (0, 0, 0);
-            for [a, b] in points.drain(..) {
-                write_delta((a * 10.0).round() as i64, &mut x, &mut ink);
-                write_delta((b * 10.0).round() as i64, &mut y, &mut ink);
-            }
-            for pressure in pressures.drain(..) {
-                let sample = (pressure.clamp(0.0, 1.0) * 1024.0).round() as u16;
-                write_delta(i64::from(sample), &mut p, &mut ink);
-            }
-        }
-    }
-    let json = serde_json::to_vec(&metadata).expect("serializable whiteboard metadata");
-    let mut frame = Vec::with_capacity(HEADER.len() + 10 + json.len() + ink.len());
-    frame.extend_from_slice(HEADER);
-    put(json.len() as u64, &mut frame);
-    frame.extend_from_slice(&json);
-    frame.extend_from_slice(&ink);
-    frame
-}
-
-pub fn decode_page_chunk(frame: &[u8]) -> Result<WhiteboardPage, String> {
-    if frame.len() > MAX_FRAME {
-        return Err("Page exceeds WBPG size limit".into());
-    }
-    let mut input = frame.strip_prefix(HEADER).ok_or("Unsupported WBPG header")?;
-    let len = length(&mut input)?;
-    let json = input.get(..len).ok_or("Truncated WBPG metadata")?;
-    let mut page: WhiteboardPage = serde_json::from_slice(json).map_err(|e| e.to_string())?;
-    input = &input[len..];
-    for element in &mut page.elements {
-        if let ElementKind::Freehand { points, pressures } = &mut element.kind {
-            let count = length(&mut input)?;
-            let samples = length(&mut input)?;
-            if !points.is_empty() || !pressures.is_empty()
-                || count > input.len() / 2 || samples > input.len() - count * 2
-            {
-                return Err("Invalid WBPG stroke lengths".into());
-            }
-            let (mut x, mut y, mut p) = (0, 0, 0);
-            for _ in 0..count {
-                points.push([
-                    read_delta(&mut input, &mut x)? as f64 / 10.0,
-                    read_delta(&mut input, &mut y)? as f64 / 10.0,
-                ]);
-            }
-            for _ in 0..samples {
-                let sample = read_delta(&mut input, &mut p)?;
-                if !(0..=1024).contains(&sample) {
-                    return Err("Invalid WBPG pressure".into());
+            for i in 0..points.len().max(pressures.len()) {
+                if let Some([a,b]) = points.get(i) {
+                    delta((a * 10.).round() as i64, &mut x, &mut ink);
+                    delta((b * 10.).round() as i64, &mut y, &mut ink);
                 }
-                pressures.push(sample as f64 / 1024.0);
+                if let Some(&v) = pressures.get(i) {
+                    delta((v.clamp(0.,1.) * 1024.).round() as i64, &mut p, &mut ink);
+                }
+            }
+            points.clear(); pressures.clear();
+        }
+    }
+    let mut out = b"WBPG\x02".to_vec();
+    let json = serde_json::to_vec(&envelope).expect("serializable page");
+    put(json.len() as u64, &mut out);
+    out.extend(json);
+    out.extend(ink);
+    out
+}
+
+pub fn decode_page_chunk(bytes: &[u8]) -> Result<WhiteboardPage, String> {
+    let mut input = bytes.strip_prefix(b"WBPG\x02").ok_or("Unsupported page format")?;
+    let len = usize::try_from(get(&mut input)?).map_err(|_| "Invalid length")?;
+    let (json, mut ink) = input.split_at_checked(len).ok_or("Truncated page")?;
+    let mut page: WhiteboardPage = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    for el in &mut page.elements {
+        if let ElementKind::Freehand { points, pressures } = &mut el.kind {
+            let n = get(&mut ink)?;
+            let m = get(&mut ink)?;
+            if n.saturating_mul(2).saturating_add(m) > ink.len() as u64 || !points.is_empty() || !pressures.is_empty() { return Err("Invalid ink length".into()); }
+            let (mut x, mut y, mut p) = (0, 0, 0);
+            for i in 0..n.max(m) {
+                if i < n { points.push([next(&mut ink,&mut x)? as f64 / 10., next(&mut ink,&mut y)? as f64 / 10.]); }
+                if i < m {
+                    let v = next(&mut ink,&mut p)?;
+                    if !(0..=1024).contains(&v) { return Err("Invalid pressure".into()); }
+                    pressures.push(v as f64 / 1024.);
+                }
             }
         }
     }
-    if !input.is_empty() {
-        return Err("Trailing WBPG data".into());
-    }
+    if !ink.is_empty() { return Err("Extra page bytes".into()); }
     Ok(page)
 }
 
-pub fn compress_page(page: &WhiteboardPage) -> Result<(PageChunkMeta, Vec<u8>), String> {
-    let frame = encode_page_chunk(page);
-    if frame.len() > MAX_FRAME {
-        return Err("Page exceeds WBPG size limit".into());
-    }
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&frame).map_err(|e| e.to_string())?;
-    let bytes = encoder.finish().map_err(|e| e.to_string())?;
-    let meta = PageChunkMeta {
-        hash: compute_content_hash(&frame),
-        byte_len: bytes.len() as u64,
-        updated_at: page.updated_at,
-        assets: page_asset_refs(page),
+pub fn extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>, String)> {
+    let mut assets = BTreeMap::new();
+    let mut extract = |url: &str| -> Option<String> {
+        let (header, body) = url.strip_prefix("data:")?.split_once(',')?;
+        let mime = header.strip_suffix(";base64")?.split(';').next()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+        if bytes.is_empty() { return None; }
+        let hash = compute_content_hash(&bytes);
+        assets.insert(hash.clone(), (bytes, mime.to_owned()));
+        Some(hash)
     };
-    Ok((meta, bytes))
-}
-
-pub fn decompress_page(id: &str, meta: &PageChunkMeta, bytes: &[u8]) -> Result<WhiteboardPage, String> {
-    if meta.byte_len != bytes.len() as u64 {
-        return Err("Page length mismatch".into());
-    }
-    let mut frame = Vec::new();
-    GzDecoder::new(bytes).take(MAX_FRAME as u64 + 1)
-        .read_to_end(&mut frame).map_err(|e| e.to_string())?;
-    if frame.len() > MAX_FRAME || compute_content_hash(&frame) != meta.hash {
-        return Err("Page hash mismatch".into());
-    }
-    let page = decode_page_chunk(&frame)?;
-    if page.id != id || page.updated_at != meta.updated_at || page_asset_refs(&page).keys().ne(meta.assets.keys()) {
-        return Err("Page metadata mismatch".into());
-    }
-    Ok(page)
-}
-
-// Storage-only URLs preserve existing cloud asset IDs and PDF page indices.
-pub fn is_asset_hash(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-pub fn page_asset_refs(page: &WhiteboardPage) -> BTreeMap<String, String> {
-    let mut refs = BTreeMap::new();
-    for element in &page.elements {
-        let mut include = |id: &Option<String>, mime: &str| {
-            if let Some(hash) = id.as_deref().filter(|id| is_asset_hash(id)) {
-                refs.insert(hash.to_owned(), mime.to_owned());
+    for el in &mut page.elements {
+        match &mut el.kind {
+            ElementKind::Image { data_url, asset_id, .. } => {
+                if let Some(id) = extract(data_url) { *asset_id = Some(id); data_url.clear(); }
             }
-        };
-        match &element.kind {
-            ElementKind::Image { asset_id, .. } => include(asset_id, "image/*"),
-            ElementKind::PdfDocument { asset_id, cover_asset_id, .. } => {
-                include(asset_id, "application/pdf");
-                include(cover_asset_id, "image/*");
+            ElementKind::PdfDocument { pages, cover_asset_id, .. } => {
+                for (i,url) in pages.iter_mut().enumerate() {
+                    if let Some(id) = extract(url) {
+                        if i == 0 { *cover_asset_id = Some(id.clone()); }
+                        *url = format!("wb:{id}");
+                    }
+                }
+                if pages.len() == 1 && pages[0].starts_with("wb:") { pages.clear(); }
             }
-            ElementKind::FileCard { asset_id, mime, .. } => include(asset_id, mime),
             _ => {}
         }
     }
-    for element in &page.elements {
-        let urls = match &element.kind {
-            ElementKind::Image { data_url, .. } => std::slice::from_ref(data_url),
-            ElementKind::PdfDocument { pages, .. } => pages.as_slice(),
-            _ => continue,
-        };
-        for url in urls {
-            if let Some((hash, mime)) = asset_reference(url) {
-                refs.insert(hash.to_owned(), mime.to_owned());
-            }
-        }
-    }
-    refs
-}
-
-pub fn asset_reference(url: &str) -> Option<(&str, &str)> {
-    let (hash, mime) = url.strip_prefix("wb-asset:")?.split_once(';')?;
-    (is_asset_hash(hash) && valid_mime(mime))
-        .then_some((hash, mime))
-}
-
-/// Restore a storage reference only after verifying the cached bytes.
-pub fn hydrate_asset_url(reference: &str, bytes: &[u8]) -> Result<String, String> {
-    let (hash, mime) = asset_reference(reference).ok_or("Invalid asset reference")?;
-    if compute_content_hash(bytes) != hash {
-        return Err("Whiteboard asset hash mismatch".into());
-    }
-    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
-}
-
-fn valid_mime(mime: &str) -> bool {
-    (mime.starts_with("image/") || mime == "application/pdf")
-        && mime.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.-+".contains(&b))
-}
-
-/// Operate on a storage copy, not the live canvas. Leave unsupported URLs intact.
-pub fn extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>, String)> {
-    let mut assets = BTreeMap::new();
-    for element in &mut page.elements {
-        let urls = match &mut element.kind {
-            ElementKind::Image { data_url, .. } => std::slice::from_mut(data_url),
-            ElementKind::PdfDocument { pages, .. } => pages.as_mut_slice(),
-            _ => continue,
-        };
-        for url in urls {
-            let Some((mime, data)) = url.strip_prefix("data:").and_then(|s| s.split_once(";base64,")) else {
-                continue;
-            };
-            if !valid_mime(mime) || data.is_empty() {
-                continue;
-            }
-            let Ok(bytes) = STANDARD.decode(data) else { continue };
-            let hash = compute_content_hash(&bytes);
-            let reference = format!("wb-asset:{hash};{mime}");
-            assets.entry(hash).or_insert_with(|| (bytes, mime.to_owned()));
-            *url = reference;
-        }
-    }
-    assets.into_iter().map(|(hash, (bytes, mime))| (hash, bytes, mime)).collect()
+    assets.into_iter().map(|(id,(bytes,mime))| (id,bytes,mime)).collect()
 }

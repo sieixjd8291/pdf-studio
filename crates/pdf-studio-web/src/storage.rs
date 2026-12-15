@@ -464,8 +464,18 @@ thread_local! {
     static WB_MEM_URLS: RefCell<MemDataUrlCache> = RefCell::new(MemDataUrlCache::default());
 }
 
+pub mod chunks;
+use pdf_studio_core::whiteboard_codec::{compute_content_hash, is_hash};
+
 pub fn compute_wb_asset_id(_prefix: &str, bytes: &[u8]) -> String {
-    pdf_studio_core::whiteboard_codec::compute_content_hash(bytes)
+    compute_content_hash(bytes)
+}
+
+pub fn pdf_snapshot_url(value: &String) -> Option<String> {
+    match value.strip_prefix("wb:") {
+        Some(id) => get_wb_asset_data_url_sync(id),
+        None => (!value.is_empty()).then(|| value.clone()),
+    }
 }
 
 pub fn encode_bytes_to_data_url(mime: &str, bytes: &[u8]) -> String {
@@ -762,7 +772,9 @@ pub fn cache_wb_asset_bytes(asset_id: &str, mime: &str, bytes: Vec<u8>) {
     });
     if web_sys::window().is_some() {
         wasm_bindgen_futures::spawn_local(async move {
-            let _ = idb_put_wb_asset(&aid, &mime_s, &bytes).await;
+            if !is_hash(&aid) || !chunks::idb_save_asset(&aid, &mime_s, &bytes).await {
+                let _ = idb_put_wb_asset(&aid, &mime_s, &bytes).await;
+            }
         });
     }
 }
@@ -811,7 +823,10 @@ pub async fn get_wb_asset_bytes(asset_id: &str) -> Option<(String, Vec<u8>)> {
     if let Some(hit) = get_wb_asset_bytes_sync(asset_id) {
         return Some(hit);
     }
-    let (mime, bytes) = idb_get_wb_asset(asset_id).await?;
+    let (mime, bytes) = match chunks::idb_load_asset(asset_id).await {
+        Some(hit) => hit,
+        None => idb_get_wb_asset(asset_id).await?,
+    };
     WB_MEM_BYTES.with(|c| {
         c.borrow_mut().insert(asset_id.to_string(), mime.clone(), bytes.clone());
     });
@@ -843,46 +858,9 @@ pub fn store_wb_asset_from_data_url(prefix: &str, data_url: &str) -> Option<Stri
 /// Offloads heavy base64 images & PDF page cover snapshots into the content-addressed store
 /// in place so `NotebookWorkspace` stays lightweight in memory, `localStorage`, and cloud JSON.
 pub fn offload_notebook_media_in_place(ws: &mut pdf_studio_core::whiteboard::NotebookWorkspace) {
-    use pdf_studio_core::whiteboard::ElementKind;
-
-    for page in &mut ws.pages {
-        for el in &mut page.elements {
-            match &mut el.kind {
-                ElementKind::Image {
-                    data_url,
-                    asset_id,
-                    ..
-                } => {
-                    if !data_url.is_empty() {
-                        if let Some(aid) = asset_id.clone() {
-                            cache_wb_asset_data_url_sync(&aid, data_url);
-                            data_url.clear();
-                        } else if let Some(aid) = store_wb_asset_from_data_url("img", data_url) {
-                            *asset_id = Some(aid);
-                            data_url.clear();
-                        }
-                    }
-                }
-                ElementKind::PdfDocument {
-                    pages,
-                    asset_id,
-                    cover_asset_id,
-                    ..
-                } => {
-                    if let Some(first) = pages.first().filter(|s| !s.is_empty()) {
-                        if let Some(cov) = cover_asset_id.clone() {
-                            cache_wb_asset_data_url_sync(&cov, first);
-                        } else if let Some(cov) = store_wb_asset_from_data_url("img", first) {
-                            *cover_asset_id = Some(cov);
-                        }
-                    }
-                    // Snapshot-only legacy PDFs have no original to render again.
-                    if asset_id.as_deref().is_some_and(|id| !id.is_empty()) && cover_asset_id.is_some() {
-                        pages.clear();
-                    }
-                }
-                _ => {}
-            }
+    for page in ws.pages.iter_mut().chain(ws.deleted_pages.iter_mut().map(|r| &mut r.page)) {
+        for (id, bytes, mime) in pdf_studio_core::whiteboard_codec::extract_inline_assets(page) {
+            cache_wb_asset_bytes(&id, &mime, bytes);
         }
     }
 }
@@ -1066,6 +1044,7 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
             if had_inline {
                 // Keep the source intact until the v2 transaction has committed.
                 offload_notebook_media_in_place(&mut ws);
+
             }
             ws
         }

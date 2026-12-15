@@ -1247,7 +1247,8 @@ async fn wb_asset_exists_in_cloud(
     uid: &str,
     asset_id: &str,
 ) -> bool {
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+    let Ok(path) = chunks::asset_path(asset_id) else {return false};
+    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
     let opts = web_sys::RequestInit::new();
     opts.set_method("HEAD");
     opts.set_mode(web_sys::RequestMode::Cors);
@@ -1309,7 +1310,7 @@ pub async fn upload_wb_asset_bytes(
     } else {
         clean_mime
     };
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{}", chunks::asset_path(asset_id)?);
     let mut content_type = initial_ct;
 
     for attempt in 0..3 {
@@ -1384,7 +1385,7 @@ pub async fn download_wb_asset_bytes(
         return Err("Window unavailable".into());
     };
     let base_asset_url =
-        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{}", chunks::asset_path(asset_id)?);
 
     for attempt in 0..4 {
         let url = if attempt == 0 {
@@ -1422,6 +1423,10 @@ pub async fn download_wb_asset_bytes(
             let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
             if bytes.is_empty() {
                 return Err("Downloaded media asset is empty.".into());
+            }
+            if pdf_studio_core::whiteboard_codec::is_hash(asset_id)
+                && pdf_studio_core::whiteboard_codec::compute_content_hash(&bytes) != asset_id {
+                return Err("Media checksum mismatch".into());
             }
             let mime = detect_wb_mime(asset_id, header_ct.as_deref(), &bytes);
             crate::storage::cache_wb_asset_bytes(asset_id, &mime, bytes.clone());
@@ -1596,7 +1601,14 @@ pub async fn gc_orphan_wb_assets(
     }
 }
 
-pub async fn load_cloud_notebook_conditional(
+mod chunks;
+
+pub async fn load_cloud_notebook_conditional(uid: &str, known_etag: Option<&str>) -> CloudNotebookFetch {
+    chunks::pull_whiteboard_chunks_from_cloud(uid, known_etag).await.unwrap_or_else(CloudNotebookFetch::Error)
+}
+
+#[allow(dead_code)]
+async fn legacy_cloud_notebook_conditional(
     uid: &str,
     known_etag: Option<&str>,
 ) -> CloudNotebookFetch {
@@ -1712,7 +1724,8 @@ pub async fn load_cloud_notebook(
 
 /// Fire-and-forget flush using `keepalive: true` (when <= 60 KB compressed) for
 /// `visibilitychange` (`hidden`) and `pagehide` so edits survive immediate page refresh.
-pub fn flush_cloud_notebook_keepalive(
+#[allow(dead_code)]
+fn flush_cloud_notebook_keepalive(
     uid: &str,
     notebook: &pdf_studio_core::whiteboard::NotebookWorkspace,
     tombstones: &HashMap<String, u64>,
@@ -1770,6 +1783,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
     uid: String,
     mut notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
     tombstones: HashMap<String, u64>,
+    known: Option<String>,
     on_complete: F,
 ) where
     F: Fn(Result<CloudNotebookSaveOutcome, String>) + 'static,
@@ -1783,11 +1797,11 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
         return;
     }
     crate::storage::offload_notebook_media_in_place(&mut notebook);
-    let compact_notebook = crate::storage::compact_notebook_for_storage(&notebook);
+    let compact_notebook = notebook;
     type SaveCallback = Box<dyn Fn(Result<CloudNotebookSaveOutcome, String>)>;
     // One writer per account. While an upload runs, coalesce into the latest snapshot + callback.
     thread_local! {
-        static PENDING: RefCell<HashMap<String, Option<(CloudNotebookPayload, SaveCallback)>>> =
+        static PENDING: RefCell<HashMap<String, Option<(CloudNotebookPayload, Option<String>, SaveCallback)>>> =
             RefCell::new(HashMap::new());
     }
     let running = PENDING.with(|queue| {
@@ -1800,6 +1814,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                         notebook: compact_notebook,
                         tombstones,
                     },
+                    known,
                     Box::new(on_complete),
                 )),
             )
@@ -1809,7 +1824,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
         return;
     }
     wasm_bindgen_futures::spawn_local(async move {
-        while let Some((payload, cb)) = PENDING.with(|queue| {
+        while let Some((payload, known, cb)) = PENDING.with(|queue| {
             let mut pending = queue.borrow_mut();
             let next = pending.get_mut(&uid).and_then(Option::take);
             if next.is_none() {
@@ -1824,11 +1839,18 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 cb(Err("Offline — saved locally.".into()));
                 break;
             }
+            cb(chunks::sync_whiteboard_chunks_to_cloud(&uid, payload, known.as_deref()).await);
+        }
+    });
+}
+
+#[allow(dead_code)]
+async fn legacy_save(uid: String, payload: CloudNotebookPayload, cb: impl Fn(Result<CloudNotebookSaveOutcome,String>)) {
             // Upload binary media/PDF/file assets BEFORE publishing the notebook JSON so other
             // devices never receive an asset ID before its blob exists in cloud storage (HTTP 400).
             let _ = sync_wb_assets_for_notebook(&uid, &payload.notebook).await;
             let known_etag = LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(&uid).cloned());
-            let (mut to_upload, merged_remote) = match load_cloud_notebook_conditional(
+            let (mut to_upload, merged_remote) = match legacy_cloud_notebook_conditional(
                 &uid,
                 known_etag.as_deref(),
             )
@@ -1869,7 +1891,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 CloudNotebookFetch::NotModified | CloudNotebookFetch::NotFound => (payload, None),
                 CloudNotebookFetch::Error(err) => {
                     cb(Err(err));
-                    continue;
+                    return;
                 }
             };
             to_upload.notebook = crate::storage::compact_notebook_for_storage(&to_upload.notebook);
@@ -1913,8 +1935,6 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                     cb(Err("Failed to serialize notebook.".into()));
                 }
             }
-        }
-    });
 }
 
 #[allow(dead_code)]
@@ -1923,7 +1943,7 @@ pub fn enqueue_cloud_notebook_save(
     notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
     tombstones: HashMap<String, u64>,
 ) {
-    enqueue_cloud_notebook_save_with_callback(uid, notebook, tombstones, |_| {});
+    enqueue_cloud_notebook_save_with_callback(uid, notebook, tombstones, None, |_| {});
 }
 
 fn ws_send_json(ws: &wasm_bindgen::JsValue, msg: &str) {

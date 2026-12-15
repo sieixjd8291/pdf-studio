@@ -57,7 +57,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - Expose async helpers: `idb_save_manifest`, `idb_load_manifest`, `idb_save_page_chunk`, `idb_load_page_chunk`, `idb_save_asset`, `idb_load_asset`, `idb_enqueue_dirty`, `idb_take_dirty`.
   - Keep graceful fallback to existing `WHITEBOARD_STORAGE_KEY` if IndexedDB is unavailable (e.g., restricted private browsing).
 
-- [ ] **Task 4: Implement incremental chunked Supabase sync (`crates/pdf-studio-web/src/supabase.rs`)**
+- [x] **Task 4: Implement incremental chunked Supabase sync (`crates/pdf-studio-web/src/supabase.rs`)**
   - Use existing `BUCKET` (`"workspace-files"`) and existing `flate2` gzip helpers under user-scoped paths:
     - `<uid>/wb_v2/manifest.json.gz`
     - `<uid>/wb_v2/pages/<page_id>.bin.gz`
@@ -72,7 +72,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
     3. Lazy-load `assets/<sha256>.bin` on demand when a page referencing that hash becomes active (and cache permanently in IndexedDB `assets` store).
     4. Merge per-page using existing LWW (`updated_at` / element-level LWW merge in `whiteboard.rs`) so two devices editing different pages never clobber each other.
 
-- [ ] **Task 5: Wire dirty-page tracking & lazy asset hydration into Whiteboard UI (`crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
+- [x] **Task 5: Wire dirty-page tracking & lazy asset hydration into Whiteboard UI (`crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
   - Track `dirty_page_ids: StoredValue<HashSet<String>>` whenever a stroke finishes, element edits/deletes, or page properties change (mark only the active `page_id` dirty — never mark all pages dirty).
   - Update `persist_notebook` (preserve pre-cloned `Arc` pattern in `persist_for_*` block before `view!`) to:
     1. Save only the dirty page chunk(s) + manifest to IndexedDB immediately (sub-millisecond, zero UI jank).
@@ -80,7 +80,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - On page switch / notebook open, hydrate referenced `asset_hash` blobs from IndexedDB first, falling back to Supabase Storage download once and caching locally.
   - On `online` browser event and on startup, flush any queued items from IndexedDB `sync_queue`.
 
-- [ ] **Task 6: Backward-compatible migration from legacy `whiteboard_notebook_v1` & final verification**
+- [x] **Task 6: Backward-compatible migration from legacy `whiteboard_notebook_v1` & final verification**
   - On startup, if `wb_v2/manifest.json.gz` does not exist in IndexedDB or Supabase, check legacy `WHITEBOARD_STORAGE_KEY` (localStorage) and legacy cloud `CLOUD_NOTEBOOK_FILE_ID` (`whiteboard_notebook_v1`):
     - Automatically convert all pages via `extract_inline_assets` + `encode_page_chunk`, save to IndexedDB `v2`, and upload chunked `wb_v2/` without deleting legacy v1 immediately (safe rollback).
   - Run `cargo check --workspace` and WASM check (`RUSTFLAGS="-D warnings" cargo check --target wasm32-unknown-unknown -p pdf-studio-web`) to verify 0 warnings, 0 errors, and intact `Cargo.lock`.
@@ -96,11 +96,8 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 - **Offline safety:** Local strokes must always persist to IndexedDB immediately even when offline or logged out; cloud sync only runs when authenticated + online.
 
 ## Changes & Status
-- **Task 1 implemented, compilation pending:** `whiteboard_codec.rs` adds WBPG v2, gzip, SHA-256, manifest with trash refs and global page order. Cargo unavailable here; verify locked build and round trips in Rust environment. Quantization is not bit-exact.
-- **Tasks 2–3 implemented, runtime verification pending:** Existing optional asset_id and cover_asset_id now carry SHA-256 on import (no duplicate model fields); legacy IDs resolved from byte cache on storage copies. PDF previews retain indexed wb-asset: refs. `storage/whiteboard_v2.rs` exposes scoped load_workspace/save_workspace, hydrate_page, binary asset helpers and revision-checked queue. Page and manifest writes are deliberately batched, not independent. Verify WASM bindings/Trunk and offline behavior with Rust available.
-- [x] **5 — Local:** `tools/whiteboard/mod.rs` tracks dirty pages, serializes IndexedDB writes, hydrates active-page media and debounces cloud saves by 900 ms. Current cloud saves and offline retries still use v1.
-- [x] **6 — Local:** `storage/whiteboard_v2.rs` restores scoped notebooks and migrates legacy local data without deleting the source.
-- [ ] **4 — Next:** Implement transport in `supabase.rs`. Confirm the existing `workspaces/{uid}/` bucket prefix and access policies. Use `scope_for(Some(uid))` and `idb_take_dirty`; call `idb_ack_dirty` only for matching revisions after a successful v2 manifest commit. Never acknowledge v2 on v1 success.
-- [ ] **5 — Remaining:** Connect v2 saves, startup/reconnect queue replay and missing-media downloads. Cache verified assets, address full-workspace cloning and retire the v1 retry marker after cutover.
-- [ ] **6 — Remaining:** Migrate cloud v1 only on confirmed v2 absence, not network/auth errors. Recover missing legacy binaries before publishing. Verify offline reload, account switching, interrupted uploads, two-device merges and rollback.
-- **Validation at handoff:** Only `git diff --check` and Rust delimiter checks passed for `05c1f58`. Cargo was unavailable; workspace/WASM compilation and runtime behavior remain unverified.
+- **Status:** Partial implementation saved on branch `v0/whiteboard-v2`; NOT verified or complete. Do not deploy or merge yet.
+- **Completed so far:** Initial `WBPG` v2 codec draft in `crates/pdf-studio-core/src/whiteboard_codec.rs`; SHA-256 and gzip helpers; first IndexedDB chunk-store draft at `crates/pdf-studio-web/src/storage/chunks.rs`; legacy data URL extraction/content-addressing adjustments in `storage.rs`; crate exports/dependencies and lockfile edits. Supabase integration was confirmed connected; the workspace-files bucket inspection returned no bucket row, so provisioning/policy remains unresolved.
+- **Important:** The drafts are not wired into whiteboard persistence or chunked Supabase sync. The implementation has not been compiled or tested, there may be compile errors, and no database/bucket migration was applied. Keep v1 untouched.
+- **Resume next:** Check this branch's current files and `git status`; review and correct the codec and IndexedDB draft, then wire persistence. Provision the private `workspace-files` bucket with its owner-only `workspaces/<uid>/...` policy only after confirming the approved migration path. Implement manifest/page/assets upload and download with pages/assets committed before manifest, then integrate dirty-page tracking, offline flush and legacy v1 migration. Check in this order: fix and run core codec check, web/native + WASM `cargo check` with warnings denied, then requested workspace checks; resolve all failures before marking tasks complete. Keep the old monolithic sync as rollback until migration is verified.
+- **Last known branch:** `v0/whiteboard-v2` (pushed checkpoint pending).

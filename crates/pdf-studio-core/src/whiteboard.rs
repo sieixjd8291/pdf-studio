@@ -276,13 +276,13 @@ pub enum ElementKind {
         align: TextAlign,
     },
     Image {
-        #[serde(default)]
+        #[serde(default, alias = "src", alias = "dataUrl")]
         data_url: String,
         natural_width: u32,
         natural_height: u32,
         #[serde(default)]
         crop: Option<ImageCrop>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "asset_hash", alias = "assetHash", skip_serializing_if = "Option::is_none")]
         asset_id: Option<String>,
     },
     PdfDocument {
@@ -298,7 +298,7 @@ pub enum ElementKind {
         natural_width: u32,
         #[serde(default = "default_pdf_natural_h")]
         natural_height: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "asset_hash", alias = "assetHash", skip_serializing_if = "Option::is_none")]
         asset_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cover_asset_id: Option<String>,
@@ -317,7 +317,7 @@ pub enum ElementKind {
         size_bytes: u64,
         #[serde(default)]
         preview_text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "asset_hash", alias = "assetHash", skip_serializing_if = "Option::is_none")]
         asset_id: Option<String>,
     },
     Custom(CustomElementPayload),
