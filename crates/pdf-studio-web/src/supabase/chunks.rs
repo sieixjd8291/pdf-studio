@@ -146,7 +146,10 @@ async fn migrate_ids(uid: &str, ws: &mut NotebookWorkspace) -> Result<(), String
         .filter(|id| !is_hash(id))
         .collect::<HashSet<_>>()
     {
-        let (mime, data) = download_wb_asset_bytes(uid, &id).await?;
+        let (mime, data) = match storage::get_wb_asset_bytes(&id).await {
+            Some(asset) => asset,
+            None => download_wb_asset_bytes(uid, &id).await?,
+        };
         let hash = compute_content_hash(&data);
         storage::cache_wb_asset_bytes(&hash, &mime, data);
         remap.insert(id, hash);
@@ -169,10 +172,16 @@ async fn migrate_ids(uid: &str, ws: &mut NotebookWorkspace) -> Result<(), String
                 ElementKind::PdfDocument {
                     asset_id,
                     cover_asset_id,
+                    pages,
                     ..
                 } => {
                     replace(asset_id);
-                    replace(cover_asset_id)
+                    replace(cover_asset_id);
+                    for url in pages {
+                        if let Some(hash) = url.strip_prefix("wb:").and_then(|id| remap.get(id)) {
+                            *url = format!("wb:{hash}");
+                        }
+                    }
                 }
                 _ => {}
             }

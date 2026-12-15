@@ -15,10 +15,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-#[cfg(target_arch = "wasm32")]
-#[allow(dead_code)] // The live notebook switches to this API in the sync integration step.
-pub mod whiteboard_v2;
-
 pub const SETTINGS_STORAGE_KEY: &str = "pdf-studio-settings";
 pub const GEMINI_KEY_STORAGE_KEY: &str = "pdf-studio-gemini-key";
 pub const GEMINI_KEY_EVENT: &str = "pdf-studio-gemini-key-change";

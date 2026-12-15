@@ -12,10 +12,6 @@ use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::toast::use_toast;
 use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
-#[cfg(target_arch = "wasm32")]
-use crate::storage::whiteboard_v2 as chunks;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::storage::save_local_notebook;
 use crate::storage::{
     cache_wb_asset_bytes, compute_wb_asset_id, decode_base64_data_url, encode_bytes_to_data_url,
     get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync,
@@ -1717,10 +1713,14 @@ pub fn WhiteboardView() -> impl IntoView {
         })
     };
 
+    let cache_epoch = StoredValue::new(0u64);
     let restoring = StoredValue::new(true);
     let save_chunks = move |ws: &NotebookWorkspace| {
-        if restoring.get_value() { return; }
-        let uid = active_mode_uid.get_value().unwrap_or_default();
+        let mode = active_mode_uid.get_value();
+        if restoring.get_value() || mode != auth.user.try_get_untracked().flatten().map(|u| u.uid) {
+            return;
+        }
+        let uid = mode.unwrap_or_default();
         sync_element_tombstones(ws);
         chunks::save(&uid, ws, &page_tombstones.get_value(), !uid.is_empty());
     };
@@ -1734,6 +1734,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 upload_in_flight.set_value(true);
                 upload_started_ms.set_value(now_ms());
                 let _ = cloud_status.try_set("syncing");
+                let epoch = cache_epoch.get_value();
                 enqueue_cloud_notebook_save_with_callback(
                     uid.clone(),
                     latest.clone(),
@@ -1794,10 +1795,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                                 upload_in_flight.set_value(false);
                                 if local_dirty_rev.get_value() == expected_rev {
-                                    #[cfg(target_arch = "wasm32")]
-                                    if let Some(revision) = pending.as_deref() {
-                                        chunks::confirm_upload(&uid, revision);
-                                    }
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
                                 }
@@ -1824,7 +1821,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let flush_before_unload = move || {
-        if !cache_ready.get_untracked() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
+        if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
         if let Some(win) = web_sys::window() {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
@@ -2099,7 +2096,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
         let pull_on_auth = pull_cloud_now.clone();
         let pull_in_flight_auth = pull_in_flight.clone();
-        let restore_epoch = StoredValue::new(0u64);
+        let restore_epoch = cache_epoch;
         let mut previous_mode = None;
         Effect::new(move |_| {
             let user = auth.user.get();
@@ -2109,6 +2106,7 @@ pub fn WhiteboardView() -> impl IntoView {
             restoring.set_value(true);
             let epoch = restore_epoch.get_value().wrapping_add(1);
             restore_epoch.set_value(epoch);
+            pull_in_flight_auth.set(false);
             page_tombstones.set_value(HashMap::new());
             upload_in_flight.set_value(false);
             if let (Some(win),Some(timer))=(web_sys::window(),persist_timer.get_value()) {
@@ -2124,7 +2122,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 match result {
                     Ok(Some((mut ws, mut tombs, queued))) => {
                         if pending {
-                            tombs.extend(page_tombstones.get_value());
+                            for (id, deleted_at) in page_tombstones.get_value() {
+                                let current = tombs.entry(id).or_default();
+                                *current = (*current).max(deleted_at);
+                            }
                             notebook.with_untracked(|cur|ws=merge_notebooks(cur,&ws,&tombs));
                         }
                         pending |= queued;

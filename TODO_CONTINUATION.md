@@ -1,103 +1,13 @@
-# TODO Continuation — Lossless Compressed Per-Page Delta Sync for Whiteboard Notebooks
-
-## Resume here — new account
-Open `sieixjd8291/pdf-studio` on **`v0/whiteboard-chunks`** (base: `rust-branch`, last code commit: `05c1f58`). Read `AGENTS.md` first. Tasks 1–3 are implemented; Tasks 5–6 are partially implemented. **Start with Task 4**, then finish 5 and 6 below. Keep v1 available for rollback.
-
 ## Goal
-Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebook storage & cloud sync architecture in `pdf-studio` (pure Rust + Leptos WASM + existing Supabase `workspace-files` Storage & Realtime).
+Lossless vector whiteboard page delta sync on Supabase with offline IndexedDB and v1 rollback. No external drives.
 
-**In Scope (Techniques 1–3):**
-1. **Vector Ink + Separate Immutable Assets (Zero Quality Loss):** Keep handwriting strictly as vector strokes (`ElementKind::Freehand` / `WhiteboardElement`) and extract all embedded PDFs/images into immutable, content-addressed binary blobs so assets are never re-serialized or re-uploaded when writing ink.
-2. **Fixed-Point Delta Quantization + Compact Binary Packing + Gzip Compression:** Encode stroke point arrays `(x, y, pressure)` as fixed-point (`0.1 px` / `1/1024` pressure) ZigZag varint deltas inside a versioned binary page chunk format (`WBPG` v2) compressed with existing `flate2` Gzip (already in `crates/pdf-studio-web/src/supabase.rs`), shrinking stroke payloads 10–25x vs. JSON with zero perceptible quality loss and eliminating main-thread `JSON.stringify` stalls.
-3. **Chunked Per-Page Storage + SHA-256 Asset Deduplication + IndexedDB Local Cache/Offline Queue:** Replace full-workspace monolithic uploads (`CLOUD_NOTEBOOK_FILE_ID = "whiteboard_notebook_v1"`) with:
-   - Tiny `manifest` (`wb_v2/manifest.json.gz`, ~1–5 KB: folders, notebook metadata, page order, per-page content hashes/revisions, asset refs, tombstones).
-   - Per-page chunks (`wb_v2/pages/<page_id>.bin.gz`, ~1–15 KB each, uploaded ONLY when that page is dirty).
-   - Content-addressed immutable assets (`wb_v2/assets/<sha256>.bin`, uploaded ONCE and deduplicated across pages/notebooks).
-   - Instant local persistence in IndexedDB (per-page + asset stores + dirty-page sync queue) with background flush to Supabase while online.
-
-**Out of Scope (Explicitly Excluded):**
-- **Technique 4 (Google Drive / OneDrive OAuth backup & sync):** Do NOT implement external Drive/OneDrive integration in this plan.
-
----
-
-## Architecture & Key File Map
-- `crates/pdf-studio-core/src/whiteboard.rs` — Core models: `NotebookWorkspace`, `NotebookFolder`, `WhiteboardNotebook`, `WhiteboardPage`, `WhiteboardElement`, `ElementKind`, LWW merge (`WHITEBOARD_SCHEMA_VERSION`).
-- `crates/pdf-studio-core/src/whiteboard_codec.rs` *(NEW)* — Pure-Rust lossless binary delta encoder/decoder for `WhiteboardPage` strokes & elements, plus content hashing (`sha256` or deterministic 256-bit hash) and `ChunkedNotebookManifest` types.
-- `crates/pdf-studio-web/src/storage.rs` — Browser local persistence (`WHITEBOARD_STORAGE_KEY`); add IndexedDB chunked store (`pages`, `assets`, `manifest`, `dirty_queue`) so local saves never rewrite the full workspace into `localStorage`.
-- `crates/pdf-studio-web/src/supabase.rs` — Cloud sync against existing `BUCKET = "workspace-files"` using existing `flate2::{GzEncoder, GzDecoder}` and `notify_whiteboard_realtime` / `connect_whiteboard_realtime` (currently uploads monolithic `CLOUD_NOTEBOOK_FILE_ID = "whiteboard_notebook_v1"` around line 1154).
-- `crates/pdf-studio-web/src/tools/whiteboard/mod.rs` — Whiteboard state, `persist_notebook` callback, dirty-page tracking (`HashSet<String>` of modified `page_id`s), asset extraction on image/PDF import, and sync status indicator.
-- `crates/pdf-studio-xtask/src/resources/supabase_storage.rs` — Check bucket path/RLS assumptions if `wb_v2/` prefix needs any storage policy alignment (existing `workspace-files` per-user `<uid>/...` path should already allow nested paths).
-
----
-
-## Task Checklist (Cost-Sorted, Bottom-Up, Build-Safe)
-
-- [x] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
-  - Export module from `crates/pdf-studio-core/src/lib.rs` (zero new heavy dependencies; reuse `serde` and existing workspace deps, or pure-Rust varint/ZigZag + SHA-256 helper so `Cargo.lock` stays untouched unless a tiny crate is already in workspace).
-  - Define `ChunkedNotebookManifest` (`schema_version: 2`, `updated_at`, `folders`, `notebooks` with metadata + ordered `page_ids`, `page_hashes: BTreeMap<String, PageChunkMeta>` where `PageChunkMeta { hash, updated_at, byte_len }`, `tombstones`).
-  - Implement fixed-point quantization + delta ZigZag varint encoding for `ElementKind::Freehand` stroke points:
-    - Quantize `x, y` to `i64` at `0.1 px` (`(v * 10.0).round() as i64`), `pressure` to `u16` (`(p.clamp(0.0, 1.0) * 1024.0).round() as u16`).
-    - Store first point absolute, subsequent points as `(dx, dy, dp)` ZigZag varints.
-    - Keep non-freehand element fields (shapes, text, styles, transforms, asset refs) in compact binary/JSON-envelope section inside the `WBPG` v2 frame (`magic: b"WBPG"`, `version: u8`, payload).
-  - Implement `encode_page_chunk(&WhiteboardPage) -> Vec<u8>` and `decode_page_chunk(&[u8]) -> Result<WhiteboardPage, String>` with full round-trip fidelity (non-stroke fields exact, stroke coords within `<= 0.05 px`).
-  - Implement deterministic `compute_content_hash(bytes: &[u8]) -> String` (hex SHA-256) for both page chunks and deduplicated assets.
-
-- [x] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
-  - Audit `WhiteboardPage` / `ElementKind::Image` / PDF background page fields in `whiteboard.rs` for any inline base64/data-URL blobs.
-  - Add optional `asset_hash: Option<String>` (SHA-256 hex) reference on image/PDF-backed elements and page PDF references, while keeping backward-compatible deserialization (`#[serde(default)]`) for existing inline `data_url` / `src` fields.
-  - Add helper `extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>, String)>` (returns `(sha256_hex, raw_bytes, mime_type)`) that strips heavy binary payloads out of the page struct and replaces them with `asset_hash` references.
-  - Ensure identical images/PDFs/templates imported across multiple pages produce the exact same `sha256_hex` and are stored only once.
-
-- [x] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
-  - Create an IndexedDB database `pdf_studio_whiteboard_v2` with 4 object stores:
-    1. `manifest` (key `"current"` -> `ChunkedNotebookManifest`)
-    2. `pages` (key `page_id` -> gzipped `WBPG` bytes + `hash`)
-    3. `assets` (key `sha256_hex` -> raw `Uint8Array` + `mime_type`)
-    4. `sync_queue` (key `page_id` or `asset:<hash>` -> pending upload metadata)
-  - Expose async helpers: `idb_save_manifest`, `idb_load_manifest`, `idb_save_page_chunk`, `idb_load_page_chunk`, `idb_save_asset`, `idb_load_asset`, `idb_enqueue_dirty`, `idb_take_dirty`.
-  - Keep graceful fallback to existing `WHITEBOARD_STORAGE_KEY` if IndexedDB is unavailable (e.g., restricted private browsing).
-
-- [x] **Task 4: Implement incremental chunked Supabase sync (`crates/pdf-studio-web/src/supabase.rs`)**
-  - Use existing `BUCKET` (`"workspace-files"`) and existing `flate2` gzip helpers under user-scoped paths:
-    - `<uid>/wb_v2/manifest.json.gz`
-    - `<uid>/wb_v2/pages/<page_id>.bin.gz`
-    - `<uid>/wb_v2/assets/<sha256>.bin`
-  - **Upload (`sync_whiteboard_chunks_to_cloud`):**
-    1. Upload only missing/dirty assets first (skip if hash already recorded as uploaded or `HEAD`/exists).
-    2. Upload ONLY pages in `dirty_page_ids` (each encoded with `encode_page_chunk` + gzipped -> ~2–10 KB).
-    3. Upload updated `manifest.json.gz` (~1–5 KB) last (atomic commit point) and fire `notify_whiteboard_realtime(uid, manifest.updated_at)`.
-  - **Download (`pull_whiteboard_chunks_from_cloud`):**
-    1. Fetch `manifest.json.gz` first (1 tiny request).
-    2. Diff remote `page_hashes` against local `page_hashes`; download ONLY pages whose hash differs (or are missing locally).
-    3. Lazy-load `assets/<sha256>.bin` on demand when a page referencing that hash becomes active (and cache permanently in IndexedDB `assets` store).
-    4. Merge per-page using existing LWW (`updated_at` / element-level LWW merge in `whiteboard.rs`) so two devices editing different pages never clobber each other.
-
-- [x] **Task 5: Wire dirty-page tracking & lazy asset hydration into Whiteboard UI (`crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
-  - Track `dirty_page_ids: StoredValue<HashSet<String>>` whenever a stroke finishes, element edits/deletes, or page properties change (mark only the active `page_id` dirty — never mark all pages dirty).
-  - Update `persist_notebook` (preserve pre-cloned `Arc` pattern in `persist_for_*` block before `view!`) to:
-    1. Save only the dirty page chunk(s) + manifest to IndexedDB immediately (sub-millisecond, zero UI jank).
-    2. Debounce cloud sync (e.g. ~800–1200 ms after pointer idle) and push only `dirty_page_ids` + new assets to Supabase.
-  - On page switch / notebook open, hydrate referenced `asset_hash` blobs from IndexedDB first, falling back to Supabase Storage download once and caching locally.
-  - On `online` browser event and on startup, flush any queued items from IndexedDB `sync_queue`.
-
-- [x] **Task 6: Backward-compatible migration from legacy `whiteboard_notebook_v1` & final verification**
-  - On startup, if `wb_v2/manifest.json.gz` does not exist in IndexedDB or Supabase, check legacy `WHITEBOARD_STORAGE_KEY` (localStorage) and legacy cloud `CLOUD_NOTEBOOK_FILE_ID` (`whiteboard_notebook_v1`):
-    - Automatically convert all pages via `extract_inline_assets` + `encode_page_chunk`, save to IndexedDB `v2`, and upload chunked `wb_v2/` without deleting legacy v1 immediately (safe rollback).
-  - Run `cargo check --workspace` and WASM check (`RUSTFLAGS="-D warnings" cargo check --target wasm32-unknown-unknown -p pdf-studio-web`) to verify 0 warnings, 0 errors, and intact `Cargo.lock`.
-  - Delete `TODO_CONTINUATION.md` once all tasks are `[x]` and verified.
-
----
-
-## Key Edge Cases & Invariants to Preserve
-- **Zero `-D warnings`:** CI runs WASM check with `-D warnings`. No unused imports, dead helper functions, or shadowed `web_sys::HtmlElement::style` calls.
-- **Leptos 0.7 `Send` / `Arc` rules:** Use `RwSignal` / `StoredValue::new` / `StoredValue::new_local` properly; pre-clone `Arc` callbacks in `persist_for_*` before `view!`.
-- **No `Cargo.lock` drift:** Avoid adding new crates unless necessary (remember `flate2` and `serde` are already in the workspace). If adding any crate (e.g. `sha2` if not already in workspace), update `Cargo.lock` cleanly so `--locked` deploys pass.
-- **Crash/refresh safety:** Never upload `manifest.json.gz` before its referenced `pages/<id>.bin.gz` and `assets/<sha256>.bin` uploads succeed, so remote manifests never point to missing chunks.
-- **Offline safety:** Local strokes must always persist to IndexedDB immediately even when offline or logged out; cloud sync only runs when authenticated + online.
+## Task Checklist
+- [x] WBPG v2 codec, SHA-256 media references and gzip.
+- [x] Consolidate IndexedDB, queue, UI restore and cloud sync on storage/chunks.rs; remove incompatible whiteboard_v2 draft.
+- [x] Provision private workspace-files with authenticated workspaces/<uid>/ RLS; inspect policy and example owner/other path matches.
+- [x] Guard account changes and migrate legacy embedded PDF page references.
+- [ ] Run locked workspace and wasm32 pdf-studio-web Cargo checks with warnings denied in CI (Cargo unavailable here). Fix any failures.
+- [ ] Verify authenticated upload and cross-account denial, offline reload/reconnect, lazy media, v1 migration and simultaneous edits from two devices. Confirm simultaneous manifest publication cannot drop changes; current re-read is not an atomic conditional write.
 
 ## Changes & Status
-- **Status:** Partial implementation saved on branch `v0/whiteboard-v2`; NOT verified or complete. Do not deploy or merge yet.
-- **Completed so far:** Initial `WBPG` v2 codec draft in `crates/pdf-studio-core/src/whiteboard_codec.rs`; SHA-256 and gzip helpers; first IndexedDB chunk-store draft at `crates/pdf-studio-web/src/storage/chunks.rs`; legacy data URL extraction/content-addressing adjustments in `storage.rs`; crate exports/dependencies and lockfile edits. Supabase integration was confirmed connected; the workspace-files bucket inspection returned no bucket row, so provisioning/policy remains unresolved.
-- **Important:** The drafts are not wired into whiteboard persistence or chunked Supabase sync. The implementation has not been compiled or tested, there may be compile errors, and no database/bucket migration was applied. Keep v1 untouched.
-- **Resume next:** Check this branch's current files and `git status`; review and correct the codec and IndexedDB draft, then wire persistence. Provision the private `workspace-files` bucket with its owner-only `workspaces/<uid>/...` policy only after confirming the approved migration path. Implement manifest/page/assets upload and download with pages/assets committed before manifest, then integrate dirty-page tracking, offline flush and legacy v1 migration. Check in this order: fix and run core codec check, web/native + WASM `cargo check` with warnings denied, then requested workspace checks; resolve all failures before marking tasks complete. Keep the old monolithic sync as rollback until migration is verified.
-- **Last known branch:** `v0/whiteboard-v2` (pushed checkpoint pending).
+Branch v0/finish-todo. Preserve v1. Resume in crates/pdf-studio-web/src/{storage/chunks.rs,supabase/chunks.rs,tools/whiteboard/mod.rs}. Remove this checkpoint after verification.
