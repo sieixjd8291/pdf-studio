@@ -1,12 +1,10 @@
 ## Goal
-Reduce whiteboard ink and camera frame cost without changing saved strokes or exports. Follow `v0_plans/realistic-method.md`.
+Keep freehand ink identical at release, remove stale erase marks immediately, and reduce confirmed input/render bottlenecks.
 
 ## Task Checklist
-- [x] Add opt-in ink/scene timing windows and input-to-overlay latency (`?wb-perf=1`).
-- [x] Reduce opaque live-ink and cursor work, and reuse the hold-to-shape callback.
-- [x] Reuse covered minimap snapshots during camera motion and cap canvas backing pixels.
-- [ ] Implement safe scene snapshot coverage and camera-state coalescing, PR follow-up.
-- [ ] Validate incremental ink tail geometry, pressure, cancellation, and before/after responsiveness on a real high-refresh device.
+- [x] Unify live freehand geometry and reuse it at commit.
+- [x] Clear stale erase pixels and batch ordered eraser input.
+- [ ] Verify browser regressions and measure representative stylus/PDF frame pacing.
 
 ## Changes & Status
-Renderer optimizations and telemetry are in `crates/pdf-studio-web/src/tools/whiteboard/{renderer,mod}.rs`. Saved geometry and export paths were not changed. Camera frames still use the canonical scene renderer. Continue at the camera scheduler and snapshot coverage check.
+Approved plan: `/v0_plans/pure-method.md`. The WASM compile check passed. The whiteboard now shares freehand geometry across preview and commit, batches eraser processing, and can repaint a changed scene without a second queued frame. Representative stylus, touch, and dense PDF frame pacing still need device testing.

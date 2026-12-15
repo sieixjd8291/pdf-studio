@@ -52,11 +52,12 @@ use pdf_studio_core::whiteboard::{
     WhiteboardTool,
 };
 use renderer::{
-    clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect, preload_whiteboard_image,
-    render_active_stroke_to_overlay, render_cursor_to_overlay, render_eraser_overlay,
-    render_minimap, render_page_to_canvas, render_single_element_overlay,
-    snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
-    LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
+    clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
+    pan_snapshot_covers_viewport, preload_whiteboard_image, render_active_stroke_to_overlay,
+    render_cursor_to_overlay, render_eraser_overlay, render_minimap, render_page_to_canvas,
+    render_pan_preview_from_cache, render_single_element_overlay, snapshot_canvas_to_cache,
+    sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay, LaserStyle, RenderOverlay,
+    TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
 use sidebar::{NotebookSidebar, SidebarTab};
 use std::cell::RefCell;
@@ -132,6 +133,7 @@ enum DragAction {
     },
     Laser,
     Erase {
+        pointer_id: i32,
         pushed_history: bool,
     },
 }
@@ -172,10 +174,9 @@ struct ActiveFreehandStroke {
     element: WhiteboardElement,
     pointer_id: i32,
     is_pen: bool,
+    has_hw_pressure: bool,
     last_sample_ms: f64,
     smooth_pressure: f64,
-    ema_x: f64,
-    ema_y: f64,
     hold_converted: bool,
     hold_anchor_sx: f64,
     hold_anchor_sy: f64,
@@ -789,36 +790,55 @@ fn extract_coalesced_samples(
     out
 }
 
-/// Synthesizes smooth, dt-safe EMA-damped pressure from velocity for mouse/touch input,
-/// or strong spike-filtered EMA pressure for true stylus (`is_pen`) hardware.
-/// Touch input deliberately ignores noisy Android hardware touch pressure values.
+/// Detects native & Bluetooth stylus input even when tablet browsers report quirky pointerType
+/// values by checking both `pointerType == "pen"` and hardware tilt/twist telemetry.
+#[inline]
+fn is_stylus_pointer(ev: &web_sys::PointerEvent) -> bool {
+    let ptype = ev.pointer_type();
+    if ptype == "pen" {
+        return true;
+    }
+    ptype == "touch" && (ev.tilt_x() != 0 || ev.tilt_y() != 0 || ev.twist() != 0)
+}
+
+/// Detects resting palm/hand-edge contacts on tablets (Android/iPad/Windows) using contact geometry.
+#[inline]
+fn is_palm_touch_event(ev: &web_sys::PointerEvent) -> bool {
+    if ev.pointer_type() != "touch" || is_stylus_pointer(ev) {
+        return false;
+    }
+    let w = ev.width();
+    let h = ev.height();
+    w >= 28 || h >= 28 || (w * h) >= 750
+}
+
+/// Synthesizes smooth, dt-safe EMA-damped pressure from screen-space velocity for mouse/touch
+/// and constant-pressure Bluetooth styluses, or responsive wide-range pressure for hardware styluses.
 fn resolve_brush_pressure_damped(
     raw_pressure: f64,
-    dist_world: f64,
+    dist_screen: f64,
     dt_ms: f64,
     prev_pressure: f64,
-    is_pen: bool,
+    is_pen_hw: bool,
 ) -> f64 {
     let prev = if prev_pressure.is_finite() {
-        prev_pressure.clamp(0.15, 1.0)
+        prev_pressure.clamp(0.06, 1.0)
     } else {
         0.52
     };
-    if is_pen {
-        // Filter out noisy zero/spiking Android tablet stylus pressure glitches by holding EMA
+    if is_pen_hw {
         if !raw_pressure.is_finite() || raw_pressure <= 0.01 || raw_pressure > 1.0 {
             return prev;
         }
-        let target = raw_pressure.clamp(0.18, 1.0);
-        let damped = prev * 0.78 + target * 0.22;
-        let max_delta = 0.08;
-        return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.18, 1.0);
+        let target = raw_pressure.clamp(0.06, 1.0).powf(0.85);
+        let damped = prev * 0.45 + target * 0.55;
+        let max_delta = 0.22;
+        return (prev + (damped - prev).clamp(-max_delta, max_delta)).clamp(0.06, 1.0);
     }
-    // Clamp dt so coalesced event bursts (dt ~ 0ms) or Android frame stalls never cause width spikes
     let safe_dt = dt_ms.clamp(4.0, 64.0);
-    let velocity = (dist_world / safe_dt).clamp(0.0, 2.8);
-    let target = (0.72 - velocity * 0.22).clamp(0.28, 0.76);
-    (prev * 0.74 + target * 0.26).clamp(0.26, 0.78)
+    let velocity = (dist_screen / safe_dt).clamp(0.0, 2.4);
+    let target = (0.90 - velocity * 0.44).clamp(0.14, 0.92);
+    (prev * 0.62 + target * 0.38).clamp(0.14, 0.92)
 }
 
 #[derive(Clone, Debug)]
@@ -1224,6 +1244,9 @@ pub fn WhiteboardView() -> impl IntoView {
     let pressure_manual_uniform = StoredValue::new_local(false);
     let last_erase_world: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
+    let cursor_idle_timer = StoredValue::new(Option::<i32>::None);
+    let last_stroke_end = StoredValue::new_local(Option::<(f64, f64, u64)>::None);
+    let pending_camera: Rc<RefCell<Option<(f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let cached_canvas_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_tf)
@@ -2369,6 +2392,46 @@ pub fn WhiteboardView() -> impl IntoView {
         })
     };
 
+    let cancel_cursor_idle_hide = move || {
+        if let Some(handle) = cursor_idle_timer.get_value() {
+            if let Some(win) = web_sys::window() {
+                win.clear_timeout_with_handle(handle);
+            }
+            cursor_idle_timer.set_value(None);
+        }
+    };
+
+    let schedule_cursor_idle_hide: Rc<dyn Fn()> = {
+        let hover_rc = hover_cursor.clone();
+        let active_fh_rc = active_freehand.clone();
+        let drag_rc = drag_state.clone();
+        let unmounted = Arc::clone(&is_unmounted);
+        let idle_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
+            cursor_idle_timer.set_value(None);
+            if unmounted.load(std::sync::atomic::Ordering::Relaxed)
+                || active_fh_rc.borrow().is_some()
+                || !matches!(&*drag_rc.borrow(), DragAction::None)
+            {
+                return;
+            }
+            *hover_rc.borrow_mut() = None;
+            if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                clear_overlay_canvas(&cc);
+            }
+        }));
+        Rc::new(move || {
+            cancel_cursor_idle_hide();
+            if let Some(win) = web_sys::window() {
+                if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    idle_cb.as_ref().as_ref().unchecked_ref(),
+                    700,
+                ) {
+                    cursor_idle_timer.set_value(Some(handle));
+                }
+            }
+        })
+    };
+
     // Lightweight O(1) overlay-only eraser trail + cursor renderer & self-stopping fade rAF.
     // Never touches the main scene canvas or invalidates scene_cache during eraser drags.
     let draw_eraser_overlay_now: Rc<dyn Fn()> = {
@@ -2478,7 +2541,7 @@ pub fn WhiteboardView() -> impl IntoView {
         f
     };
 
-    let schedule_redraw = {
+    let (schedule_redraw, redraw_now) = {
         let raf_flag = raf_pending.clone();
         let rect_rc = cached_canvas_rect.clone();
         let flag_inner = raf_flag.clone();
@@ -2487,15 +2550,28 @@ pub fn WhiteboardView() -> impl IntoView {
         let laser_inner = laser_trail.clone();
         let eraser_inner = eraser_trail.clone();
         let hover_inner = hover_cursor.clone();
+        let pending_cam_inner = pending_camera.clone();
         let mm_tf_inner = minimap_transform.clone();
         let need_img_inner = Arc::clone(&ensure_image_asset_hydrated);
         let need_pdf_inner = Arc::clone(&request_pdf_page_render);
         let unmounted_cb = Arc::clone(&is_unmounted);
         let unmounted_sched = Arc::clone(&is_unmounted);
-        let raf_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
-            *flag_inner.borrow_mut() = false;
+        let paint = Rc::new(move || {
             if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
+            }
+            if let Some((cx, cy, cz)) = pending_cam_inner.borrow_mut().take() {
+                notebook.update_untracked(|nb| {
+                    if let Some(p) = nb.active_page_mut() {
+                        p.camera.x = cx;
+                        p.camera.y = cy;
+                        p.camera.zoom = cz;
+                    }
+                });
+                let pct = (cz * 100.0).round() as i32;
+                if live_zoom_pct.try_get_untracked() != Some(pct) {
+                    let _ = live_zoom_pct.try_set(pct);
+                }
             }
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
@@ -2643,6 +2719,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         // render ONLY onto the dedicated transparent overlay canvas.
                         if let Some(active_stroke) = active_fh_inner.borrow().as_ref() {
                             if let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() {
+                                let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
+                                let stroke_cursor = if cursor_canvas_opt.is_some() {
+                                    None
+                                } else {
+                                    brush_cursor
+                                };
                                 render_active_stroke_to_overlay(
                                     &overlay_canvas,
                                     page,
@@ -2650,9 +2732,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                     css_w,
                                     css_h,
                                     dpr,
-                                    brush_cursor,
+                                    stroke_cursor,
                                     dark,
                                 );
+                                if let Some(ref cc) = cursor_canvas_opt {
+                                    render_cursor_to_overlay(cc, css_w, css_h, dpr, brush_cursor, dark);
+                                }
                                 return;
                             }
                             render_single_element_overlay(
@@ -2705,8 +2790,41 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             })),
                         };
-                        render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                        scene_cache_sig.set_value(None);
+                        let blitted_pan = if matches!(&*drag_inner.borrow(), DragAction::Pan { .. })
+                            && sel.is_empty()
+                            && laser_snap.is_empty()
+                            && eraser_snap.is_empty()
+                            && edit_id.is_none()
+                            && crop_id.is_none()
+                        {
+                            if let Some((orig_x, orig_y)) = pan_cache_origin.get_value() {
+                                let dx_css = page.camera.x - orig_x;
+                                let dy_css = page.camera.y - orig_y;
+                                if pan_snapshot_covers_viewport(
+                                    page, orig_x, orig_y, dx_css, dy_css, css_w, css_h,
+                                ) {
+                                    pan_cache_canvas.with_value(|cache_opt| {
+                                        cache_opt.as_ref().is_some_and(|cache| {
+                                            render_pan_preview_from_cache(
+                                                canvas_el, cache, page, dx_css, dy_css, css_w,
+                                                css_h, dpr, dark,
+                                            )
+                                        })
+                                    })
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !blitted_pan {
+                            render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
+                            pan_cache_origin.set_value(None);
+                            scene_cache_sig.set_value(None);
+                        }
                         let camera_gesture = is_panning || wheel_sync_timer.get_value().is_some();
                         if !camera_gesture {
                             let want_scroll_back = !page.elements.is_empty()
@@ -2764,8 +2882,15 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         }
                     });
+        });
+        let raf_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new({
+            let paint = paint.clone();
+            let flag = flag_inner.clone();
+            move || {
+                if flag.replace(false) { paint(); }
+            }
         }));
-        move || {
+        let schedule = move || {
             if unmounted_sched.load(std::sync::atomic::Ordering::Relaxed) || *raf_flag.borrow() {
                 return;
             }
@@ -2777,7 +2902,12 @@ pub fn WhiteboardView() -> impl IntoView {
             if !ok {
                 *raf_flag.borrow_mut() = false;
             }
-        }
+        };
+        let paint_now = move || {
+            flag_inner.replace(false);
+            paint();
+        };
+        (schedule, paint_now)
     };
 
     // Reactive redraw trigger whenever signals or canvas mount state change
@@ -4354,19 +4484,26 @@ pub fn WhiteboardView() -> impl IntoView {
             if rw.is_finite() && rh.is_finite() && rw >= 2.0 && rh >= 2.0 {
                 *rect_rc.borrow_mut() = Some((rect.left(), rect.top(), rw, rh));
             }
+            cancel_cursor_idle_hide();
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
             let sx = ev_cx - rect.left();
             let sy = ev_cy - rect.top();
             let ptype = ev.pointer_type();
-            if ptype != "touch" {
-                *hover_rc.borrow_mut() = Some((sx, sy, ptype == "pen"));
+            let is_stylus = is_stylus_pointer(&ev);
+            let eff_ptype: String = if is_stylus {
+                "pen".to_string()
+            } else {
+                ptype.clone()
+            };
+            if eff_ptype != "touch" {
+                *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
             }
             let ts = now_ms();
 
             {
                 // Hard stylus palm rejection: while a pen stroke is active, ignore all touch contacts
                 // so a resting palm never interrupts writing or triggers two-finger Undo.
-                if ptype == "touch"
+                if eff_ptype == "touch"
                     && active_fh_rc
                         .borrow()
                         .as_ref()
@@ -4376,7 +4513,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
 
                 let mut tr = tracker_rc.borrow_mut();
-                if ptype == "pen" {
+                if is_stylus {
                     tr.last_pen_ms = ts;
                     tr.two_finger_tap_active = false;
                     if !pen_mode.try_get_untracked().unwrap_or(false) {
@@ -4387,11 +4524,66 @@ pub fn WhiteboardView() -> impl IntoView {
                     {
                         let _ = pressure_enabled.try_set(true);
                     }
+                    // If a resting palm landed <350ms before the stylus tip and started an
+                    // accidental touch pan/pinch/stroke, cancel and revert it cleanly.
+                    let had_recent_touch = tr.pointers.values().any(|(_, _, t)| t == "touch")
+                        && ts.saturating_sub(tr.touch_start_ms) < 350;
+                    if had_recent_touch {
+                        let prev = drag_rc.borrow().clone();
+                        match prev {
+                            DragAction::Pan { orig_cx, orig_cy, .. } => {
+                                let _ = is_panning_ui.try_set(false);
+                                pan_cache_origin.set_value(None);
+                                notebook.update_untracked(|nb_m| {
+                                    if let Some(p) = nb_m.active_page_mut() {
+                                        p.camera.x = orig_cx;
+                                        p.camera.y = orig_cy;
+                                    }
+                                });
+                                *drag_rc.borrow_mut() = DragAction::None;
+                                redraw();
+                            }
+                            DragAction::Pinch { orig_cx, orig_cy, orig_zoom, .. } => {
+                                pan_cache_origin.set_value(None);
+                                notebook.update_untracked(|nb_m| {
+                                    if let Some(p) = nb_m.active_page_mut() {
+                                        p.camera.x = orig_cx;
+                                        p.camera.y = orig_cy;
+                                        p.camera.zoom = orig_zoom;
+                                    }
+                                });
+                                *drag_rc.borrow_mut() = DragAction::None;
+                                redraw();
+                            }
+                            DragAction::Freehand { started_at }
+                                if ts.saturating_sub(started_at) < 350
+                                    && active_fh_rc.borrow().as_ref().is_some_and(|a| !a.is_pen) =>
+                            {
+                                *active_fh_rc.borrow_mut() = None;
+                                is_drawing_freehand.set_value(false);
+                                if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                    clear_overlay_canvas(&ov);
+                                }
+                                *drag_rc.borrow_mut() = DragAction::None;
+                            }
+                            DragAction::Create { element_id, started_at, .. }
+                                if ts.saturating_sub(started_at) < 350 =>
+                            {
+                                let _ = notebook.try_update(|nb_m| {
+                                    if let Some(p) = nb_m.active_page_mut() {
+                                        p.elements.retain(|e| e.id != element_id);
+                                    }
+                                });
+                                *drag_rc.borrow_mut() = DragAction::None;
+                                redraw();
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                let is_palm_contact = ptype == "touch"
-                    && (ev.width() > 42 || ev.height() > 42 || (ev.width() * ev.height()) > 1600);
+                let is_palm_contact = is_palm_touch_event(&ev);
                 let had_touch = tr.pointers.values().any(|(_, _, t)| t == "touch");
-                if ptype == "touch" && !had_touch {
+                if eff_ptype == "touch" && !had_touch {
                     tr.touch_start_ms = ts;
                     tr.touch_start_pos = (sx, sy);
                     tr.touch_moved = false;
@@ -4401,7 +4593,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
                 }
-                tr.pointers.insert(ev.pointer_id(), (sx, sy, ptype.clone()));
+                tr.pointers.insert(ev.pointer_id(), (sx, sy, eff_ptype.clone()));
 
                 // Two-finger pinch-zoom + pan + quick two-finger tap-to-undo on touch devices
                 let has_pen_pointer = tr.pointers.values().any(|(_, _, t)| t == "pen");
@@ -4531,14 +4723,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
 
-                // Stylus palm rejection: ignore single-touch drawing right after pen lift,
-                // and ignore palm-sized contacts in pen mode; allow clean 1-finger touch pan
-                // in pen/stylus mode immediately once the pen is lifted.
+                // Stylus palm rejection: reject all palm-sized contacts in pen mode,
+                // and reject touch contacts while writing or within 900ms of pen activity.
+                // Once the pen is lifted (>900ms), allow clean finger-sized 1-finger pan.
                 let pen_mode_now = pen_mode.try_get_untracked().unwrap_or(false);
-                if ptype == "touch"
+                if eff_ptype == "touch"
                     && (has_pen_pointer
-                        || (ts.saturating_sub(tr.last_pen_ms) < 550
-                            && (!pen_mode_now || is_palm_contact)))
+                        || (pen_mode_now && is_palm_contact)
+                        || ts.saturating_sub(tr.last_pen_ms) < 900)
                 {
                     return;
                 }
@@ -4554,7 +4746,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 && ev.button() != 1
                 && ev.button() != 2
                 && !is_space
-                && !(pen_active && ptype == "touch")
+                && !(pen_active && eff_ptype == "touch")
             {
                 let needs_page = notebook
                     .try_with_untracked(|nb| !nb.view_mode && nb.active_page().is_none())
@@ -4581,14 +4773,19 @@ pub fn WhiteboardView() -> impl IntoView {
                 if let Some((raw_wx, raw_wy, max_z)) = start_info {
                     let id = next_uid("el");
                     let mut style = default_style.try_get_untracked().unwrap_or_default();
-                    let is_pen = ptype == "pen";
+                    let is_pen = is_stylus;
                     let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
                     style.simulate_pressure = use_pressure;
+                    let raw_p = ev.pressure() as f64;
+                    let has_hw_pressure = is_pen
+                        && raw_p.is_finite()
+                        && raw_p > 0.01
+                        && (raw_p - 0.5).abs() > 0.02;
                     let init_p = if use_pressure {
-                        if is_pen {
-                            resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, true)
+                        if has_hw_pressure {
+                            resolve_brush_pressure_damped(raw_p, 0.0, 16.0, raw_p.clamp(0.06, 1.0), true)
                         } else {
-                            0.52
+                            0.65
                         }
                     } else {
                         0.5
@@ -4623,10 +4820,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         element: el,
                         pointer_id: ev.pointer_id(),
                         is_pen,
+                        has_hw_pressure,
                         last_sample_ms: start_ts,
                         smooth_pressure: init_p,
-                        ema_x: 0.0,
-                        ema_y: 0.0,
                         hold_converted: false,
                         hold_anchor_sx: sx,
                         hold_anchor_sy: sy,
@@ -4643,7 +4839,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 .unwrap_or(false);
             let is_pan = is_view_mode
                 || tool == WhiteboardTool::Hand
-                || (pen_active && ptype == "touch")
+                || (pen_active && eff_ptype == "touch")
                 || ev.button() == 1
                 || ev.button() == 2
                 || is_space;
@@ -4864,10 +5060,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         scene_cache_sig.set_value(None);
                     }
                 }
-                *drag_rc.borrow_mut() = DragAction::Erase { pushed_history };
-                draw_eraser_now();
+                *drag_rc.borrow_mut() = DragAction::Erase { pointer_id: ev.pointer_id(), pushed_history };
                 if did_erase {
+                    eraser_rc.borrow_mut().clear();
+                    *hover_rc.borrow_mut() = None;
                     redraw();
+                } else {
+                    draw_eraser_now();
                 }
                 return;
             }
@@ -5208,15 +5407,19 @@ pub fn WhiteboardView() -> impl IntoView {
                 let id = next_uid("el");
                 let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
                 let mut style = default_style.try_get_untracked().unwrap_or_default();
-                let is_pen = ptype == "pen";
+                let is_pen = is_stylus;
                 let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
-                style.simulate_pressure = use_pressure || is_pen;
-                let init_p = if is_pen {
-                    let raw_p = ev.pressure() as f64;
-                    if raw_p.is_finite() && raw_p > 0.01 {
-                        resolve_brush_pressure_damped(raw_p, 0.0, 16.0, raw_p.clamp(0.05, 1.0), true)
+                style.simulate_pressure = use_pressure;
+                let raw_p = ev.pressure() as f64;
+                let has_hw_pressure = is_pen
+                    && raw_p.is_finite()
+                    && raw_p > 0.01
+                    && (raw_p - 0.5).abs() > 0.02;
+                let init_p = if use_pressure {
+                    if has_hw_pressure {
+                        resolve_brush_pressure_damped(raw_p, 0.0, 16.0, raw_p.clamp(0.06, 1.0), true)
                     } else {
-                        0.5
+                        0.65
                     }
                 } else {
                     0.5
@@ -5251,10 +5454,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     element: el,
                     pointer_id: ev.pointer_id(),
                     is_pen,
+                    has_hw_pressure,
                     last_sample_ms: start_ts,
                     smooth_pressure: init_p,
-                    ema_x: 0.0,
-                    ema_y: 0.0,
                     hold_converted: false,
                     hold_anchor_sx: sx,
                     hold_anchor_sy: sy,
@@ -5393,7 +5595,8 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     // Canvas pointer move (coalesced high-frequency strokes + pinch-zoom + pan)
-    let on_pointer_move = {
+    type PointerSample = (f64, f64, f64, f64);
+    let handle_pointer_move = {
         let drag_rc = drag_state.clone();
         let active_fh_rc = active_freehand.clone();
         let tracker_rc = touch_tracker.clone();
@@ -5403,6 +5606,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let eraser_sid_rc = eraser_stroke_id.clone();
         let last_erase_rc = last_erase_world.clone();
         let hover_rc = hover_cursor.clone();
+        let pending_cam_mv = pending_camera.clone();
+        let schedule_idle_hide = schedule_cursor_idle_hide.clone();
         let rect_rc = cached_canvas_rect.clone();
         let push = push_history;
         let redraw = schedule_redraw.clone();
@@ -5447,7 +5652,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let draw_active_raf = schedule_active_stroke_draw.clone();
         let draw_hover_raf = schedule_hover_cursor_draw.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
-        move |ev: web_sys::PointerEvent| {
+        let paint_erasure = redraw_now.clone();
+        move |ev: web_sys::PointerEvent, erase_samples: Option<Vec<PointerSample>>| {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
@@ -5461,18 +5667,32 @@ pub fn WhiteboardView() -> impl IntoView {
             let sx = ev_cx - rect_left;
             let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
+            let is_stylus = is_stylus_pointer(&ev);
+            let is_touch = ptype == "touch" && !is_stylus;
 
-            // Track live hover cursor (mouse & stylus proximity hover) for circular brush/eraser/laser indicator
-            let is_stylus = ptype == "pen";
-            if ptype != "touch" {
-                *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
-                if is_idle
-                    && matches!(
-                        active_tool.try_get_untracked().unwrap_or_default(),
-                        WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
-                    )
-                {
-                    draw_hover_raf();
+            // Track live hover cursor (mouse & stylus proximity hover) for circular brush/eraser/laser indicator.
+            // Ignore tiny post-lift jitter right after finishing a stroke, and auto-hide when idle.
+            if !is_touch {
+                let ts_mv = now_ms();
+                let post_lift_jitter = is_idle
+                    && last_stroke_end
+                        .get_value()
+                        .is_some_and(|(ex, ey, ets)| {
+                            ts_mv.saturating_sub(ets) < 140 && (sx - ex).hypot(sy - ey) < 3.0
+                        });
+                if !post_lift_jitter {
+                    *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
+                    if is_idle {
+                        if matches!(
+                            active_tool.try_get_untracked().unwrap_or_default(),
+                            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                        ) {
+                            draw_hover_raf();
+                            schedule_idle_hide();
+                        }
+                    } else {
+                        cancel_cursor_idle_hide();
+                    }
                 }
             }
 
@@ -5484,15 +5704,24 @@ pub fn WhiteboardView() -> impl IntoView {
                     slot.0 = sx;
                     slot.1 = sy;
                 }
-                if ptype == "pen" {
+                if is_stylus {
                     tr.last_pen_ms = now_ms();
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = true;
+                    // Arm stylus/palm-rejection mode immediately on Bluetooth stylus hover
+                    // so resting the palm before touching the pen tip down is cleanly rejected.
+                    if !pen_mode.try_get_untracked().unwrap_or(false) {
+                        let _ = pen_mode.try_set(true);
+                    }
+                    if !pressure_manual_uniform.get_value()
+                        && !pressure_enabled.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = pressure_enabled.try_set(true);
+                    }
                 }
                 let has_pen_active = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 if tr.two_finger_tap_active {
-                    let is_palm_move = ptype == "touch"
-                        && (ev.width() > 42 || ev.height() > 42 || (ev.width() * ev.height()) > 1600);
+                    let is_palm_move = is_palm_touch_event(&ev);
                     let moved_too_far = has_pen_active
                         || is_palm_move
                         || matches!(&*drag_rc.borrow(), DragAction::Pan { moved: true, .. })
@@ -5507,7 +5736,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 let touch_count = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                if touch_count >= 2 {
+                if touch_count >= 2 && !has_pen_active {
                     let pts: Vec<(f64, f64)> = tr
                         .pointers
                         .values()
@@ -5520,7 +5749,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     Some(pts)
                 } else {
-                    if ptype == "touch" && touch_count == 1 && !tr.touch_moved {
+                    if is_touch
+                        && touch_count == 1
+                        && !tr.touch_moved
+                        && !has_pen_active
+                        && !is_palm_touch_event(&ev)
+                        && !pen_mode.try_get_untracked().unwrap_or(false)
+                    {
                         let dist = (sx - tr.touch_start_pos.0).hypot(sy - tr.touch_start_pos.1);
                         if dist > 20.0 {
                             tr.touch_moved = true;
@@ -5622,17 +5857,10 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mid_y = (pts[0].1 + pts[1].1) * 0.5;
                             let new_z = (orig_zoom * (curr_dist / start_dist)).clamp(0.1, 6.0);
                             let ratio = new_z / orig_zoom;
-                            notebook.update_untracked(|nb| {
-                                if let Some(p) = nb.active_page_mut() {
-                                    p.camera.zoom = new_z;
-                                    p.camera.x = mid_x - (start_mid_x - orig_cx) * ratio;
-                                    p.camera.y = mid_y - (start_mid_y - orig_cy) * ratio;
-                                }
-                            });
-                            let pct = (new_z * 100.0).round() as i32;
-                            if live_zoom_pct.try_get_untracked() != Some(pct) {
-                                let _ = live_zoom_pct.try_set(pct);
-                            }
+                            let new_cx = mid_x - (start_mid_x - orig_cx) * ratio;
+                            let new_cy = mid_y - (start_mid_y - orig_cy) * ratio;
+                            *pending_cam_mv.borrow_mut() = Some((new_cx, new_cy, new_z));
+                            pan_cache_origin.set_value(None);
                             redraw();
                         }
                     }
@@ -5660,13 +5888,16 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let new_cx = orig_cx + dx;
                     let new_cy = orig_cy + dy;
-                    notebook.update_untracked(|nb| {
-                        if let Some(p) = nb.active_page_mut() {
-                            p.camera.x = new_cx;
-                            p.camera.y = new_cy;
-                        }
-                    });
-                    pan_cache_origin.set_value(None);
+                    let cur_z = pending_cam_mv
+                        .borrow()
+                        .map(|(_, _, z)| z)
+                        .or_else(|| {
+                            notebook
+                                .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.zoom))
+                                .flatten()
+                        })
+                        .unwrap_or(1.0);
+                    *pending_cam_mv.borrow_mut() = Some((new_cx, new_cy, cur_z));
                     redraw();
                 }
                 DragAction::Freehand { .. } => {
@@ -5732,8 +5963,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     let rx = rw_x - origin_x;
                                     let ry = rw_y - origin_y;
-                                    active.ema_x = rx;
-                                    active.ema_y = ry;
                                     if let Some(last) = points.last().copied() {
                                         let world_dist = (rx - last[0]).hypot(ry - last[1]);
                                         let screen_dist = world_dist * cam.zoom.max(0.05);
@@ -5750,18 +5979,33 @@ pub fn WhiteboardView() -> impl IntoView {
                                             {
                                                 active.last_sample_ms = sample_ts;
                                             }
-                                            let p_val = if is_pen && raw_p.is_finite() && raw_p > 0.01 {
-                                                let next_p = resolve_brush_pressure_damped(
-                                                    raw_p,
-                                                    world_dist,
-                                                    dt,
-                                                    active.smooth_pressure,
-                                                    true,
-                                                );
+                                            let p_val = if use_pressure {
+                                                if is_pen
+                                                    && raw_p.is_finite()
+                                                    && raw_p > 0.01
+                                                    && (raw_p - 0.5).abs() > 0.02
+                                                {
+                                                    active.has_hw_pressure = true;
+                                                }
+                                                let next_p = if active.has_hw_pressure {
+                                                    resolve_brush_pressure_damped(
+                                                        raw_p,
+                                                        screen_dist,
+                                                        dt,
+                                                        active.smooth_pressure,
+                                                        true,
+                                                    )
+                                                } else {
+                                                    resolve_brush_pressure_damped(
+                                                        0.5,
+                                                        screen_dist,
+                                                        dt,
+                                                        active.smooth_pressure,
+                                                        false,
+                                                    )
+                                                };
                                                 active.smooth_pressure = next_p;
                                                 next_p
-                                            } else if use_pressure && is_pen {
-                                                active.smooth_pressure
                                             } else {
                                                 0.5
                                             };
@@ -6325,10 +6569,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     });
                 }
-                DragAction::Erase { pushed_history } => {
+                DragAction::Erase { pushed_history, .. } => {
                     let emode = eraser_mode.try_get_untracked().unwrap_or_default();
                     let eradius = eraser_radius.try_get_untracked().unwrap_or(14.0);
-                    let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
+                    let samples = erase_samples.unwrap_or_else(|| extract_coalesced_samples(&ev, rect_left, rect_top));
                     let t_now = now_ms() as f64;
                     let cam_opt = notebook
                         .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.clone()))
@@ -6442,7 +6686,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         if !pushed_history {
                             push();
                             if let DragAction::Erase {
-                                pushed_history: ref mut ph,
+                                pushed_history: ref mut ph, ..
                             } = *drag_rc.borrow_mut()
                             {
                                 *ph = true;
@@ -6474,15 +6718,80 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         });
                         scene_cache_sig.set_value(None);
-                    }
-                    // Render eraser trail + cursor on lightweight overlay at native refresh rate;
-                    // only rebuild the main scene when elements were actually erased.
-                    draw_eraser_now();
-                    if any_changed {
-                        redraw();
+                        eraser_rc.borrow_mut().clear();
+                        *hover_rc.borrow_mut() = None;
+                        paint_erasure();
+                    } else {
+                        draw_eraser_now();
                     }
                 }
                 DragAction::None => {}
+            }
+        }
+    };
+
+    type EraseBatch = (web_sys::PointerEvent, String, u32, Vec<PointerSample>);
+    let erase_pending = Rc::new(RefCell::new(None::<EraseBatch>));
+    let frame_pending = Rc::new(std::cell::Cell::new(false));
+    let handle_pointer_move = Rc::new(handle_pointer_move);
+    let flush_erase = {
+        let drag = drag_state.clone();
+        let stroke_id = eraser_stroke_id.clone();
+        let handler = handle_pointer_move.clone();
+        let unmounted = Arc::clone(&is_unmounted);
+        move |(ev, page, sid, samples): EraseBatch| {
+            let owns_erase = matches!(&*drag.borrow(), DragAction::Erase { pointer_id, .. } if *pointer_id == ev.pointer_id());
+            if owns_erase && *stroke_id.borrow() == sid
+                && !unmounted.load(std::sync::atomic::Ordering::Relaxed)
+                && active_tool.try_get_untracked() == Some(WhiteboardTool::Eraser)
+                && notebook.try_with_untracked(|nb| nb.active_page().is_some_and(|p| p.id == page)) == Some(true)
+            {
+                handler(ev, Some(samples));
+            }
+        }
+    };
+    let on_pointer_move = {
+        let drag = drag_state.clone();
+        let rect = cached_canvas_rect.clone();
+        let stroke_id = eraser_stroke_id.clone();
+        let pending = erase_pending.clone();
+        let flush = flush_erase.clone();
+        move |ev: web_sys::PointerEvent| {
+            let erase_pointer = match &*drag.borrow() {
+                DragAction::Erase { pointer_id, .. } => Some(*pointer_id),
+                _ => None,
+            };
+            let Some(pointer_id) = erase_pointer else {
+                handle_pointer_move(ev, None);
+                return;
+            };
+            if pointer_id != ev.pointer_id() { return; }
+            let Some(canvas) = canvas_ref.get_untracked() else { return };
+            let Some((left, top, _, _)) = measure_canvas_rect(&canvas, &rect) else { return };
+            let Some(page) = notebook.try_with_untracked(|nb| nb.active_page().map(|p| p.id.clone())).flatten() else { return };
+            let sid = *stroke_id.borrow();
+            let batch = pending.borrow_mut().take();
+            let mut samples = match batch {
+                Some((last, previous, generation, samples))
+                    if last.pointer_id() == ev.pointer_id() && previous == page && generation == sid => samples,
+                _ => Vec::new(),
+            };
+            samples.extend(extract_coalesced_samples(&ev, left, top));
+            *pending.borrow_mut() = Some((ev, page, sid, samples));
+            if frame_pending.replace(true) { return; }
+            let run = {
+                let frame = frame_pending.clone();
+                let pending = pending.clone();
+                let flush = flush.clone();
+                move || {
+                    frame.set(false);
+                    let batch = pending.borrow_mut().take();
+                    if let Some(batch) = batch { flush(batch); }
+                }
+            };
+            let cb = wasm_bindgen::closure::Closure::once_into_js(run.clone());
+            if !web_sys::window().is_some_and(|win| win.request_animation_frame(cb.unchecked_ref()).is_ok()) {
+                run();
             }
         }
     };
@@ -6498,11 +6807,21 @@ pub fn WhiteboardView() -> impl IntoView {
         let push = push_history;
         let redraw = schedule_redraw.clone();
         let hover_rc = hover_cursor.clone();
+        let pending_cam_up = pending_camera.clone();
         let draw_hover_up = draw_hover_cursor_now.clone();
         let rect_up = cached_canvas_rect.clone();
+        let eraser_up = eraser_trail.clone();
+        let paint_commit = redraw_now.clone();
+        let pending_paint = raf_pending.clone();
         let undo_on_two_finger = do_undo.clone();
         move |ev: web_sys::PointerEvent, is_cancel: bool| {
             let ev_pid = ev.pointer_id();
+            if matches!(&*drag_rc.borrow(), DragAction::Erase { pointer_id, .. } if *pointer_id != ev_pid) {
+                tracker_rc.borrow_mut().pointers.remove(&ev_pid);
+                return;
+            }
+            let ev_is_stylus = is_stylus_pointer(&ev);
+            let ev_is_touch = ev.pointer_type() == "touch" && !ev_is_stylus;
             // Ignore stray palm/other-pointer lift or cancel while a different pointer is actively drawing
             if active_fh_rc
                 .borrow()
@@ -6514,28 +6833,31 @@ pub fn WhiteboardView() -> impl IntoView {
                 tr.two_finger_tap_active = false;
                 return;
             }
+            cancel_cursor_idle_hide();
+            let ts_up_now = now_ms();
+            let up_screen_pos = canvas_ref.get_untracked().and_then(|c| {
+                measure_canvas_rect(&c, &rect_up).map(|(rl, rt, _, _)| {
+                    let (cx, cy) = pointer_client_xy(&ev);
+                    (cx - rl, cy - rt)
+                })
+            });
             let trigger_two_finger_undo = {
                 let mut tr = tracker_rc.borrow_mut();
-                let ts_up = now_ms();
-                if ev.pointer_type() == "pen" {
+                let ts_up = ts_up_now;
+                if ev_is_stylus {
                     tr.last_pen_ms = ts_up;
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = true;
                 }
                 if tr.two_finger_tap_active {
-                    let is_palm_up = ev.pointer_type() == "touch"
-                        && (ev.width() > 42 || ev.height() > 42 || (ev.width() * ev.height()) > 1600);
-                    let up_pos = canvas_ref.get_untracked().map(|c| {
-                        let r = c.get_bounding_client_rect();
-                        (ev.client_x() as f64 - r.left(), ev.client_y() as f64 - r.top())
-                    });
+                    let is_palm_up = is_palm_touch_event(&ev);
                     let moved_up = is_palm_up
                         || tr
                             .two_finger_start_pts
                             .iter()
                             .find(|&&(pid, _, _)| pid == ev_pid)
                             .map(|&(_, sx0, sy0)| {
-                                let cur = up_pos.or_else(|| {
+                                let cur = up_screen_pos.or_else(|| {
                                     tr.pointers.get(&ev_pid).map(|&(cx, cy, _)| (cx, cy))
                                 });
                                 cur.is_some_and(|(cx, cy)| (cx - sx0).hypot(cy - sy0) > 28.0)
@@ -6549,18 +6871,18 @@ pub fn WhiteboardView() -> impl IntoView {
                 tr.pointers.remove(&ev_pid);
                 let has_pen_remaining = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 let remaining_touch = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                let recent_pen = has_pen_remaining || ts_up.saturating_sub(tr.last_pen_ms) < 500;
+                let recent_pen = has_pen_remaining || ts_up.saturating_sub(tr.last_pen_ms) < 900;
                 if is_cancel || recent_pen {
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
                     tr.first_finger_up_ms = 0;
                     false
-                } else if ev.pointer_type() == "touch" && remaining_touch == 1 {
+                } else if ev_is_touch && remaining_touch == 1 {
                     if tr.two_finger_tap_active && tr.first_finger_up_ms == 0 {
                         tr.first_finger_up_ms = ts_up;
                     }
                     false
-                } else if ev.pointer_type() == "touch" && remaining_touch == 0 {
+                } else if ev_is_touch && remaining_touch == 0 {
                     let lifted_together = tr.first_finger_up_ms > 0
                         && ts_up.saturating_sub(tr.first_finger_up_ms) <= 260;
                     let was_tap = tr.two_finger_tap_active
@@ -6602,20 +6924,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         let mut el = active.element;
                         let mut was_converted = active.hold_converted;
                         if !was_converted {
-                            if let ElementKind::Freehand {
-                                ref mut points,
-                                ref mut pressures,
-                            } = el.kind
-                            {
-                                if let Some(last) = points.last().copied() {
-                                    if (active.ema_x - last[0]).hypot(active.ema_y - last[1])
-                                        >= 0.9
-                                    {
-                                        points.push([active.ema_x, active.ema_y]);
-                                        pressures.push(active.smooth_pressure);
-                                    }
-                                }
-                            }
                             if convert_shape {
                                 if let ElementKind::Freehand { ref points, .. } = el.kind {
                                     if let Some((new_kind, nx, ny, nw, nh)) =
@@ -6631,9 +6939,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             }
                         }
+                        let live_key = renderer::freehand_element_cache_key(&el);
                         normalize_element_bounds(&mut el);
                         let ts = now_ms();
                         el.updated_at = ts;
+                        renderer::retain_live_freehand_path(live_key, &el);
 
                         // OneNote-style "Scribble to erase" with 2-step HistoryStack commit:
                         // State 0 (already pushed above) = original drawings without scribble
@@ -6690,24 +7000,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                 sel.retain(|id| !scribble_targets.contains(id));
                             });
                             scene_cache_sig.set_value(None);
-                            if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&ov);
-                            }
-                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&cc);
-                            }
+                            eraser_up.borrow_mut().clear();
                             *hover_rc.borrow_mut() = None;
+                            paint_commit();
                             let _ = notebook.try_with_untracked(|nb| persist(nb));
-                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         } else if !was_converted {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
                             // the main canvas and the valid scene_cache bitmap BEFORE clearing
                             // the overlay so pointerup never flickers or triggers a full redraw.
-                            let dpr = canvas_ref
-                                .get_untracked()
-                                .and_then(|c| measure_canvas_rect(&c, &rect_up))
-                                .map(|(_, _, cw, ch)| canvas_dpr_for_size(cw, ch))
-                                .unwrap_or_else(|| canvas_dpr_for_size(1280.0, 800.0));
+                            let surface = canvas_ref.get_untracked().and_then(|canvas| {
+                                let (_, _, w, h) = measure_canvas_rect(&canvas, &rect_up)?;
+                                let dpr = canvas_dpr_for_size(w, h);
+                                (!*pending_paint.borrow()
+                                    && canvas.width() == (w * dpr).round().max(1.0) as u32
+                                    && canvas.height() == (h * dpr).round().max(1.0) as u32)
+                                    .then_some((canvas, dpr))
+                            });
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
                             let mut did_update = false;
                             notebook.update_untracked(|nb| {
@@ -6716,9 +7024,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                     if el.z_index <= top_z {
                                         el.z_index = top_z + 1;
                                     }
-                                    if let Some(main_canvas) = canvas_ref.get_untracked() {
+                                    if let Some((main_canvas, dpr)) = surface.as_ref() {
+                                        let dpr = *dpr;
                                         render_single_element_overlay(
-                                            &main_canvas,
+                                            main_canvas,
                                             p,
                                             &el,
                                             dpr,
@@ -6755,6 +7064,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                     did_update = true;
                                 }
                             });
+                            if did_update && surface.is_none() {
+                                scene_cache_sig.set_value(None);
+                                *hover_rc.borrow_mut() = None;
+                                paint_commit();
+                            }
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
@@ -6794,12 +7108,24 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = selected_ids.try_set(HashSet::new());
                         }
                     }
+                    if let Some((ux, uy)) = up_screen_pos {
+                        last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
+                    }
                 }
                 DragAction::Pan {
                     is_right_button,
                     moved,
                     ..
                 } => {
+                    if let Some((cx, cy, cz)) = pending_cam_up.borrow_mut().take() {
+                        notebook.update_untracked(|nb| {
+                            if let Some(p) = nb.active_page_mut() {
+                                p.camera.x = cx;
+                                p.camera.y = cy;
+                                p.camera.zoom = cz;
+                            }
+                        });
+                    }
                     let _ = is_panning_ui.try_set(false);
                     pan_cache_origin.set_value(None);
                     scene_cache_sig.set_value(None);
@@ -6814,12 +7140,32 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Pinch { .. } => {
+                    if let Some((cx, cy, cz)) = pending_cam_up.borrow_mut().take() {
+                        notebook.update_untracked(|nb| {
+                            if let Some(p) = nb.active_page_mut() {
+                                p.camera.x = cx;
+                                p.camera.y = cy;
+                                p.camera.zoom = cz;
+                            }
+                        });
+                        let pct = (cz * 100.0).round() as i32;
+                        if live_zoom_pct.try_get_untracked() != Some(pct) {
+                            let _ = live_zoom_pct.try_set(pct);
+                        }
+                    }
                     pan_cache_origin.set_value(None);
                     scene_cache_sig.set_value(None);
                     let _ = notebook.try_update(|_| {});
                     redraw();
                 }
                 DragAction::Create { element_id, .. } => {
+                    *hover_rc.borrow_mut() = None;
+                    if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                        clear_overlay_canvas(&cc);
+                    }
+                    if let Some((ux, uy)) = up_screen_pos {
+                        last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
+                    }
                     let _ = last_written_element_id.try_set(Some(element_id.clone()));
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
                     let convert_shape = curr_tool == WhiteboardTool::Pencil
@@ -7033,10 +7379,17 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = notebook.try_with_untracked(|nb| persist(nb));
                     }
                 }
-                DragAction::Erase { pushed_history } => {
+                DragAction::Erase { pushed_history, .. } => {
+                    eraser_up.borrow_mut().clear();
+                    if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                        clear_overlay_canvas(&ov);
+                    }
                     *hover_rc.borrow_mut() = None;
                     if let Some(cc) = cursor_canvas_ref.get_untracked() {
                         clear_overlay_canvas(&cc);
+                    }
+                    if let Some((ux, uy)) = up_screen_pos {
+                        last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
                     }
                     if pushed_history {
                         let mut did_update = false;
@@ -7069,17 +7422,39 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some(cc) = cursor_canvas_ref.get_untracked() {
                         clear_overlay_canvas(&cc);
                     }
+                    if let Some((ux, uy)) = up_screen_pos {
+                        last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
+                    }
                     redraw();
                 }
                 _ => {}
             }
         }
     };
+    let take_erase_batch = move |pid: i32| {
+        let owns_batch = erase_pending.borrow().as_ref().is_some_and(|(last, _, _, _)| last.pointer_id() == pid);
+        if owns_batch { erase_pending.borrow_mut().take() } else { None }
+    };
     let on_pointer_up = {
         let f = finish_pointer.clone();
-        move |ev: web_sys::PointerEvent| f(ev, false)
+        let take = take_erase_batch.clone();
+        move |ev: web_sys::PointerEvent| {
+            if let Some(batch) = take(ev.pointer_id()) { flush_erase(batch); }
+            f(ev, false);
+        }
     };
-    let on_pointer_cancel = move |ev: web_sys::PointerEvent| finish_pointer(ev, true);
+    let on_pointer_cancel = move |ev: web_sys::PointerEvent| {
+        take_erase_batch(ev.pointer_id());
+        finish_pointer(ev, true);
+    };
+    let on_lost_pointer_capture = {
+        let cancel = on_pointer_cancel.clone();
+        let drag = drag_state.clone();
+        move |ev: web_sys::PointerEvent| {
+            let owns_erase = matches!(&*drag.borrow(), DragAction::Erase { pointer_id, .. } if *pointer_id == ev.pointer_id());
+            if owns_erase { cancel(ev); }
+        }
+    };
 
     // Double-click to edit existing text element (or create text on blank canvas)
     let on_dblclick = move |ev: web_sys::MouseEvent| {
@@ -7207,10 +7582,11 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
-    // Smooth cursor-centered wheel zoom & trackpad two-finger pan
+    // Smooth cursor-centered wheel zoom & trackpad two-finger pan (rAF camera-state coalesced)
     let on_wheel = {
         let redraw = schedule_redraw.clone();
         let rect_rc = cached_canvas_rect.clone();
+        let pending_cam_w = pending_camera.clone();
         let unmounted_w = Arc::clone(&is_unmounted);
         let wheel_sync_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
             wheel_sync_timer.set_value(None);
@@ -7232,42 +7608,48 @@ pub fn WhiteboardView() -> impl IntoView {
             let dx = ev.delta_x();
             let dy = ev.delta_y();
 
-            let mut live_z_opt = None;
-            notebook.update_untracked(|nb| {
-                if let Some(page) = nb.active_page_mut() {
-                    let is_nb = page.is_notebook_mode();
-                    let zoom_gesture = if is_nb {
-                        ev.ctrl_key() || ev.meta_key()
-                    } else {
-                        ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01
-                    };
-                    if zoom_gesture {
-                        let step = (-dy * 0.0022).clamp(-0.22, 0.22);
-                        let factor = step.exp();
-                        let old_z = page.camera.zoom;
-                        let new_z = (old_z * factor).clamp(0.1, 6.0);
-                        let ratio = new_z / old_z;
-                        page.camera.x = sx - (sx - page.camera.x) * ratio;
-                        page.camera.y = sy - (sy - page.camera.y) * ratio;
-                        page.camera.zoom = new_z;
-                        live_z_opt = Some(new_z);
-                    } else {
-                        page.camera.x -= dx;
-                        page.camera.y -= dy;
-                        if is_nb {
-                            let total_h = page.notebook_total_height() * page.camera.zoom;
-                            let min_y = -(total_h - vh * 0.35).max(0.0);
-                            page.camera.y = page.camera.y.clamp(min_y, 64.0);
-                        }
+            let page_info = notebook
+                .try_with_untracked(|nb| {
+                    nb.active_page().map(|p| {
+                        (
+                            p.camera.x,
+                            p.camera.y,
+                            p.camera.zoom,
+                            p.is_notebook_mode(),
+                            p.notebook_total_height(),
+                        )
+                    })
+                })
+                .flatten();
+            if let Some((base_x, base_y, base_z, is_nb, nb_total_h)) = page_info {
+                let (mut cx, mut cy, mut cz) = pending_cam_w
+                    .borrow()
+                    .unwrap_or((base_x, base_y, base_z));
+                let zoom_gesture = if is_nb {
+                    ev.ctrl_key() || ev.meta_key()
+                } else {
+                    ev.ctrl_key() || ev.meta_key() || dx.abs() < 0.01
+                };
+                if zoom_gesture {
+                    let step = (-dy * 0.0022).clamp(-0.22, 0.22);
+                    let factor = step.exp();
+                    let new_z = (cz * factor).clamp(0.1, 6.0);
+                    let ratio = new_z / cz;
+                    cx = sx - (sx - cx) * ratio;
+                    cy = sy - (sy - cy) * ratio;
+                    cz = new_z;
+                } else {
+                    cx -= dx;
+                    cy -= dy;
+                    if is_nb {
+                        let total_h = nb_total_h * cz;
+                        let min_y = -(total_h - vh * 0.35).max(0.0);
+                        cy = cy.clamp(min_y, 64.0);
                     }
                 }
-            });
-            if let Some(new_z) = live_z_opt {
-                let pct = (new_z * 100.0).round() as i32;
-                if live_zoom_pct.try_get_untracked() != Some(pct) {
-                    let _ = live_zoom_pct.try_set(pct);
-                }
+                *pending_cam_w.borrow_mut() = Some((cx, cy, cz));
             }
+            pan_cache_origin.set_value(None);
             scene_cache_sig.set_value(None);
             redraw();
             if let Some(win) = web_sys::window() {
@@ -7787,11 +8169,16 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:pointermove=on_pointer_move
                     on:pointerup=on_pointer_up
                     on:pointercancel=on_pointer_cancel
+                    on:lostpointercapture=on_lost_pointer_capture
                     on:pointerleave={
                         let hover_rc = hover_cursor.clone();
                         let draw_hover_now = draw_hover_cursor_now.clone();
                         move |_: web_sys::PointerEvent| {
+                            cancel_cursor_idle_hide();
                             *hover_rc.borrow_mut() = None;
+                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                                clear_overlay_canvas(&cc);
+                            }
                             draw_hover_now();
                         }
                     }
