@@ -4861,16 +4861,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let _ = canvas.set_pointer_capture(ev.pointer_id());
-            let rect = canvas.get_bounding_client_rect();
-            let rw = rect.width();
-            let rh = rect.height();
-            if rw.is_finite() && rh.is_finite() && rw >= 2.0 && rh >= 2.0 {
-                *rect_rc.borrow_mut() = Some((rect.left(), rect.top(), rw, rh));
-            }
+            let Some((rect_left, rect_top, _, _)) = measure_canvas_rect(&canvas, &rect_rc) else {
+                return;
+            };
             cancel_cursor_idle_hide();
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
-            let sx = ev_cx - rect.left();
-            let sy = ev_cy - rect.top();
+            let sx = ev_cx - rect_left;
+            let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
             let is_stylus = is_stylus_pointer(&ev);
             let eff_ptype: String = if is_stylus {
@@ -5040,6 +5037,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let mut el = active.element;
                             normalize_element_bounds(&mut el);
                             el.updated_at = ts;
+                            renderer::preseed_freehand_outline_cache(&el);
                             let dpr = canvas_ref
                                 .get_untracked()
                                 .and_then(|c| measure_canvas_rect(&c, &rect_rc))
@@ -5052,7 +5050,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                         render_single_element_overlay(
                                             &main_canvas, p, &el, dpr, None, dark,
                                         );
-                                        if scene_cache_sig.get_value().is_some() {
+                                        let cur_sig = (
+                                            p.id.clone(),
+                                            (p.camera.x * 100.0).round() as i64,
+                                            (p.camera.y * 100.0).round() as i64,
+                                            (p.camera.zoom * 1000.0).round() as i64,
+                                            main_canvas.width(),
+                                            main_canvas.height(),
+                                            dark,
+                                        );
+                                        if scene_cache_sig.get_value().as_ref() == Some(&cur_sig) {
                                             pan_cache_canvas.with_value(|cache_opt| {
                                                 if let Some(cache) = cache_opt.as_ref() {
                                                     render_single_element_overlay(
@@ -5060,6 +5067,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     );
                                                 }
                                             });
+                                        } else {
+                                            scene_cache_sig.set_value(None);
                                         }
                                     }
                                     p.elements.push(el);
@@ -7330,11 +7339,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             }
                         }
-                        let live_key = renderer::freehand_element_cache_key(&el);
                         normalize_element_bounds(&mut el);
                         let ts = now_ms();
                         el.updated_at = ts;
-                        renderer::retain_live_freehand_path(live_key, &el);
+                        if !was_converted {
+                            renderer::preseed_freehand_outline_cache(&el);
+                        }
 
                         // OneNote-style "Scribble to erase" with 2-step HistoryStack commit:
                         // State 0 (already pushed above) = original drawings without scribble

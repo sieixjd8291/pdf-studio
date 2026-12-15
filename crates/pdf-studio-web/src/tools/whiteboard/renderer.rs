@@ -110,31 +110,86 @@ struct FreehandCacheEntry {
     origin_offset: (f64, f64),
 }
 
-pub fn freehand_element_cache_key(el: &WhiteboardElement) -> Option<u64> {
-    let ElementKind::Freehand { points, pressures } = &el.kind else { return None };
-    (points.len() > 1).then(|| {
-        freehand_cache_hash(
-            &el.id, el.updated_at, points, pressures,
-            (el.style.stroke_width.max(1.0) * 100.0).round() as u32,
-            matches!(el.style.stroke_style, StrokeStyle::Solid) && el.style.simulate_pressure,
-        )
-    })
-}
-
-pub fn retain_live_freehand_path(live_key: Option<u64>, el: &WhiteboardElement) {
-    let Some(old_key) = live_key else { return };
-    if !LIVE_FREEHAND_KEY.with(|slot| slot.get() == Some(old_key)) {
+/// Pre-seeds `FREEHAND_OUTLINE_CACHE` with the finalized (`is_complete = true`) outline
+/// and `Path2D` for a committed freehand element so immediate stamping onto the main canvas
+/// and `pan_cache_canvas` (plus subsequent redraws) hit the cache with zero recomputation.
+pub fn preseed_freehand_outline_cache(el: &WhiteboardElement) {
+    let ElementKind::Freehand { points, pressures } = &el.kind else {
+        return;
+    };
+    let n = points.len();
+    if n <= 1 {
         return;
     }
-    LIVE_FREEHAND_KEY.with(|slot| slot.set(None));
-    let Some(key) = freehand_element_cache_key(el) else { return };
+    let base_w = el.style.stroke_width.max(1.0);
+    let is_solid = matches!(el.style.stroke_style, StrokeStyle::Solid);
+    let enable_thinning = el.style.simulate_pressure;
+    let base_w_x100 = (base_w * 100.0).round() as u32;
+    let cache_flag = is_solid && enable_thinning;
+    let key = freehand_cache_hash(
+        &el.id,
+        el.updated_at,
+        points,
+        pressures,
+        base_w_x100,
+        cache_flag,
+    );
+    let already_cached = FREEHAND_OUTLINE_CACHE.with(|cache| {
+        cache.borrow().get(&key).is_some_and(|entry| {
+            entry.id == el.id
+                && entry.updated_at == el.updated_at
+                && entry.point_len == n
+                && entry.base_w_x100 == base_w_x100
+                && entry.simulate_pressure == cache_flag
+        })
+    });
+    if already_cached {
+        return;
+    }
+
+    let (dx, dy) = points.iter().fold((f64::INFINITY, f64::INFINITY), |(x, y), p| {
+        (x.min(p[0]), y.min(p[1]))
+    });
+    let normalized;
+    let norm_points = if dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
+        normalized = points.iter().map(|p| [p[0] - dx, p[1] - dy]).collect::<Vec<_>>();
+        normalized.as_slice()
+    } else {
+        points.as_slice()
+    };
+    let offset = (
+        if dx.is_finite() { dx } else { 0.0 },
+        if dy.is_finite() { dy } else { 0.0 },
+    );
+
+    let outline = if !is_solid {
+        let smooth = smooth_freehand_points(norm_points, pressures);
+        let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
+        let path2d = build_centerline_path2d(&pts);
+        CachedFreehandOutline::Centerline { pts, path2d }
+    } else {
+        let pts = get_perfect_freehand_outline(norm_points, pressures, base_w, enable_thinning, true);
+        let path2d = build_polygon_path2d(&pts);
+        CachedFreehandOutline::Polygon { pts, path2d }
+    };
+
     FREEHAND_OUTLINE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if let Some(mut entry) = map.remove(&old_key) {
-            entry.updated_at = el.updated_at;
-            entry.origin_offset = (0.0, 0.0);
-            map.insert(key, entry);
+        if map.len() >= MAX_FREEHAND_CACHE {
+            map.clear();
         }
+        map.insert(
+            key,
+            FreehandCacheEntry {
+                id: el.id.clone(),
+                updated_at: el.updated_at,
+                point_len: n,
+                base_w_x100,
+                simulate_pressure: cache_flag,
+                origin_offset: offset,
+                outline,
+            },
+        );
     });
 }
 
@@ -1425,7 +1480,6 @@ fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingC
 
 thread_local! {
     static CURSOR_DAMAGE: RefCell<Option<(f64, f64, f64)>> = const { RefCell::new(None) };
-    static LIVE_FREEHAND_KEY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static OVERLAY_DIRTY_RECT: RefCell<Option<(f64, f64, f64, f64)>> = const { RefCell::new(None) };
 }
 
@@ -3916,7 +3970,7 @@ fn draw_live_freehand(
     }
 
     if matches!(el.style.stroke_style, StrokeStyle::Solid) {
-        let enable_thinning = el.style.simulate_pressure && el.style.opacity >= 0.99;
+        let enable_thinning = el.style.simulate_pressure;
         let outline = get_perfect_freehand_outline(points, pressures, base_w, enable_thinning, false);
         if outline.len() >= 3 {
             draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
