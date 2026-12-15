@@ -1652,9 +1652,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     flush_now(local_dirty_rev.get_value(), false);
                 });
                 let debounce_ms = if auth.user.try_get_untracked().flatten().is_some() {
-                    1500
+                    450
                 } else {
-                    1200
+                    900
                 };
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
@@ -1724,7 +1724,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if !show_syncing
                     && (local_dirty.get_value()
                         || persist_timer.get_value().is_some()
-                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 1200)
+                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 350)
                 {
                     return;
                 }
@@ -1915,8 +1915,25 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
             pull_on_auth(true);
             let pull_rt = pull_on_auth.clone();
+            let pull_flag_rt = pull_in_flight.clone();
             connect_whiteboard_realtime(u.uid, move || {
-                pull_rt(false);
+                if pull_flag_rt.get() {
+                    // Coalesce concurrent realtime notifications so a second remote stroke
+                    // arriving mid-pull is never dropped until the fallback poll timer.
+                    if let Some(win) = web_sys::window() {
+                        let pull_retry = pull_rt.clone();
+                        let cb = Closure::once(move || {
+                            pull_retry(false);
+                        });
+                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            cb.as_ref().unchecked_ref(),
+                            280,
+                        );
+                        cb.forget();
+                    }
+                } else {
+                    pull_rt(false);
+                }
             });
         });
         on_cleanup(disconnect_whiteboard_realtime);
@@ -1965,7 +1982,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let interval_id = win
                 .set_interval_with_callback_and_timeout_and_arguments_0(
                     interval_cb.as_ref().unchecked_ref(),
-                    4_000,
+                    2_000,
                 )
                 .ok();
 

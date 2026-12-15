@@ -1301,15 +1301,18 @@ pub async fn upload_wb_asset_bytes(
         record_uploaded_wb_asset(uid, asset_id);
         return Ok(());
     }
-    let clean_mime = mime.trim();
-    let content_type = if clean_mime.is_empty() {
+    let clean_mime = mime.split(';').next().unwrap_or("").trim();
+    let initial_ct = if clean_mime.is_empty() {
         "application/octet-stream"
+    } else if clean_mime.eq_ignore_ascii_case("image/jpg") {
+        "image/jpeg"
     } else {
         clean_mime
     };
     let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+    let mut content_type = initial_ct;
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let u8_arr = js_sys::Uint8Array::from(bytes);
         let opts = web_sys::RequestInit::new();
         opts.set_method("POST");
@@ -1331,6 +1334,13 @@ pub async fn upload_wb_asset_bytes(
         if resp.ok() {
             record_uploaded_wb_asset(uid, asset_id);
             return Ok(());
+        }
+        if attempt < 2
+            && (status == 400 || status == 415)
+            && content_type != "application/octet-stream"
+        {
+            content_type = "application/octet-stream";
+            continue;
         }
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
@@ -1373,16 +1383,23 @@ pub async fn download_wb_asset_bytes(
     let Some(win) = web_sys::window() else {
         return Err("Window unavailable".into());
     };
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
+    let base_asset_url =
+        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/wb_assets/{asset_id}");
 
-    for attempt in 0..2 {
+    for attempt in 0..4 {
+        let url = if attempt == 0 {
+            base_asset_url.clone()
+        } else {
+            format!("{base_asset_url}?r={attempt}&t={}", now_ms())
+        };
         let opts = web_sys::RequestInit::new();
         opts.set_method("GET");
         opts.set_mode(web_sys::RequestMode::Cors);
+        let cache_mode = if attempt == 0 { "default" } else { "no-store" };
         let _ = js_sys::Reflect::set(
             opts.as_ref(),
             &wasm_bindgen::JsValue::from_str("cache"),
-            &wasm_bindgen::JsValue::from_str("force-cache"),
+            &wasm_bindgen::JsValue::from_str(cache_mode),
         );
         let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
         let _ = headers.set("apikey", &anon_key);
@@ -1394,9 +1411,6 @@ pub async fn download_wb_asset_bytes(
             .await
             .map_err(|e| format!("Media fetch timed out or failed: {e}"))?;
         let status = resp.status();
-        if status == 404 {
-            return Err("Synced media asset not found in cloud storage.".into());
-        }
         if resp.ok() {
             let header_ct = resp.headers().get("content-type").ok().flatten();
             let buf_promise = resp
@@ -1414,15 +1428,31 @@ pub async fn download_wb_asset_bytes(
             record_uploaded_wb_asset(uid, asset_id);
             return Ok((mime, bytes));
         }
+        // Supabase Storage returns HTTP 400 for missing objects (e.g. another device is still
+        // finishing the binary upload) and 401/403 for expired JWTs.
         if attempt == 0
             && (status == 401 || status == 403 || status == 400)
             && get_refresh_token().is_some()
         {
-            let refreshed = matches!(refresh_supabase_session().await, Ok(Some(_)));
-            let token_changed = get_access_token().as_deref() != Some(bearer.as_str());
-            if refreshed || token_changed {
-                continue;
-            }
+            let _ = refresh_supabase_session().await;
+        }
+        if attempt < 3 && (status == 400 || status == 404 || status == 401 || status == 403) {
+            let delay_ms = match attempt {
+                0 => 700,
+                1 => 1_500,
+                _ => 2_500,
+            };
+            let promise = js_sys::Promise::new(&mut |resolve, _| {
+                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    &resolve,
+                    delay_ms,
+                );
+            });
+            let _ = JsFuture::from(promise).await;
+            continue;
+        }
+        if status == 404 || status == 400 {
+            return Err("Synced media still uploading on source device — tap to retry.".into());
         }
         return Err(format!("Media fetch failed (HTTP {status})."));
     }
@@ -1794,15 +1824,9 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 cb(Err("Offline — saved locally.".into()));
                 break;
             }
-            // Start binary media/PDF/file asset sync concurrently so lightweight notebook JSON
-            // syncs immediately without blocking behind multi-MB uploads.
-            {
-                let uid_assets = uid.clone();
-                let nb_assets = payload.notebook.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = sync_wb_assets_for_notebook(&uid_assets, &nb_assets).await;
-                });
-            }
+            // Upload binary media/PDF/file assets BEFORE publishing the notebook JSON so other
+            // devices never receive an asset ID before its blob exists in cloud storage (HTTP 400).
+            let _ = sync_wb_assets_for_notebook(&uid, &payload.notebook).await;
             let known_etag = LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(&uid).cloned());
             let (mut to_upload, merged_remote) = match load_cloud_notebook_conditional(
                 &uid,
@@ -1962,6 +1986,11 @@ pub fn connect_whiteboard_realtime<F>(uid: String, on_remote_update: F)
 where
     F: Fn() + 'static,
 {
+    let cb: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(on_remote_update);
+    connect_whiteboard_realtime_inner(uid, cb);
+}
+
+fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<dyn Fn()>) {
     disconnect_whiteboard_realtime();
     let (base_url, anon_key) = resolve_supabase_config();
     if !is_supabase_configured(&base_url, &anon_key) || !is_online() {
@@ -2018,10 +2047,11 @@ where
     );
     onopen.forget();
 
+    let cb_msg = on_remote_update.clone();
     let onmsg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
         if let Some(txt) = ev.data().as_string() {
             if txt.contains("\"notebook_updated\"") && txt.contains("\"broadcast\"") {
-                on_remote_update();
+                cb_msg();
             }
         }
     });
@@ -2031,6 +2061,47 @@ where
         onmsg.as_ref().unchecked_ref(),
     );
     onmsg.forget();
+
+    // Auto-reconnect on unexpected socket drop (e.g. tablet sleep, network switch)
+    let uid_rc = uid.clone();
+    let ws_close = ws.clone();
+    let cb_rc = on_remote_update.clone();
+    let onclose = Closure::<dyn FnMut()>::new(move || {
+        let still_active = WHITEBOARD_RT_STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|(active_uid, active_ws, _)| {
+                    active_uid == &uid_rc && js_sys::Object::is(active_ws, &ws_close)
+                })
+        });
+        if still_active {
+            let uid_next = uid_rc.clone();
+            let cb_next = cb_rc.clone();
+            if let Some(w) = web_sys::window() {
+                let retry_cb = Closure::once(move || {
+                    let still_same = WHITEBOARD_RT_STATE.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|(active_uid, _, _)| active_uid == &uid_next)
+                    });
+                    if still_same && is_online() {
+                        connect_whiteboard_realtime_inner(uid_next, cb_next);
+                    }
+                });
+                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    retry_cb.as_ref().unchecked_ref(),
+                    2_000,
+                );
+                retry_cb.forget();
+            }
+        }
+    });
+    let _ = js_sys::Reflect::set(
+        &ws,
+        &wasm_bindgen::JsValue::from_str("onclose"),
+        onclose.as_ref().unchecked_ref(),
+    );
+    onclose.forget();
 
     let ws_hb = ws.clone();
     let hb_cb = Closure::<dyn FnMut()>::new(move || {
