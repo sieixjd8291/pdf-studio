@@ -160,3 +160,107 @@ pub fn extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>,
     }
     assets.into_iter().map(|(id,(bytes,mime))| (id,bytes,mime)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::whiteboard::{ElementStyle, WhiteboardElement};
+
+    fn sample_element(id: &str, kind: ElementKind) -> WhiteboardElement {
+        WhiteboardElement {
+            id: id.into(),
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+            angle: 0.0,
+            seed: 42,
+            style: ElementStyle::default(),
+            kind,
+            group_ids: Vec::new(),
+            locked: false,
+            z_index: 1,
+            updated_at: 1000,
+        }
+    }
+
+    #[test]
+    fn wbpg_v2_round_trip_preserves_strokes_and_rejects_corrupt_frames() {
+        let mut page = WhiteboardPage::new("p1".into(), "Page 1".into(), 1000);
+        let pts = vec![[0.0, 0.0], [12.34, -4.56], [100.05, 88.91], [-23.44, 15.0]];
+        let prs = vec![0.1, 0.5, 0.85, 1.0];
+        page.elements.push(sample_element(
+            "e1",
+            ElementKind::Freehand { points: pts.clone(), pressures: prs.clone() },
+        ));
+        page.elements.push(sample_element(
+            "e2",
+            ElementKind::Image {
+                data_url: String::new(),
+                natural_width: 64,
+                natural_height: 64,
+                crop: None,
+                asset_id: Some(compute_content_hash(b"img")),
+            },
+        ));
+
+        let encoded = encode_page_chunk(&page);
+        assert!(encoded.starts_with(b"WBPG\x02"));
+        let gz = gzip(&encoded).expect("gzip");
+        let decoded = decode_page_chunk(&inflate(&gz).expect("inflate")).expect("decode");
+        assert_eq!(decoded.id, page.id);
+        assert_eq!(decoded.elements.len(), 2);
+        match &decoded.elements[0].kind {
+            ElementKind::Freehand { points, pressures } => {
+                assert_eq!(points.len(), pts.len());
+                assert_eq!(pressures.len(), prs.len());
+                for (a, b) in points.iter().zip(&pts) {
+                    assert!((a[0] - b[0]).abs() <= 0.051);
+                    assert!((a[1] - b[1]).abs() <= 0.051);
+                }
+                for (a, b) in pressures.iter().zip(&prs) {
+                    assert!((a - b).abs() <= 1.0 / 1024.0 + 1e-6);
+                }
+            }
+            _ => panic!("expected freehand"),
+        }
+        assert_eq!(decoded.elements[1], page.elements[1]);
+        assert!(decode_page_chunk(b"BAD!").is_err());
+        assert!(decode_page_chunk(&encoded[..encoded.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn extract_inline_assets_deduplicates_identical_media() {
+        let mut page = WhiteboardPage::new("p2".into(), "Page 2".into(), 2000);
+        let raw = b"identical-png-bytes";
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        );
+        let expected_hash = compute_content_hash(raw);
+        assert!(is_hash(&expected_hash));
+        for id in ["i1", "i2"] {
+            page.elements.push(sample_element(
+                id,
+                ElementKind::Image {
+                    data_url: data_url.clone(),
+                    natural_width: 10,
+                    natural_height: 10,
+                    crop: None,
+                    asset_id: None,
+                },
+            ));
+        }
+        let extracted = extract_inline_assets(&mut page);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, expected_hash);
+        assert_eq!(extracted[0].1, raw);
+        assert_eq!(extracted[0].2, "image/png");
+        for el in &page.elements {
+            if let ElementKind::Image { data_url, asset_id, .. } = &el.kind {
+                assert!(data_url.is_empty());
+                assert_eq!(asset_id.as_deref(), Some(expected_hash.as_str()));
+            }
+        }
+    }
+}
