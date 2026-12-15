@@ -5015,12 +5015,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 let mut style = default_style.try_get_untracked().unwrap_or_default();
                 let is_pen = ptype == "pen";
                 let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
-                style.simulate_pressure = use_pressure;
-                let init_p = if use_pressure {
-                    if is_pen {
-                        resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, true)
+                style.simulate_pressure = use_pressure || is_pen;
+                let init_p = if is_pen {
+                    let raw_p = ev.pressure() as f64;
+                    if raw_p.is_finite() && raw_p > 0.01 {
+                        resolve_brush_pressure_damped(raw_p, 0.0, 16.0, raw_p.clamp(0.05, 1.0), true)
                     } else {
-                        0.52
+                        0.5
                     }
                 } else {
                     0.5
@@ -5494,12 +5495,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                 return;
                             }
                             let is_pen = active.is_pen;
-                            let (min_screen_px, streamline_alpha) = if is_pen {
-                                (1.25_f64, 0.72_f64)
+                            // Preserve high-frequency coalesced coordinates for `perfect-freehand`
+                            // (`streamline: 0.45`, `smoothing: 0.5`, `thinning: 0.55`) without
+                            // double-smoothing or dropping fast stylus curve inflections.
+                            let min_screen_px = if is_pen {
+                                0.55_f64
                             } else if is_touch {
-                                (1.8_f64, 0.64_f64)
+                                1.1_f64
                             } else {
-                                (1.25_f64, 0.75_f64)
+                                0.75_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -5527,43 +5531,40 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     let rx = rw_x - origin_x;
                                     let ry = rw_y - origin_y;
-                                    active.ema_x += (rx - active.ema_x) * streamline_alpha;
-                                    active.ema_y += (ry - active.ema_y) * streamline_alpha;
+                                    active.ema_x = rx;
+                                    active.ema_y = ry;
                                     if let Some(last) = points.last().copied() {
-                                        let world_dist =
-                                            (active.ema_x - last[0]).hypot(active.ema_y - last[1]);
+                                        let world_dist = (rx - last[0]).hypot(ry - last[1]);
                                         let screen_dist = world_dist * cam.zoom.max(0.05);
-                                        let raw_screen_dist =
-                                            (rx - last[0]).hypot(ry - last[1]) * cam.zoom.max(0.05);
-                                        if screen_dist >= min_screen_px
-                                            && raw_screen_dist >= min_screen_px * 0.55
-                                        {
+                                        if screen_dist >= min_screen_px {
                                             let dt = if sample_ts.is_finite()
                                                 && sample_ts > active.last_sample_ms
                                             {
-                                                (sample_ts - active.last_sample_ms).clamp(4.0, 64.0)
+                                                (sample_ts - active.last_sample_ms).clamp(2.0, 64.0)
                                             } else {
-                                                12.0
+                                                8.0
                                             };
                                             if sample_ts.is_finite()
                                                 && sample_ts > active.last_sample_ms
                                             {
                                                 active.last_sample_ms = sample_ts;
                                             }
-                                            let p_val = if use_pressure {
+                                            let p_val = if is_pen && raw_p.is_finite() && raw_p > 0.01 {
                                                 let next_p = resolve_brush_pressure_damped(
                                                     raw_p,
                                                     world_dist,
                                                     dt,
                                                     active.smooth_pressure,
-                                                    is_pen,
+                                                    true,
                                                 );
                                                 active.smooth_pressure = next_p;
                                                 next_p
+                                            } else if use_pressure && is_pen {
+                                                active.smooth_pressure
                                             } else {
                                                 0.5
                                             };
-                                            points.push([active.ema_x, active.ema_y]);
+                                            points.push([rx, ry]);
                                             pressures.push(p_val);
                                             changed = true;
                                         }
@@ -9430,6 +9431,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }
                                         }
                                         aria-label="More tools"
+                                        aria-expanded=move || if show_more_tools.get() { "true" } else { "false" }
+                                        aria-haspopup="menu"
                                         on:pointerdown=move |ev: web_sys::PointerEvent| {
                                             ev.stop_propagation();
                                         }
@@ -9444,116 +9447,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                     </button>
                                     {move || active_tool_tip.get().map(|tip| view! {
                                         <div class="wb-tool-toast" role="status" aria-live="polite">{tip}</div>
-                                    })}
-                                    {move || show_more_tools.get().then(|| view! {
-                                        <div
-                                            class="wb-menu wb-more-menu"
-                                            role="menu"
-                                            aria-label="More tools"
-                                            on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
-                                            on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
-                                        >
-                                            <div class="wb-menu-section-label">"More tools"</div>
-                                            <button
-                                                type="button"
-                                                class=move || if active_tool.get() == WhiteboardTool::Image { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    let _ = show_more_tools.try_set(false);
-                                                    if let Some(inp) = image_input_ref.get_untracked() {
-                                                        inp.click();
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::ImagePlus size=14 />
-                                                <span>"Insert image"</span>
-                                                <span class="wb-menu-kbd">"9"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if active_tool.get() == WhiteboardTool::Frame { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    switch_tool(WhiteboardTool::Frame);
-                                                    let _ = show_more_tools.try_set(false);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Frame size=14 />
-                                                <span>"Frame tool"</span>
-                                                <span class="wb-menu-kbd">"F"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if active_tool.get() == WhiteboardTool::StickyNote { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    switch_tool(WhiteboardTool::StickyNote);
-                                                    let _ = show_more_tools.try_set(false);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::FileText size=14 />
-                                                <span>"Sticky note"</span>
-                                                <span class="wb-menu-kbd">"N"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if active_tool.get() == WhiteboardTool::Laser { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    switch_tool(WhiteboardTool::Laser);
-                                                    let _ = show_more_tools.try_set(false);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Sparkles size=14 />
-                                                <span>"Laser pointer"</span>
-                                                <span class="wb-menu-kbd">"K"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if active_tool.get() == WhiteboardTool::Lasso { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    switch_tool(WhiteboardTool::Lasso);
-                                                    let _ = show_more_tools.try_set(false);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Lasso size=14 />
-                                                <span>"Lasso selection"</span>
-                                                <span class="wb-menu-kbd">"S"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if active_tool.get() == WhiteboardTool::BucketFill { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    switch_tool(WhiteboardTool::BucketFill);
-                                                    let _ = show_more_tools.try_set(false);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::PaintBucket size=14 />
-                                                <span>"Bucket fill"</span>
-                                                <span class="wb-menu-kbd">"B"</span>
-                                            </button>
-                                            <div class="wb-menu-sep" />
-                                            <button
-                                                type="button"
-                                                class=move || if draw_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    let _ = draw_to_shape.try_update(|v| *v = !*v);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Shapes size=14 />
-                                                <span>"Draw-to-shape"</span>
-                                                <span class="wb-menu-kbd">{move || if draw_to_shape.get() { "On" } else { "Off" }}</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="wb-menu-item"
-                                                on:click=move |_| {
-                                                    let _ = show_more_tools.try_set(false);
-                                                    if let Some(inp) = file_input_ref.get_untracked() {
-                                                        inp.click();
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Upload size=14 />
-                                                <span>"Import file / PDF"</span>
-                                            </button>
-                                        </div>
                                     })}
                                 </div>
                             </div>
@@ -10661,11 +10554,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 }
                                             }).collect_view()}
                                         </div>
-                                        <div style="display:flex;align-items:center;gap:6px;margin-top:6px;">
+                                        <div class="wb-width-slider-row">
                                             <input
                                                 type="range"
                                                 class="wb-range"
-                                                style="flex:1;min-width:0;"
                                                 min="1"
                                                 max="32"
                                                 step="0.5"
@@ -10693,11 +10585,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                             />
                                             <input
                                                 type="number"
+                                                class="wb-brush-num"
                                                 min="1"
                                                 max="64"
                                                 step="0.5"
                                                 aria-label="Custom brush width value"
-                                                style="width:48px;height:24px;padding:0 4px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:11px;text-align:center;"
                                                 prop:value=move || format!("{}", (inspector_vals.get().stroke_width * 10.0).round() / 10.0)
                                                 on:input=move |ev| {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
@@ -11976,26 +11868,55 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         })
                     }}
-                    <div class="wb-pill-group" style="position: relative;">
+                    <div class="wb-pill-group">
                         <button
                             type="button"
                             class="wb-ctrl-btn"
                             title="Zoom out"
                             aria-label="Zoom out"
-                            on:click=move |_| {
+                            on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                            on:click=move |ev: web_sys::MouseEvent| {
+                                ev.stop_propagation();
+                                let (vw, vh) = stage_ref
+                                    .get_untracked()
+                                    .map(|s| {
+                                        let r = s.get_bounding_client_rect();
+                                        (r.width(), r.height())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                let mut final_z = None;
                                 let _ = notebook.try_update(|nb| {
                                     if let Some(p) = nb.active_page_mut() {
-                                        p.camera.zoom = (p.camera.zoom / 1.2).clamp(0.1, 6.0);
+                                        let old_z = p.camera.zoom.max(0.05);
+                                        let new_z = (old_z / 1.2).clamp(0.1, 6.0);
+                                        if vw > 1.0 && vh > 1.0 {
+                                            let cx = vw * 0.5;
+                                            let cy = vh * 0.5;
+                                            let ratio = new_z / old_z;
+                                            p.camera.x = cx - (cx - p.camera.x) * ratio;
+                                            p.camera.y = cy - (cy - p.camera.y) * ratio;
+                                        }
+                                        p.camera.zoom = new_z;
+                                        final_z = Some(new_z);
                                     }
                                 });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
                             }
                         ><Icon kind=IconKind::Minus size=14 /></button>
                         <button
                             type="button"
-                            class="wb-ctrl-btn wb-zoom-val"
+                            class=move || if show_zoom_menu.get() { "wb-ctrl-btn wb-zoom-val active" } else { "wb-ctrl-btn wb-zoom-val" }
                             title="Zoom options"
                             aria-label="Zoom options"
-                            on:click=move |_| {
+                            aria-expanded=move || if show_zoom_menu.get() { "true" } else { "false" }
+                            aria-haspopup="menu"
+                            on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                            on:click=move |ev: web_sys::MouseEvent| {
+                                ev.stop_propagation();
                                 let _ = show_menu.try_set(false);
                                 let _ = show_more_tools.try_set(false);
                                 let _ = show_zoom_menu.try_update(|v| *v = !*v);
@@ -12006,121 +11927,39 @@ pub fn WhiteboardView() -> impl IntoView {
                             class="wb-ctrl-btn"
                             title="Zoom in"
                             aria-label="Zoom in"
-                            on:click=move |_| {
+                            on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                            on:click=move |ev: web_sys::MouseEvent| {
+                                ev.stop_propagation();
+                                let (vw, vh) = stage_ref
+                                    .get_untracked()
+                                    .map(|s| {
+                                        let r = s.get_bounding_client_rect();
+                                        (r.width(), r.height())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                let mut final_z = None;
                                 let _ = notebook.try_update(|nb| {
                                     if let Some(p) = nb.active_page_mut() {
-                                        p.camera.zoom = (p.camera.zoom * 1.2).clamp(0.1, 6.0);
+                                        let old_z = p.camera.zoom.max(0.05);
+                                        let new_z = (old_z * 1.2).clamp(0.1, 6.0);
+                                        if vw > 1.0 && vh > 1.0 {
+                                            let cx = vw * 0.5;
+                                            let cy = vh * 0.5;
+                                            let ratio = new_z / old_z;
+                                            p.camera.x = cx - (cx - p.camera.x) * ratio;
+                                            p.camera.y = cy - (cy - p.camera.y) * ratio;
+                                        }
+                                        p.camera.zoom = new_z;
+                                        final_z = Some(new_z);
                                     }
                                 });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
                             }
                         ><Icon kind=IconKind::Plus size=14 /></button>
-
-                        {move || show_zoom_menu.get().then(|| view! {
-                            <div
-                                class="wb-menu"
-                                style="bottom: calc(100% + 8px); top: auto; left: 0; right: auto; min-width: 185px;"
-                                role="menu"
-                                aria-label="Zoom actions"
-                            >
-                                <button
-                                    type="button"
-                                    class="wb-menu-item"
-                                    on:click=move |_| {
-                                        let _ = show_zoom_menu.try_set(false);
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                p.camera.zoom = (p.camera.zoom * 1.2).clamp(0.1, 6.0);
-                                            }
-                                        });
-                                    }
-                                >
-                                    <Icon kind=IconKind::ZoomIn size=14 />
-                                    <span>"Zoom in"</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    class="wb-menu-item"
-                                    on:click=move |_| {
-                                        let _ = show_zoom_menu.try_set(false);
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                p.camera.zoom = (p.camera.zoom / 1.2).clamp(0.1, 6.0);
-                                            }
-                                        });
-                                    }
-                                >
-                                    <Icon kind=IconKind::ZoomOut size=14 />
-                                    <span>"Zoom out"</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    class="wb-menu-item"
-                                    on:click=move |_| {
-                                        let _ = show_zoom_menu.try_set(false);
-                                        let (vw, vh) = stage_ref
-                                            .get_untracked()
-                                            .map(|s| {
-                                                let r = s.get_bounding_client_rect();
-                                                (r.width(), r.height())
-                                            })
-                                            .unwrap_or((0.0, 0.0));
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                p.camera = reset_camera_to_last_stroke(p, vw, vh);
-                                            }
-                                        });
-                                    }
-                                >
-                                    <span>"Reset to 100%"</span>
-                                    <span class="wb-menu-kbd">"Ctrl+0"</span>
-                                </button>
-                                <div class="wb-menu-sep" />
-                                <button
-                                    type="button"
-                                    class="wb-menu-item"
-                                    on:click=move |_| {
-                                        let _ = show_zoom_menu.try_set(false);
-                                        let Some(stage) = stage_ref.get_untracked() else {
-                                            return;
-                                        };
-                                        let r = stage.get_bounding_client_rect();
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                p.camera = fit_camera_to_page(p, r.width(), r.height());
-                                            }
-                                        });
-                                    }
-                                >
-                                    <Icon kind=IconKind::Maximize2 size=14 />
-                                    <span>"Zoom to fit"</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    class="wb-menu-item"
-                                    disabled=move || selected_ids.get().is_empty()
-                                    on:click=move |_| {
-                                        let _ = show_zoom_menu.try_set(false);
-                                        let sel = selected_ids.try_get_untracked().unwrap_or_default();
-                                        if sel.is_empty() {
-                                            return;
-                                        }
-                                        let Some(stage) = stage_ref.get_untracked() else {
-                                            return;
-                                        };
-                                        let r = stage.get_bounding_client_rect();
-                                        let _ = notebook.try_update(|nb| {
-                                            if let Some(p) = nb.active_page_mut() {
-                                                if let Some(b) = selection_bounds(&p.elements, &sel) {
-                                                    p.camera = fit_camera_to_bounds(b, r.width(), r.height());
-                                                }
-                                            }
-                                        });
-                                    }
-                                >
-                                    <span>"Zoom to selection"</span>
-                                </button>
-                            </div>
-                        })}
                     </div>
 
                     <div class="wb-pill-group">
@@ -12158,6 +11997,334 @@ pub fn WhiteboardView() -> impl IntoView {
                         ><Icon kind=IconKind::Map size=14 /></button>
                     </div>
                 </div>
+
+                // Stage-level Zoom Preset Popover (outside overflow-x:auto / backdrop-filter ancestors so never clipped)
+                {move || show_zoom_menu.get().then(|| view! {
+                    <div
+                        class="wb-menu wb-zoom-menu"
+                        role="menu"
+                        aria-label="Zoom actions"
+                        on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                        on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                    >
+                        <div class="wb-menu-section-label">"Quick zoom"</div>
+                        <div class="wb-zoom-presets">
+                            {[0.5_f64, 1.0_f64, 1.5_f64, 2.0_f64].into_iter().map(|target_z| {
+                                let label = format!("{}%", (target_z * 100.0).round() as i32);
+                                let target_pct = (target_z * 100.0).round() as i32;
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=move || if (zoom_pct.get() - target_pct).abs() <= 1 { "wb-zoom-preset-btn active" } else { "wb-zoom-preset-btn" }
+                                        on:click=move |_| {
+                                            let _ = show_zoom_menu.try_set(false);
+                                            let (vw, vh) = stage_ref
+                                                .get_untracked()
+                                                .map(|s| {
+                                                    let r = s.get_bounding_client_rect();
+                                                    (r.width(), r.height())
+                                                })
+                                                .unwrap_or((0.0, 0.0));
+                                            let _ = notebook.try_update(|nb| {
+                                                if let Some(p) = nb.active_page_mut() {
+                                                    let old_z = p.camera.zoom.max(0.05);
+                                                    if vw > 1.0 && vh > 1.0 {
+                                                        let cx = vw * 0.5;
+                                                        let cy = vh * 0.5;
+                                                        let ratio = target_z / old_z;
+                                                        p.camera.x = cx - (cx - p.camera.x) * ratio;
+                                                        p.camera.y = cy - (cy - p.camera.y) * ratio;
+                                                    }
+                                                    p.camera.zoom = target_z;
+                                                }
+                                            });
+                                            let _ = live_zoom_pct.try_set(target_pct);
+                                            scene_cache_sig.set_value(None);
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        }
+                                    >{label}</button>
+                                }
+                            }).collect_view()}
+                        </div>
+                        <div class="wb-menu-sep" />
+                        <button
+                            type="button"
+                            class="wb-menu-item"
+                            on:click=move |_| {
+                                let _ = show_zoom_menu.try_set(false);
+                                let (vw, vh) = stage_ref
+                                    .get_untracked()
+                                    .map(|s| {
+                                        let r = s.get_bounding_client_rect();
+                                        (r.width(), r.height())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                let mut final_z = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        let old_z = p.camera.zoom.max(0.05);
+                                        let new_z = (old_z * 1.2).clamp(0.1, 6.0);
+                                        if vw > 1.0 && vh > 1.0 {
+                                            let cx = vw * 0.5;
+                                            let cy = vh * 0.5;
+                                            let ratio = new_z / old_z;
+                                            p.camera.x = cx - (cx - p.camera.x) * ratio;
+                                            p.camera.y = cy - (cy - p.camera.y) * ratio;
+                                        }
+                                        p.camera.zoom = new_z;
+                                        final_z = Some(new_z);
+                                    }
+                                });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            }
+                        >
+                            <Icon kind=IconKind::ZoomIn size=14 />
+                            <span>"Zoom in"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="wb-menu-item"
+                            on:click=move |_| {
+                                let _ = show_zoom_menu.try_set(false);
+                                let (vw, vh) = stage_ref
+                                    .get_untracked()
+                                    .map(|s| {
+                                        let r = s.get_bounding_client_rect();
+                                        (r.width(), r.height())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                let mut final_z = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        let old_z = p.camera.zoom.max(0.05);
+                                        let new_z = (old_z / 1.2).clamp(0.1, 6.0);
+                                        if vw > 1.0 && vh > 1.0 {
+                                            let cx = vw * 0.5;
+                                            let cy = vh * 0.5;
+                                            let ratio = new_z / old_z;
+                                            p.camera.x = cx - (cx - p.camera.x) * ratio;
+                                            p.camera.y = cy - (cy - p.camera.y) * ratio;
+                                        }
+                                        p.camera.zoom = new_z;
+                                        final_z = Some(new_z);
+                                    }
+                                });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            }
+                        >
+                            <Icon kind=IconKind::ZoomOut size=14 />
+                            <span>"Zoom out"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="wb-menu-item"
+                            on:click=move |_| {
+                                let _ = show_zoom_menu.try_set(false);
+                                let (vw, vh) = stage_ref
+                                    .get_untracked()
+                                    .map(|s| {
+                                        let r = s.get_bounding_client_rect();
+                                        (r.width(), r.height())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                let mut final_z = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.camera = reset_camera_to_last_stroke(p, vw, vh);
+                                        final_z = Some(p.camera.zoom);
+                                    }
+                                });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            }
+                        >
+                            <span>"Reset to 100%"</span>
+                            <span class="wb-menu-kbd">"Ctrl+0"</span>
+                        </button>
+                        <div class="wb-menu-sep" />
+                        <button
+                            type="button"
+                            class="wb-menu-item"
+                            on:click=move |_| {
+                                let _ = show_zoom_menu.try_set(false);
+                                let Some(stage) = stage_ref.get_untracked() else {
+                                    return;
+                                };
+                                let r = stage.get_bounding_client_rect();
+                                let mut final_z = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        p.camera = fit_camera_to_page(p, r.width(), r.height());
+                                        final_z = Some(p.camera.zoom);
+                                    }
+                                });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            }
+                        >
+                            <Icon kind=IconKind::Maximize2 size=14 />
+                            <span>"Zoom to fit"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="wb-menu-item"
+                            disabled=move || selected_ids.get().is_empty()
+                            on:click=move |_| {
+                                let _ = show_zoom_menu.try_set(false);
+                                let sel = selected_ids.try_get_untracked().unwrap_or_default();
+                                if sel.is_empty() {
+                                    return;
+                                }
+                                let Some(stage) = stage_ref.get_untracked() else {
+                                    return;
+                                };
+                                let r = stage.get_bounding_client_rect();
+                                let mut final_z = None;
+                                let _ = notebook.try_update(|nb| {
+                                    if let Some(p) = nb.active_page_mut() {
+                                        if let Some(b) = selection_bounds(&p.elements, &sel) {
+                                            p.camera = fit_camera_to_bounds(b, r.width(), r.height());
+                                            final_z = Some(p.camera.zoom);
+                                        }
+                                    }
+                                });
+                                if let Some(z) = final_z {
+                                    let _ = live_zoom_pct.try_set((z * 100.0).round() as i32);
+                                    scene_cache_sig.set_value(None);
+                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                }
+                            }
+                        >
+                            <span>"Zoom to selection"</span>
+                        </button>
+                    </div>
+                })}
+
+                // Stage-level More Tools Popover (outside .wb-dock overflow-x:auto / backdrop-filter so never clipped on touch/tablet)
+                {move || show_more_tools.get().then(|| view! {
+                    <div
+                        class="wb-menu wb-more-menu"
+                        role="menu"
+                        aria-label="More tools"
+                        on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                        on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                    >
+                        <div class="wb-menu-section-label">"More tools"</div>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::Image { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                let _ = show_more_tools.try_set(false);
+                                if let Some(inp) = image_input_ref.get_untracked() {
+                                    inp.click();
+                                }
+                            }
+                        >
+                            <Icon kind=IconKind::ImagePlus size=14 />
+                            <span>"Insert image"</span>
+                            <span class="wb-menu-kbd">"9"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::Frame { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::Frame);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::Frame size=14 />
+                            <span>"Frame tool"</span>
+                            <span class="wb-menu-kbd">"F"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::StickyNote { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::StickyNote);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::FileText size=14 />
+                            <span>"Sticky note"</span>
+                            <span class="wb-menu-kbd">"N"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::Laser { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::Laser);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::Sparkles size=14 />
+                            <span>"Laser pointer"</span>
+                            <span class="wb-menu-kbd">"K"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::Lasso { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::Lasso);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::Lasso size=14 />
+                            <span>"Lasso selection"</span>
+                            <span class="wb-menu-kbd">"S"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::BucketFill { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::BucketFill);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::PaintBucket size=14 />
+                            <span>"Bucket fill"</span>
+                            <span class="wb-menu-kbd">"B"</span>
+                        </button>
+                        <div class="wb-menu-sep" />
+                        <button
+                            type="button"
+                            class=move || if draw_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                let _ = draw_to_shape.try_update(|v| *v = !*v);
+                            }
+                        >
+                            <Icon kind=IconKind::Shapes size=14 />
+                            <span>"Draw-to-shape"</span>
+                            <span class="wb-menu-kbd">{move || if draw_to_shape.get() { "On" } else { "Off" }}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="wb-menu-item"
+                            on:click=move |_| {
+                                let _ = show_more_tools.try_set(false);
+                                if let Some(inp) = file_input_ref.get_untracked() {
+                                    inp.click();
+                                }
+                            }
+                        >
+                            <Icon kind=IconKind::Upload size=14 />
+                            <span>"Import file / PDF"</span>
+                        </button>
+                    </div>
+                })}
 
                 // Bottom-Center "Scroll back to content" pill (direct child of stage so left:50% centers within viewport)
                 {move || show_scroll_back.get().then(|| view! {

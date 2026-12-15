@@ -24,11 +24,8 @@ pub enum AssetLoadStatus {
 }
 
 enum CachedFreehandOutline {
-    Ribbon {
-        left: Vec<(f64, f64)>,
-        right: Vec<(f64, f64)>,
-        start_cap: (f64, f64),
-        end_cap: (f64, f64),
+    Polygon {
+        pts: Vec<(f64, f64)>,
     },
     Centerline {
         pts: Vec<(f64, f64)>,
@@ -1141,6 +1138,28 @@ pub fn render_single_element_overlay(
     }
 }
 
+/// Acquires a low-latency `{ desynchronized: true, alpha: true }` 2D context for active
+/// drawing overlay canvases, bypassing compositor frame queuing on supported hardware.
+fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &opts,
+        &wasm_bindgen::JsValue::from_str("desynchronized"),
+        &wasm_bindgen::JsValue::from_bool(true),
+    );
+    let _ = js_sys::Reflect::set(
+        &opts,
+        &wasm_bindgen::JsValue::from_str("alpha"),
+        &wasm_bindgen::JsValue::from_bool(true),
+    );
+    let raw = canvas
+        .get_context_with_context_options("2d", &opts)
+        .ok()
+        .flatten()
+        .or_else(|| canvas.get_context("2d").ok().flatten())?;
+    raw.dyn_into::<CanvasRenderingContext2d>().ok()
+}
+
 /// Renders ONLY the in-progress freehand stroke + optional brush cursor onto a dedicated
 /// transparent overlay `<canvas>` — zero full-scene redraws and zero bitmap blits.
 pub fn render_active_stroke_to_overlay(
@@ -1161,10 +1180,7 @@ pub fn render_active_stroke_to_overlay(
     if overlay_canvas.height() != target_h {
         overlay_canvas.set_height(target_h);
     }
-    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
-        return;
-    };
-    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+    let Some(ctx) = get_overlay_2d_context(overlay_canvas) else {
         return;
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
@@ -1223,10 +1239,7 @@ pub fn render_cursor_to_overlay(
     if overlay_canvas.height() != target_h {
         overlay_canvas.set_height(target_h);
     }
-    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
-        return;
-    };
-    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+    let Some(ctx) = get_overlay_2d_context(overlay_canvas) else {
         return;
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
@@ -1261,10 +1274,7 @@ pub fn render_eraser_overlay(
     if overlay_canvas.height() != target_h {
         overlay_canvas.set_height(target_h);
     }
-    let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") else {
-        return;
-    };
-    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+    let Some(ctx) = get_overlay_2d_context(overlay_canvas) else {
         return;
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
@@ -1301,11 +1311,9 @@ pub fn clear_overlay_canvas(overlay_canvas: &HtmlCanvasElement) {
     if w == 0 || h == 0 {
         return;
     }
-    if let Ok(Some(raw_ctx)) = overlay_canvas.get_context("2d") {
-        if let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() {
-            let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-            ctx.clear_rect(0.0, 0.0, w as f64, h as f64);
-        }
+    if let Some(ctx) = get_overlay_2d_context(overlay_canvas) {
+        let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        ctx.clear_rect(0.0, 0.0, w as f64, h as f64);
     }
 }
 
@@ -2732,203 +2740,460 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
     min_p.is_finite() && (max_p - min_p) > 0.03
 }
 
-/// Builds a stable, spike-free variable-width stroke outline in element-local
-/// coordinates with bisector tangents, guarded normal transitions, inner-corner
-/// foldover clamping, and arc-length start/end tapering.
-fn build_pressure_ribbon_local(
-    pts: &[(f64, f64, f64)],
-    base_w: f64,
-) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, (f64, f64), (f64, f64)) {
-    let n = pts.len();
-    let mut cum_len = Vec::with_capacity(n);
-    cum_len.push(0.0_f64);
-    for i in 1..n {
-        let d = (pts[i].0 - pts[i - 1].0).hypot(pts[i].1 - pts[i - 1].1);
-        cum_len.push(cum_len[i - 1] + d);
-    }
-    let total_len = *cum_len.last().unwrap_or(&0.0);
-    let taper_dist = (base_w * 2.8).clamp(5.0, 22.0).min(total_len * 0.32);
+// Balanced handwriting parameters modeled after Excalidraw's `perfect-freehand` engine:
+// snappy, fluid strokes without lag or over-smoothed letter corners.
+const PF_THINNING: f64 = 0.55;
+const PF_SMOOTHING: f64 = 0.5;
+const PF_STREAMLINE: f64 = 0.45;
+const PF_RATE_OF_PRESSURE_CHANGE: f64 = 0.275;
+const PF_FIXED_PI: f64 = std::f64::consts::PI + 0.0001;
 
-    let mut left_pts = Vec::with_capacity(n);
-    let mut right_pts = Vec::with_capacity(n);
-    let mut prev_tx = 1.0_f64;
-    let mut prev_ty = 0.0_f64;
-    let mut prev_nx = 0.0_f64;
-    let mut prev_ny = 1.0_f64;
-    let mut prev_r = base_w * 0.42;
-    let mut start_tan = (1.0_f64, 0.0_f64);
-    let mut end_tan = (1.0_f64, 0.0_f64);
-
-    for i in 0..n {
-        let px = pts[i].0;
-        let py = pts[i].1;
-
-        let seg_in = if i > 0 {
-            let dx = px - pts[i - 1].0;
-            let dy = py - pts[i - 1].1;
-            let d = dx.hypot(dy);
-            if d > 1e-3 { Some((dx / d, dy / d, d)) } else { None }
-        } else {
-            None
-        };
-        let seg_out = if i + 1 < n {
-            let dx = pts[i + 1].0 - px;
-            let dy = pts[i + 1].1 - py;
-            let d = dx.hypot(dy);
-            if d > 1e-3 { Some((dx / d, dy / d, d)) } else { None }
-        } else {
-            None
-        };
-
-        let (raw_tx, raw_ty, turn_cos, seg_min) = match (seg_in, seg_out) {
-            (Some(in_v), Some(out_v)) => {
-                let cos_a = in_v.0 * out_v.0 + in_v.1 * out_v.1;
-                let bx = in_v.0 + out_v.0;
-                let by = in_v.1 + out_v.1;
-                let blen = bx.hypot(by);
-                if blen > 1e-3 {
-                    (bx / blen, by / blen, cos_a, in_v.2.min(out_v.2))
-                } else {
-                    (prev_tx, prev_ty, cos_a, in_v.2.min(out_v.2))
-                }
-            }
-            (Some(in_v), None) => (in_v.0, in_v.1, 1.0, in_v.2),
-            (None, Some(out_v)) => (out_v.0, out_v.1, 1.0, out_v.2),
-            (None, None) => (prev_tx, prev_ty, 1.0, 0.0),
-        };
-
-        if i == 0 {
-            start_tan = (raw_tx, raw_ty);
-        }
-        if i == n - 1 {
-            end_tan = (raw_tx, raw_ty);
-        }
-
-        let mut cur_nx = -raw_ty;
-        let mut cur_ny = raw_tx;
-        if i > 0 {
-            let dot = prev_nx * cur_nx + prev_ny * cur_ny;
-            if dot < -0.15 {
-                // Sharp hairpin reversal: keep coherent normal side instead of twisting or cancelling to zero
-                let blend_x = prev_nx * 0.72 + cur_nx * 0.28;
-                let blend_y = prev_ny * 0.72 + cur_ny * 0.28;
-                let blen = blend_x.hypot(blend_y);
-                if blen > 1e-3 {
-                    cur_nx = blend_x / blen;
-                    cur_ny = blend_y / blen;
-                } else {
-                    cur_nx = prev_nx;
-                    cur_ny = prev_ny;
-                }
-            } else {
-                let bx = prev_nx * 0.40 + cur_nx * 0.60;
-                let by = prev_ny * 0.40 + cur_ny * 0.60;
-                let blen = bx.hypot(by);
-                if blen > 1e-4 {
-                    cur_nx = bx / blen;
-                    cur_ny = by / blen;
-                }
-            }
-        }
-        prev_tx = -cur_ny;
-        prev_ty = cur_nx;
-        prev_nx = cur_nx;
-        prev_ny = cur_ny;
-
-        let p = pts[i].2.clamp(0.15, 1.0);
-        let s_taper = if taper_dist > 1e-3 && cum_len[i] < taper_dist {
-            let t = (cum_len[i] / taper_dist).clamp(0.0, 1.0);
-            0.45 + 0.55 * (t * (2.0 - t))
-        } else {
-            1.0
-        };
-        let dist_end = (total_len - cum_len[i]).max(0.0);
-        let e_taper = if taper_dist > 1e-3 && dist_end < taper_dist {
-            let t = (dist_end / taper_dist).clamp(0.0, 1.0);
-            0.45 + 0.55 * (t * (2.0 - t))
-        } else {
-            1.0
-        };
-        let taper = s_taper.min(e_taper);
-
-        let pressure_scale = 0.65 + p * 0.70;
-        let mut target_r = (base_w * 0.5 * pressure_scale * taper).max(0.45);
-        // Guard against tight inner-curve foldover spikes when segment length is smaller than width
-        if i > 0 && i + 1 < n && turn_cos < 0.35 && seg_min > 0.0 {
-            let k = ((1.0 + turn_cos.max(-0.8)) * 0.65 + 0.35).clamp(0.3, 1.0);
-            let tight_cap = (seg_min * (0.65 + k * 0.35)).max(base_w * 0.22).max(0.45);
-            target_r = target_r.min(tight_cap);
-        }
-        let r = if i == 0 {
-            target_r
-        } else {
-            prev_r * 0.65 + target_r * 0.35
-        };
-        prev_r = r;
-
-        let mut lx = px + cur_nx * r;
-        let mut ly = py + cur_ny * r;
-        let mut rx = px - cur_nx * r;
-        let mut ry = py - cur_ny * r;
-
-        if i > 0 {
-            if let Some(&(plx, ply)) = left_pts.last() {
-                let d_l = (lx - plx) * raw_tx + (ly - ply) * raw_ty;
-                if d_l < -r * 0.10 {
-                    let fix = -r * 0.10 - d_l;
-                    lx += raw_tx * fix * 0.85;
-                    ly += raw_ty * fix * 0.85;
-                }
-            }
-            if let Some(&(prx, pry)) = right_pts.last() {
-                let d_r = (rx - prx) * raw_tx + (ry - pry) * raw_ty;
-                if d_r < -r * 0.10 {
-                    let fix = -r * 0.10 - d_r;
-                    rx += raw_tx * fix * 0.85;
-                    ry += raw_ty * fix * 0.85;
-                }
-            }
-        }
-
-        left_pts.push((lx, ly));
-        right_pts.push((rx, ry));
-    }
-
-    let start_r = ((left_pts[0].0 - right_pts[0].0).hypot(left_pts[0].1 - right_pts[0].1) * 0.5).max(0.45);
-    let end_r = ((left_pts[n - 1].0 - right_pts[n - 1].0)
-        .hypot(left_pts[n - 1].1 - right_pts[n - 1].1)
-        * 0.5)
-        .max(0.45);
-    let start_cap = (
-        pts[0].0 - start_tan.0 * start_r * 1.15,
-        pts[0].1 - start_tan.1 * start_r * 1.15,
-    );
-    let end_cap = (
-        pts[n - 1].0 + end_tan.0 * end_r * 1.15,
-        pts[n - 1].1 + end_tan.1 * end_r * 1.15,
-    );
-    (left_pts, right_pts, start_cap, end_cap)
+#[derive(Clone, Copy)]
+struct PfStrokePoint {
+    x: f64,
+    y: f64,
+    pressure: f64,
+    vx: f64,
+    vy: f64,
+    distance: f64,
+    running_length: f64,
 }
 
-fn build_pressure_ribbon(
-    el: &WhiteboardElement,
-    pts: &[(f64, f64, f64)],
+#[inline]
+fn pf_rot_around(px: f64, py: f64, cx: f64, cy: f64, angle: f64) -> (f64, f64) {
+    let s = angle.sin();
+    let c = angle.cos();
+    let dx = px - cx;
+    let dy = py - cy;
+    (dx * c - dy * s + cx, dx * s + dy * c + cy)
+}
+
+#[inline]
+fn pf_get_stroke_radius(size: f64, thinning: f64, pressure: f64) -> f64 {
+    (size * (0.5 - thinning * (0.5 - pressure))).max(0.25)
+}
+
+/// Pure-Rust implementation of `perfect-freehand`'s `getStrokePoints`.
+/// Applies continuous exponential streamlining (`t = 0.15 + (1 - streamline) * 0.85`)
+/// without over-blurring sharp handwriting corners.
+fn pf_get_stroke_points(
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    streamline: f64,
+    is_complete: bool,
+) -> Vec<PfStrokePoint> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let t = 0.15 + (1.0 - streamline) * 0.85;
+    let pressure_at = |i: usize| -> f64 {
+        let raw = pressures.get(i).copied().unwrap_or(0.5);
+        if raw.is_finite() && raw > 0.01 {
+            raw.clamp(0.05, 1.0)
+        } else {
+            0.5
+        }
+    };
+
+    let mut raw: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len() + 2);
+    for (i, p) in points.iter().enumerate() {
+        if p[0].is_finite() && p[1].is_finite() {
+            raw.push((p[0], p[1], pressure_at(i)));
+        }
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if raw.len() == 1 {
+        let p0 = raw[0];
+        raw.push((p0.0 + 0.0001, p0.1 + 0.0001, p0.2));
+    } else if raw.len() == 2 {
+        let a = raw[0];
+        let b = raw[1];
+        let mut expanded = Vec::with_capacity(6);
+        expanded.push(a);
+        for k in 1..5 {
+            let f = k as f64 / 5.0;
+            expanded.push((
+                a.0 + (b.0 - a.0) * f,
+                a.1 + (b.1 - a.1) * f,
+                a.2 + (b.2 - a.2) * f,
+            ));
+        }
+        expanded.push(b);
+        raw = expanded;
+    }
+
+    let mut stroke_pts: Vec<PfStrokePoint> = Vec::with_capacity(raw.len());
+    stroke_pts.push(PfStrokePoint {
+        x: raw[0].0,
+        y: raw[0].1,
+        pressure: raw[0].2,
+        vx: 1.0,
+        vy: 1.0,
+        distance: 0.0,
+        running_length: 0.0,
+    });
+
+    let mut running_length = 0.0_f64;
+    let max_idx = raw.len() - 1;
+    for i in 1..=max_idx {
+        let prev = *stroke_pts.last().unwrap();
+        let (rx, ry, rp) = raw[i];
+        let (nx, ny) = if is_complete && i == max_idx {
+            (rx, ry)
+        } else {
+            (prev.x + (rx - prev.x) * t, prev.y + (ry - prev.y) * t)
+        };
+        let dx = prev.x - nx;
+        let dy = prev.y - ny;
+        let dist = dx.hypot(dy);
+        if dist < 1e-4 {
+            continue;
+        }
+        running_length += dist;
+        stroke_pts.push(PfStrokePoint {
+            x: nx,
+            y: ny,
+            pressure: rp,
+            vx: dx / dist,
+            vy: dy / dist,
+            distance: dist,
+            running_length,
+        });
+    }
+
+    if stroke_pts.len() > 1 {
+        stroke_pts[0].vx = stroke_pts[1].vx;
+        stroke_pts[0].vy = stroke_pts[1].vy;
+    }
+    stroke_pts
+}
+
+/// Pure-Rust implementation of `perfect-freehand`'s `getStrokeOutlinePoints`.
+/// Converts streamlined points into a smooth, spike-free closed polygon outline
+/// with rounded start/end caps, sharp-corner arc guards, and real or velocity-simulated pressure.
+fn pf_get_stroke_outline_points(
+    pts: &[PfStrokePoint],
+    size: f64,
+    thinning: f64,
+    smoothing: f64,
+    simulate_pressure: bool,
+    is_complete: bool,
+) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    if n == 0 || size <= 0.0 {
+        return Vec::new();
+    }
+
+    let total_length = pts[n - 1].running_length;
+    let min_distance = (size * smoothing).powi(2);
+
+    let mut prev_pressure = pts[0].pressure;
+    if simulate_pressure {
+        let warmup = n.min(10);
+        for pt in &pts[..warmup] {
+            let sp = (pt.distance / size).min(1.0);
+            let rp = (1.0 - sp).min(1.0);
+            prev_pressure =
+                (prev_pressure + (rp - prev_pressure) * (sp * PF_RATE_OF_PRESSURE_CHANGE)).min(1.0);
+        }
+    }
+
+    let mut radius = pf_get_stroke_radius(size, thinning, pts[n - 1].pressure);
+
+    // Very short stroke / single tap dot: render a crisp 13-vertex circular polygon
+    if n < 2 || total_length <= radius * 2.0 {
+        let first = pts[0];
+        let r = pf_get_stroke_radius(size, thinning, if simulate_pressure { 0.5 } else { first.pressure });
+        let mut circle = Vec::with_capacity(13);
+        let start_x = first.x + r;
+        let start_y = first.y;
+        for step in 0..13 {
+            let t = step as f64 / 13.0;
+            circle.push(pf_rot_around(start_x, start_y, first.x, first.y, PF_FIXED_PI * 2.0 * t));
+        }
+        return circle;
+    }
+
+    let mut left_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 16);
+    let mut right_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 16);
+    let mut prev_vx = pts[0].vx;
+    let mut prev_vy = pts[0].vy;
+    let mut pl = (pts[0].x, pts[0].y);
+    let mut pr = (pts[0].x, pts[0].y);
+    let mut is_prev_point_sharp_corner = false;
+    let mut first_radius = None;
+
+    for i in 0..n {
+        let pt = pts[i];
+        let mut pressure = pt.pressure;
+        if thinning != 0.0 {
+            if simulate_pressure {
+                let sp = (pt.distance / size).min(1.0);
+                let rp = (1.0 - sp).min(1.0);
+                pressure = (prev_pressure
+                    + (rp - prev_pressure) * (sp * PF_RATE_OF_PRESSURE_CHANGE))
+                    .min(1.0);
+            }
+            radius = pf_get_stroke_radius(size, thinning, pressure);
+        } else {
+            radius = (size * 0.5).max(0.25);
+        }
+
+        if first_radius.is_none() {
+            first_radius = Some(radius);
+        }
+
+        let next_vx = if i + 1 < n { pts[i + 1].vx } else { pt.vx };
+        let next_vy = if i + 1 < n { pts[i + 1].vy } else { pt.vy };
+        let next_dprod = if i + 1 < n {
+            pt.vx * next_vx + pt.vy * next_vy
+        } else {
+            1.0
+        };
+        let prev_dprod = pt.vx * prev_vx + pt.vy * prev_vy;
+
+        let is_point_sharp_corner = prev_dprod < 0.0 && !is_prev_point_sharp_corner;
+        let is_next_point_sharp_corner = next_dprod < 0.0;
+
+        if is_point_sharp_corner || is_next_point_sharp_corner {
+            // Rounded corner cap prevents foldover spikes on tight handwriting letters (M, W, Z, e)
+            let off_x = prev_vy * radius;
+            let off_y = -prev_vx * radius;
+            let step = 1.0 / 13.0;
+            for s in 0..=13 {
+                let t = s as f64 * step;
+                let tl = pf_rot_around(pt.x - off_x, pt.y - off_y, pt.x, pt.y, PF_FIXED_PI * t);
+                let tr = pf_rot_around(pt.x + off_x, pt.y + off_y, pt.x, pt.y, PF_FIXED_PI * -t);
+                left_pts.push(tl);
+                right_pts.push(tr);
+                pl = tl;
+                pr = tr;
+            }
+            if is_next_point_sharp_corner {
+                is_prev_point_sharp_corner = true;
+            }
+            prev_vx = pt.vx;
+            prev_vy = pt.vy;
+            prev_pressure = pressure;
+            continue;
+        }
+
+        is_prev_point_sharp_corner = false;
+
+        if i == n - 1 {
+            let off_x = pt.vy * radius;
+            let off_y = -pt.vx * radius;
+            left_pts.push((pt.x - off_x, pt.y - off_y));
+            right_pts.push((pt.x + off_x, pt.y + off_y));
+            prev_pressure = pressure;
+            continue;
+        }
+
+        // Perpendicular offset blended smoothly with next vector
+        let blend_t = next_dprod.clamp(0.0, 1.0);
+        let bx = next_vx + (pt.vx - next_vx) * blend_t;
+        let by = next_vy + (pt.vy - next_vy) * blend_t;
+        let blen = bx.hypot(by);
+        let (nx, ny) = if blen > 1e-6 {
+            (by / blen, -bx / blen)
+        } else {
+            (pt.vy, -pt.vx)
+        };
+        let tl = (pt.x - nx * radius, pt.y - ny * radius);
+        let tr = (pt.x + nx * radius, pt.y + ny * radius);
+
+        let dl_sq = (tl.0 - pl.0).powi(2) + (tl.1 - pl.1).powi(2);
+        if i <= 1 || dl_sq > min_distance {
+            left_pts.push(tl);
+            pl = tl;
+        }
+        let dr_sq = (tr.0 - pr.0).powi(2) + (tr.1 - pr.1).powi(2);
+        if i <= 1 || dr_sq > min_distance {
+            right_pts.push(tr);
+            pr = tr;
+        }
+
+        prev_vx = pt.vx;
+        prev_vy = pt.vy;
+        prev_pressure = pressure;
+    }
+
+    if left_pts.is_empty() || right_pts.is_empty() {
+        return Vec::new();
+    }
+
+    let first_pt = (pts[0].x, pts[0].y);
+    let last_pt = if n > 1 {
+        (pts[n - 1].x, pts[n - 1].y)
+    } else {
+        (pts[0].x + 1.0, pts[0].y + 1.0)
+    };
+
+    // Rounded start cap (13-step semicircle from right[0] to left[0])
+    let mut start_cap: Vec<(f64, f64)> = Vec::with_capacity(13);
+    let start_r = first_radius.unwrap_or(radius);
+    let r0 = right_pts[0];
+    let l0 = left_pts[0];
+    let start_mid = ((r0.0 + l0.0) * 0.5, (r0.1 + l0.1) * 0.5);
+    let start_anchor = if (start_mid.0 - first_pt.0).hypot(start_mid.1 - first_pt.1) > start_r * 0.5 {
+        start_mid
+    } else {
+        first_pt
+    };
+    for s in 1..13 {
+        let t = s as f64 / 13.0;
+        start_cap.push(pf_rot_around(
+            r0.0,
+            r0.1,
+            start_anchor.0,
+            start_anchor.1,
+            PF_FIXED_PI * t,
+        ));
+    }
+
+    // Rounded end cap (13-step semicircle from left[last] to right[last])
+    let mut end_cap: Vec<(f64, f64)> = Vec::with_capacity(14);
+    let l_last = *left_pts.last().unwrap();
+    let r_last = *right_pts.last().unwrap();
+    let dir_x = last_pt.0 - pts[n - 2].x;
+    let dir_y = last_pt.1 - pts[n - 2].y;
+    let dir_len = dir_x.hypot(dir_y);
+    let (evx, evy) = if dir_len > 1e-6 {
+        (dir_x / dir_len, dir_y / dir_len)
+    } else {
+        (-pts[n - 1].vx, -pts[n - 1].vy)
+    };
+    let cap_start_x = last_pt.0 + evy * radius;
+    let cap_start_y = last_pt.1 - evx * radius;
+    let _ = (l_last, r_last, is_complete);
+    for s in 0..=13 {
+        let t = s as f64 / 13.0;
+        end_cap.push(pf_rot_around(
+            cap_start_x,
+            cap_start_y,
+            last_pt.0,
+            last_pt.1,
+            PF_FIXED_PI * t,
+        ));
+    }
+
+    let mut outline = Vec::with_capacity(left_pts.len() + end_cap.len() + right_pts.len() + start_cap.len());
+    outline.extend_from_slice(&left_pts);
+    outline.extend_from_slice(&end_cap);
+    outline.extend(right_pts.into_iter().rev());
+    outline.extend_from_slice(&start_cap);
+    outline
+}
+
+/// Top-level `perfect-freehand` `getStroke` equivalent for solid whiteboard strokes.
+/// Uses balanced handwriting parameters (`thinning: 0.55`, `smoothing: 0.5`, `streamline: 0.45`)
+/// with real hardware stylus pressure (`simulate_pressure = false`) when present and
+/// velocity-simulated pressure (`simulate_pressure = true`) for mouse/touch.
+fn get_perfect_freehand_outline(
+    points: &[[f64; 2]],
+    pressures: &[f64],
     base_w: f64,
-) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, (f64, f64), (f64, f64)) {
-    let (mut left, mut right, mut start_cap, mut end_cap) = build_pressure_ribbon_local(pts, base_w);
-    for p in &mut left {
-        p.0 += el.x;
-        p.1 += el.y;
+    enable_thinning: bool,
+    is_complete: bool,
+) -> Vec<(f64, f64)> {
+    let has_real_pen_pressure = has_pressure_variation(pressures);
+    let use_thinning = enable_thinning || has_real_pen_pressure;
+    let thinning = if use_thinning { PF_THINNING } else { 0.0 };
+    let simulate_pressure = use_thinning && !has_real_pen_pressure;
+    let stroke_pts = pf_get_stroke_points(points, pressures, PF_STREAMLINE, is_complete);
+    pf_get_stroke_outline_points(
+        &stroke_pts,
+        base_w,
+        thinning,
+        PF_SMOOTHING,
+        simulate_pressure,
+        is_complete,
+    )
+}
+
+/// Renders a closed `perfect-freehand` outline polygon using quadratic midpoint curves
+/// (Excalidraw's `getSvgPathFromStroke` rendered directly onto Canvas2D).
+fn draw_pf_polygon_path(
+    ctx: &CanvasRenderingContext2d,
+    ox: f64,
+    oy: f64,
+    outline: &[(f64, f64)],
+    stroke_color: &str,
+) {
+    let len = outline.len();
+    if len < 3 {
+        return;
     }
-    for p in &mut right {
-        p.0 += el.x;
-        p.1 += el.y;
+    let zoom = CURRENT_RENDER_ZOOM.with(|c| c.get());
+    let lod_min_dist_sq = if zoom < 0.65 && len > 48 {
+        let step = 1.15 / zoom.max(0.08);
+        step * step
+    } else {
+        0.0
+    };
+
+    ctx.begin_path();
+    let p0 = outline[0];
+    let p1 = outline[1];
+    let first_mid_x = ox + (p0.0 + p1.0) * 0.5;
+    let first_mid_y = oy + (p0.1 + p1.1) * 0.5;
+    ctx.move_to(first_mid_x, first_mid_y);
+
+    if lod_min_dist_sq > 0.0 {
+        let mut prev = p1;
+        for i in 2..=len {
+            let cur = outline[i % len];
+            let dx = cur.0 - prev.0;
+            let dy = cur.1 - prev.1;
+            if i < len && dx * dx + dy * dy < lod_min_dist_sq {
+                continue;
+            }
+            let mx = ox + (prev.0 + cur.0) * 0.5;
+            let my = oy + (prev.1 + cur.1) * 0.5;
+            ctx.quadratic_curve_to(ox + prev.0, oy + prev.1, mx, my);
+            prev = cur;
+        }
+        ctx.quadratic_curve_to(ox + p0.0, oy + p0.1, first_mid_x, first_mid_y);
+    } else {
+        for i in 1..len {
+            let cur = outline[i];
+            let next = outline[(i + 1) % len];
+            let mx = ox + (cur.0 + next.0) * 0.5;
+            let my = oy + (cur.1 + next.1) * 0.5;
+            ctx.quadratic_curve_to(ox + cur.0, oy + cur.1, mx, my);
+        }
+        ctx.quadratic_curve_to(ox + p0.0, oy + p0.1, first_mid_x, first_mid_y);
     }
-    start_cap.0 += el.x;
-    start_cap.1 += el.y;
-    end_cap.0 += el.x;
-    end_cap.1 += el.y;
-    (left, right, start_cap, end_cap)
+    ctx.close_path();
+    ctx.set_fill_style_str(stroke_color);
+    ctx.fill();
+}
+
+fn pf_polygon_to_svg_d(ox: f64, oy: f64, outline: &[(f64, f64)]) -> String {
+    let len = outline.len();
+    if len < 3 {
+        return String::new();
+    }
+    let p0 = outline[0];
+    let p1 = outline[1];
+    let first_mid_x = ox + (p0.0 + p1.0) * 0.5;
+    let first_mid_y = oy + (p0.1 + p1.1) * 0.5;
+    let mut d = format!("M{first_mid_x:.2} {first_mid_y:.2}");
+    for i in 1..len {
+        let cur = outline[i];
+        let next = outline[(i + 1) % len];
+        let mx = ox + (cur.0 + next.0) * 0.5;
+        let my = oy + (cur.1 + next.1) * 0.5;
+        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", ox + cur.0, oy + cur.1));
+    }
+    d.push_str(&format!(
+        " Q{:.2} {:.2} {first_mid_x:.2} {first_mid_y:.2} Z",
+        ox + p0.0,
+        oy + p0.1
+    ));
+    d
 }
 
 /// Converts a Freehand element to a faithful SVG `<circle>` or `<path>` matching canvas rendering.
@@ -2941,43 +3206,43 @@ pub fn freehand_to_svg_element(
     dash: &str,
     rot: &str,
 ) -> String {
-    let smooth = smooth_freehand_points(points, pressures);
-    let n = smooth.len();
+    let n = points.len();
     if n == 0 {
         return String::new();
     }
     let base_w = el.style.stroke_width.max(1.0);
     if n == 1 {
-        let cx = el.x + smooth[0].0;
-        let cy = el.y + smooth[0].1;
+        let cx = el.x + points[0][0];
+        let cy = el.y + points[0][1];
         let r = base_w * 0.5;
         return format!(
             "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n"
         );
     }
 
-    if !el.style.simulate_pressure
-        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
-        || n < 3
-        || !has_pressure_variation(pressures)
-    {
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) {
+        let smooth = smooth_freehand_points(points, pressures);
+        let sn = smooth.len();
+        if sn == 0 {
+            return String::new();
+        }
         let mut d = format!("M{:.2} {:.2}", el.x + smooth[0].0, el.y + smooth[0].1);
-        if n == 2 {
+        if sn == 2 {
             d.push_str(&format!(" L{:.2} {:.2}", el.x + smooth[1].0, el.y + smooth[1].1));
-        } else {
+        } else if sn >= 3 {
             d.push_str(&format!(
                 " L{:.2} {:.2}",
                 el.x + (smooth[0].0 + smooth[1].0) * 0.5,
                 el.y + (smooth[0].1 + smooth[1].1) * 0.5
             ));
-            for i in 1..n - 1 {
+            for i in 1..sn - 1 {
                 let cx_p = el.x + smooth[i].0;
                 let cy_p = el.y + smooth[i].1;
                 let nx = el.x + (smooth[i].0 + smooth[i + 1].0) * 0.5;
                 let ny = el.y + (smooth[i].1 + smooth[i + 1].1) * 0.5;
                 d.push_str(&format!(" Q{cx_p:.2} {cy_p:.2} {nx:.2} {ny:.2}"));
             }
-            let last = smooth[n - 1];
+            let last = smooth[sn - 1];
             d.push_str(&format!(" L{:.2} {:.2}", el.x + last.0, el.y + last.1));
         }
         return format!(
@@ -2985,29 +3250,11 @@ pub fn freehand_to_svg_element(
         );
     }
 
-    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon(el, &smooth, base_w);
-    let mut d = format!("M{:.2} {:.2}", left_pts[0].0, left_pts[0].1);
-    for i in 1..left_pts.len() - 1 {
-        let mx = (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
-        let my = (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
-        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", left_pts[i].0, left_pts[i].1));
+    let outline = get_perfect_freehand_outline(points, pressures, base_w, el.style.simulate_pressure, true);
+    let d = pf_polygon_to_svg_d(el.x, el.y, &outline);
+    if d.is_empty() {
+        return String::new();
     }
-    let l_last = left_pts[left_pts.len() - 1];
-    let r_last = right_pts[right_pts.len() - 1];
-    d.push_str(&format!(
-        " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2}",
-        l_last.0, l_last.1, end_cap.0, end_cap.1, r_last.0, r_last.1
-    ));
-    for i in (1..right_pts.len() - 1).rev() {
-        let mx = (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
-        let my = (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
-        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", right_pts[i].0, right_pts[i].1));
-    }
-    let r_first = right_pts[0];
-    d.push_str(&format!(
-        " L{:.2} {:.2} Q{:.2} {:.2} {:.2} {:.2} Z",
-        r_first.0, r_first.1, start_cap.0, start_cap.1, left_pts[0].0, left_pts[0].1
-    ));
     format!("<path d=\"{d}\" fill=\"{stroke}\" opacity=\"{opacity:.2}\"{rot}/>\n")
 }
 
@@ -3132,87 +3379,6 @@ fn draw_centerline_quadratic(
     ctx.stroke();
 }
 
-fn draw_ribbon_path(
-    ctx: &CanvasRenderingContext2d,
-    ox: f64,
-    oy: f64,
-    left_pts: &[(f64, f64)],
-    right_pts: &[(f64, f64)],
-    start_cap: (f64, f64),
-    end_cap: (f64, f64),
-    stroke_color: &str,
-) {
-    let zoom = CURRENT_RENDER_ZOOM.with(|c| c.get());
-    let lod_min_dist_sq = if zoom < 0.75 && left_pts.len() > 24 {
-        let step = 1.25 / zoom.max(0.08);
-        step * step
-    } else {
-        0.0
-    };
-    ctx.begin_path();
-    ctx.move_to(ox + left_pts[0].0, oy + left_pts[0].1);
-    if lod_min_dist_sq > 0.0 {
-        let mut prev = left_pts[0];
-        for i in 1..left_pts.len() - 1 {
-            let p = left_pts[i];
-            let dx = p.0 - prev.0;
-            let dy = p.1 - prev.1;
-            if dx * dx + dy * dy < lod_min_dist_sq {
-                continue;
-            }
-            let mx = ox + (prev.0 + p.0) * 0.5;
-            let my = oy + (prev.1 + p.1) * 0.5;
-            ctx.quadratic_curve_to(ox + prev.0, oy + prev.1, mx, my);
-            prev = p;
-        }
-    } else {
-        for i in 1..left_pts.len() - 1 {
-            let mx = ox + (left_pts[i].0 + left_pts[i + 1].0) * 0.5;
-            let my = oy + (left_pts[i].1 + left_pts[i + 1].1) * 0.5;
-            ctx.quadratic_curve_to(ox + left_pts[i].0, oy + left_pts[i].1, mx, my);
-        }
-    }
-    let l_last = left_pts[left_pts.len() - 1];
-    ctx.line_to(ox + l_last.0, oy + l_last.1);
-
-    let r_last = right_pts[right_pts.len() - 1];
-    ctx.quadratic_curve_to(ox + end_cap.0, oy + end_cap.1, ox + r_last.0, oy + r_last.1);
-
-    if lod_min_dist_sq > 0.0 {
-        let mut prev = r_last;
-        for i in (1..right_pts.len() - 1).rev() {
-            let p = right_pts[i];
-            let dx = p.0 - prev.0;
-            let dy = p.1 - prev.1;
-            if dx * dx + dy * dy < lod_min_dist_sq {
-                continue;
-            }
-            let mx = ox + (prev.0 + p.0) * 0.5;
-            let my = oy + (prev.1 + p.1) * 0.5;
-            ctx.quadratic_curve_to(ox + prev.0, oy + prev.1, mx, my);
-            prev = p;
-        }
-    } else {
-        for i in (1..right_pts.len() - 1).rev() {
-            let mx = ox + (right_pts[i].0 + right_pts[i - 1].0) * 0.5;
-            let my = oy + (right_pts[i].1 + right_pts[i - 1].1) * 0.5;
-            ctx.quadratic_curve_to(ox + right_pts[i].0, oy + right_pts[i].1, mx, my);
-        }
-    }
-    let r_first = right_pts[0];
-    ctx.line_to(ox + r_first.0, oy + r_first.1);
-    ctx.quadratic_curve_to(
-        ox + start_cap.0,
-        oy + start_cap.1,
-        ox + left_pts[0].0,
-        oy + left_pts[0].1,
-    );
-    ctx.close_path();
-
-    ctx.set_fill_style_str(stroke_color);
-    ctx.fill();
-}
-
 fn draw_smooth_freehand_live(
     ctx: &CanvasRenderingContext2d,
     el: &WhiteboardElement,
@@ -3240,26 +3406,19 @@ fn draw_smooth_freehand_live(
         ctx.fill();
         return;
     }
-    let smooth = smooth_freehand_points(points, pressures);
-    if !el.style.simulate_pressure
-        || !matches!(el.style.stroke_style, StrokeStyle::Solid)
-        || smooth.len() < 3
-        || !has_pressure_variation(pressures)
-    {
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) {
+        let smooth = smooth_freehand_points(points, pressures);
         draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
         return;
     }
-    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon_local(&smooth, base_w);
-    draw_ribbon_path(
-        ctx,
-        el.x,
-        el.y,
-        &left_pts,
-        &right_pts,
-        start_cap,
-        end_cap,
-        stroke_color,
+    let outline = get_perfect_freehand_outline(
+        points,
+        pressures,
+        base_w,
+        el.style.simulate_pressure,
+        false,
     );
+    draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
 }
 
 fn draw_smooth_freehand(
@@ -3291,17 +3450,17 @@ fn draw_smooth_freehand(
         return;
     }
 
-    let use_ribbon = el.style.simulate_pressure
-        && matches!(el.style.stroke_style, StrokeStyle::Solid)
-        && n >= 3;
+    let is_solid = matches!(el.style.stroke_style, StrokeStyle::Solid);
+    let enable_thinning = el.style.simulate_pressure;
     let base_w_x100 = (base_w * 100.0).round() as u32;
+    let cache_flag = is_solid && enable_thinning;
     let key = freehand_cache_hash(
         &el.id,
         el.updated_at,
         points,
         pressures,
         base_w_x100,
-        use_ribbon,
+        cache_flag,
     );
     let rendered_from_cache = FREEHAND_OUTLINE_CACHE.with(|cache| {
         let map = cache.borrow();
@@ -3310,31 +3469,19 @@ fn draw_smooth_freehand(
                 && entry.updated_at == el.updated_at
                 && entry.point_len == n
                 && entry.base_w_x100 == base_w_x100
-                && entry.simulate_pressure == use_ribbon
+                && entry.simulate_pressure == cache_flag
             {
                 match &entry.outline {
-                    CachedFreehandOutline::Centerline { pts } => {
+                    CachedFreehandOutline::Centerline { pts } if !is_solid => {
                         draw_centerline_xy(ctx, el.x, el.y, pts, base_w, stroke_color);
+                        return true;
                     }
-                    CachedFreehandOutline::Ribbon {
-                        left,
-                        right,
-                        start_cap,
-                        end_cap,
-                    } => {
-                        draw_ribbon_path(
-                            ctx,
-                            el.x,
-                            el.y,
-                            left,
-                            right,
-                            *start_cap,
-                            *end_cap,
-                            stroke_color,
-                        );
+                    CachedFreehandOutline::Polygon { pts } if is_solid => {
+                        draw_pf_polygon_path(ctx, el.x, el.y, pts, stroke_color);
+                        return true;
                     }
+                    _ => {}
                 }
-                return true;
             }
         }
         false
@@ -3343,8 +3490,8 @@ fn draw_smooth_freehand(
         return;
     }
 
-    let smooth = smooth_freehand_points(points, pressures);
-    if !use_ribbon || smooth.len() < 3 || !has_pressure_variation(pressures) {
+    if !is_solid {
+        let smooth = smooth_freehand_points(points, pressures);
         let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
         draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
         FREEHAND_OUTLINE_CACHE.with(|cache| {
@@ -3359,7 +3506,7 @@ fn draw_smooth_freehand(
                     updated_at: el.updated_at,
                     point_len: n,
                     base_w_x100,
-                    simulate_pressure: use_ribbon,
+                    simulate_pressure: cache_flag,
                     outline: CachedFreehandOutline::Centerline { pts },
                 },
             );
@@ -3367,17 +3514,8 @@ fn draw_smooth_freehand(
         return;
     }
 
-    let (left_pts, right_pts, start_cap, end_cap) = build_pressure_ribbon_local(&smooth, base_w);
-    draw_ribbon_path(
-        ctx,
-        el.x,
-        el.y,
-        &left_pts,
-        &right_pts,
-        start_cap,
-        end_cap,
-        stroke_color,
-    );
+    let outline = get_perfect_freehand_outline(points, pressures, base_w, enable_thinning, true);
+    draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
     FREEHAND_OUTLINE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if map.len() >= MAX_FREEHAND_CACHE {
@@ -3390,13 +3528,8 @@ fn draw_smooth_freehand(
                 updated_at: el.updated_at,
                 point_len: n,
                 base_w_x100,
-                simulate_pressure: use_ribbon,
-                outline: CachedFreehandOutline::Ribbon {
-                    left: left_pts,
-                    right: right_pts,
-                    start_cap,
-                    end_cap,
-                },
+                simulate_pressure: cache_flag,
+                outline: CachedFreehandOutline::Polygon { pts: outline },
             },
         );
     });
