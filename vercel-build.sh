@@ -6,7 +6,7 @@ export CARGO_HOME="$cache_dir/cargo"
 export RUSTUP_HOME="$cache_dir/rustup"
 # Keep old ThinLTO artifacts out of the new WebAssembly release build.
 export CARGO_TARGET_DIR="$cache_dir/target-v2"
-export CARGO_INCREMENTAL=0 CARGO_NET_RETRY=3
+export CARGO_INCREMENTAL=1 CARGO_NET_RETRY=3
 export PATH="$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH"
 
 # Match the pinned channel in rust-toolchain.toml so rustup never downloads a second toolchain.
