@@ -6923,6 +6923,19 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Double-click to edit existing text element (or create text on blank canvas)
     let on_dblclick = move |ev: web_sys::MouseEvent| {
+        let cur_tool = active_tool
+            .try_get_untracked()
+            .unwrap_or(WhiteboardTool::Select);
+        if matches!(
+            cur_tool,
+            WhiteboardTool::Pencil
+                | WhiteboardTool::Eraser
+                | WhiteboardTool::Laser
+                | WhiteboardTool::BucketFill
+                | WhiteboardTool::Hand
+        ) {
+            return;
+        }
         let Some(nb) = notebook.try_get_untracked() else {
             return;
         };
@@ -7660,21 +7673,32 @@ pub fn WhiteboardView() -> impl IntoView {
                                 } else {
                                     false
                                 };
+                                let cur_tool = active_tool
+                                    .try_get_untracked()
+                                    .unwrap_or(WhiteboardTool::Select);
+                                let allow_ctx_select = matches!(
+                                    cur_tool,
+                                    WhiteboardTool::Select | WhiteboardTool::Lasso
+                                );
                                 let has_sel = if inside_current_sel_box {
                                     true
-                                } else if let Some(hit) = hit_test_page(page, wx, wy) {
-                                    if !cur_sel.contains(&hit.id) {
-                                        let mut next_sel = HashSet::new();
-                                        next_sel.insert(hit.id.clone());
-                                        expand_group_selection(page, &mut next_sel);
-                                        let _ = selected_ids.try_set(next_sel);
+                                } else if allow_ctx_select {
+                                    if let Some(hit) = hit_test_page(page, wx, wy) {
+                                        if !cur_sel.contains(&hit.id) {
+                                            let mut next_sel = HashSet::new();
+                                            next_sel.insert(hit.id.clone());
+                                            expand_group_selection(page, &mut next_sel);
+                                            let _ = selected_ids.try_set(next_sel);
+                                        }
+                                        true
+                                    } else {
+                                        if !cur_sel.is_empty() {
+                                            let _ = selected_ids.try_set(HashSet::new());
+                                        }
+                                        false
                                     }
-                                    true
                                 } else {
-                                    if !cur_sel.is_empty() {
-                                        let _ = selected_ids.try_set(HashSet::new());
-                                    }
-                                    false
+                                    !cur_sel.is_empty()
                                 };
                                 let menu_w = 264.0;
                                 let menu_h = if has_sel { 530.0 } else { 392.0 };
