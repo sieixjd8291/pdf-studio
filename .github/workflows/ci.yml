@@ -5,12 +5,53 @@ on:
     branches: [rust-branch, main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  compile-and-deploy-check:
-    name: Rust compile, WASM & preview build
+  wasm-build:
+    name: WASM check & production build (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm-build
+
+      - name: Cache xtask prebuilt binaries (wasm-bindgen, trunk, tailwindcss)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/bin/trunk
+            ~/.cargo/bin/tailwindcss
+          key: xtask-tools-${{ runner.os }}-${{ hashFiles('crates/pdf-studio-xtask/src/main.rs') }}
+
+      - name: Build production WASM bundle (-D warnings, single pass)
+        env:
+          RUSTFLAGS: "-D warnings"
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || secrets.NEXT_PUBLIC_SUPABASE_URL || '' }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || '' }}
+        run: cargo run --locked -p pdf-studio-xtask -- build-web
+
+      - name: Upload prebuilt dist/ for Vercel deploy
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/rust-branch' || github.ref == 'refs/heads/main')
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+          retention-days: 1
+
+  native-check-and-test:
+    name: Native check, unit tests & preview server
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,35 +65,71 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Check WASM frontend (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo check --locked --target wasm32-unknown-unknown -p pdf-studio-web
+        with:
+          shared-key: native
 
       - name: Check native workspace & Vercel router (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo check --locked --workspace --exclude pdf-studio-web
 
-      - name: Build production WASM bundle (Vercel parity)
-        run: cargo run --locked -p pdf-studio-xtask -- build-web
-
-      - name: Build preview server binary
-        run: cargo build --locked -p pdf-studio-server
-
-  unit-tests:
-    name: Workspace unit tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install pinned Rust toolchain
-        run: rustup show
-
-      - uses: Swatinem/rust-cache@v2
-
       - name: Run all workspace unit tests (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --locked --workspace --exclude pdf-studio-web
+
+      - name: Build preview server binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --locked -p pdf-studio-server
+
+  deploy-vercel:
+    name: Fast Vercel deploy (prebuilt WASM)
+    needs: [wasm-build, native-check-and-test]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/rust-branch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Vercel deploy secrets
+        id: check-secrets
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping auto-deploy: add VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID repo secrets to enable ~20-30s prebuilt deploys."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check-secrets.outputs.enabled == 'true'
+
+      - name: Download prebuilt dist/
+        if: steps.check-secrets.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+
+      - name: Install pinned Rust toolchain
+        if: steps.check-secrets.outputs.enabled == 'true'
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check-secrets.outputs.enabled == 'true'
+        with:
+          shared-key: native
+
+      - name: Deploy prebuilt bundle to Vercel
+        if: steps.check-secrets.outputs.enabled == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          PDF_STUDIO_PREBUILT_DIST: "1"
+        run: |
+          npx --yes vercel@latest pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx --yes vercel@latest build --prod --token="$VERCEL_TOKEN"
+          npx --yes vercel@latest deploy --prebuilt --prod --token="$VERCEL_TOKEN"
