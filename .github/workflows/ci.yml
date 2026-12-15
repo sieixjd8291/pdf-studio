@@ -5,12 +5,43 @@ on:
     branches: [rust-branch, main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  compile-and-deploy-check:
-    name: Rust compile, WASM & preview build
+  wasm-build:
+    name: WASM check & production build (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm-build
+
+      - name: Cache xtask prebuilt binaries (wasm-bindgen, trunk, tailwindcss)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/bin/trunk
+            ~/.cargo/bin/tailwindcss
+          key: xtask-tools-${{ runner.os }}-${{ hashFiles('crates/pdf-studio-xtask/src/main.rs') }}
+
+      - name: Build production WASM bundle (-D warnings, single pass)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo run --locked -p pdf-studio-xtask -- build-web
+
+  native-check-and-test:
+    name: Native check, unit tests & preview server
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,35 +55,20 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Check WASM frontend (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo check --locked --target wasm32-unknown-unknown -p pdf-studio-web
+        with:
+          shared-key: native
 
       - name: Check native workspace & Vercel router (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo check --locked --workspace --exclude pdf-studio-web
 
-      - name: Build production WASM bundle (Vercel parity)
-        run: cargo run --locked -p pdf-studio-xtask -- build-web
-
-      - name: Build preview server binary
-        run: cargo build --locked -p pdf-studio-server
-
-  unit-tests:
-    name: Workspace unit tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install pinned Rust toolchain
-        run: rustup show
-
-      - uses: Swatinem/rust-cache@v2
-
       - name: Run all workspace unit tests (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --locked --workspace --exclude pdf-studio-web
+
+      - name: Build preview server binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --locked -p pdf-studio-server

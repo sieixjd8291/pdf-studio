@@ -9,18 +9,27 @@ export CARGO_TARGET_DIR="$cache_dir/target-v2"
 export CARGO_INCREMENTAL=0 CARGO_NET_RETRY=3
 export PATH="$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH"
 
+# Match the pinned channel in rust-toolchain.toml so rustup never downloads a second toolchain.
+toolchain="stable"
+if [ -f "$PWD/rust-toolchain.toml" ]; then
+    pinned=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$PWD/rust-toolchain.toml" | head -n 1)
+    if [ -n "$pinned" ]; then
+        toolchain="$pinned"
+    fi
+fi
+
 if ! command -v cargo >/dev/null 2>&1; then
     mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
     installer="$CARGO_HOME/rustup-init.sh"
     trap 'rm -f "$installer"' EXIT
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$installer"
-    sh "$installer" -y --default-toolchain stable --target wasm32-unknown-unknown --profile minimal
+    sh "$installer" -y --default-toolchain "$toolchain" --target wasm32-unknown-unknown --profile minimal
     rm -f "$installer"
     trap - EXIT
 elif command -v rustup >/dev/null 2>&1 && ! rustup show active-toolchain >/dev/null 2>&1; then
     mkdir -p "$RUSTUP_HOME"
-    rustup toolchain install stable --target wasm32-unknown-unknown --profile minimal --no-self-update
-    rustup default stable
+    rustup toolchain install "$toolchain" --target wasm32-unknown-unknown --profile minimal --no-self-update
+    rustup default "$toolchain"
 fi
 
 if [ -f "$PWD/Cargo.lock" ]; then
