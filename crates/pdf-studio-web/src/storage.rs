@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)] // The live notebook switches to this API in the sync integration step.
+pub mod whiteboard_v2;
+
 pub const SETTINGS_STORAGE_KEY: &str = "pdf-studio-settings";
 pub const GEMINI_KEY_STORAGE_KEY: &str = "pdf-studio-gemini-key";
 pub const GEMINI_KEY_EVENT: &str = "pdf-studio-gemini-key-change";
@@ -1038,6 +1042,7 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
                 })
             });
             if had_inline {
+                // Keep the source intact until the v2 transaction has committed.
                 offload_notebook_media_in_place(&mut ws);
 
             }
@@ -1047,6 +1052,7 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn save_local_notebook(state: &pdf_studio_core::whiteboard::NotebookWorkspace) {
     let compact = compact_notebook_for_storage(state);
     if let Ok(json) = serde_json::to_string(&compact) {

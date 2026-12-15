@@ -12,6 +12,10 @@ use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::toast::use_toast;
 use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
+#[cfg(target_arch = "wasm32")]
+use crate::storage::whiteboard_v2 as chunks;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::storage::save_local_notebook;
 use crate::storage::{
     cache_wb_asset_bytes, compute_wb_asset_id, decode_base64_data_url, encode_bytes_to_data_url,
     get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync,
@@ -1736,6 +1740,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     tombs,
                     last_cloud_etag.get_value(),
                     move |res| {
+                        if cache_epoch.try_get_value() != Some(epoch) { return; }
                         if !auth
                             .user
                             .try_get_untracked()
@@ -1789,6 +1794,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                                 upload_in_flight.set_value(false);
                                 if local_dirty_rev.get_value() == expected_rev {
+                                    #[cfg(target_arch = "wasm32")]
+                                    if let Some(revision) = pending.as_deref() {
+                                        chunks::confirm_upload(&uid, revision);
+                                    }
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
                                 }
@@ -1815,6 +1824,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let flush_before_unload = move || {
+        if !cache_ready.get_untracked() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
         if let Some(win) = web_sys::window() {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
@@ -1955,8 +1965,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 let pull_in_flight_inner = pull_in_flight.clone();
                 let active_fh_inner = active_fh_sync.clone();
                 let drag_inner = drag_sync.clone();
+                let epoch = cache_epoch.get_value();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match load_cloud_notebook_conditional(&uid, known_etag.as_deref()).await {
+                    let response = load_cloud_notebook_conditional(&uid, known_etag.as_deref()).await;
+                    if cache_epoch.try_get_value() != Some(epoch) { return; }
+                    match response {
                         CloudNotebookFetch::Updated {
                             notebook: cloud_nb,
                             tombstones: mut cloud_tombs,

@@ -4,6 +4,7 @@ Preview: `sh scripts/preview.sh` (auto-installs pinned Rust from `rust-toolchain
 Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust (`--locked`, keep `Cargo.lock` synced if deps change).
 
 ## Key Files
+- `crates/pdf-studio-core/src/whiteboard_codec.rs` — WBPG v2 page codec, manifest and storage-only asset references.
 - `crates/pdf-studio-core/src/whiteboard.rs` — Whiteboard/notebook data models & stroke types.
 - `crates/pdf-studio-web/src/tools/whiteboard/mod.rs` — Whiteboard UI, pointer events, PDF import, sync state.
 - `crates/pdf-studio-web/src/tools/whiteboard/renderer.rs` — Canvas rendering & freehand stroke smoothing/drawing.
@@ -11,7 +12,7 @@ Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust 
 - `crates/pdf-studio-web/src/tools/whiteboard/sidebar.rs` — Notebook/page sidebar & page management.
 - `crates/pdf-studio-web/src/browser/pdf.rs` — Browser PDF.js interop & page rendering.
 - `crates/pdf-studio-web/src/pdf_interop.rs` — PDF loading/page extraction helpers.
-- `crates/pdf-studio-web/src/storage.rs` — IndexedDB/local persistence.
+- `crates/pdf-studio-web/src/storage.rs` — legacy persistence and asset cache; `storage/whiteboard_v2.rs` — scoped IndexedDB chunks and queue.
 - `crates/pdf-studio-web/src/supabase.rs` — Cloud sync & Supabase storage/DB calls.
 
 - `crates/pdf-studio-core/src/whiteboard_codec.rs` — WBPG v2 frames and SHA-256 references.

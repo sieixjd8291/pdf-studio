@@ -1,5 +1,8 @@
 # TODO Continuation — Lossless Compressed Per-Page Delta Sync for Whiteboard Notebooks
 
+## Resume here — new account
+Open `sieixjd8291/pdf-studio` on **`v0/whiteboard-chunks`** (base: `rust-branch`, last code commit: `05c1f58`). Read `AGENTS.md` first. Tasks 1–3 are implemented; Tasks 5–6 are partially implemented. **Start with Task 4**, then finish 5 and 6 below. Keep v1 available for rollback.
+
 ## Goal
 Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebook storage & cloud sync architecture in `pdf-studio` (pure Rust + Leptos WASM + existing Supabase `workspace-files` Storage & Realtime).
 
