@@ -5942,7 +5942,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   top: 10px;
   left: 12px;
   right: 12px;
-  z-index: 24;
+  z-index: 36;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
@@ -6007,6 +6007,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   color: var(--ink);
   cursor: pointer;
   flex-shrink: 0;
+  touch-action: manipulation;
   transition: background var(--t), color var(--t), border-color var(--t);
 }
 .wb-dock-btn:hover {
@@ -6101,12 +6102,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
 .wb-menu-wrap {
   position: relative;
+  z-index: 50;
 }
 .wb-menu-icon-btn {
   width: 34px;
   height: 34px;
   padding: 0;
   justify-content: center;
+  touch-action: manipulation;
 }
 .wb-menu {
   position: absolute;
@@ -6126,7 +6129,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   display: flex;
   flex-direction: column;
   gap: 2px;
-  z-index: 40;
+  z-index: 70;
   font-size: 12px;
 }
 .wb-menu::-webkit-scrollbar {
@@ -6297,6 +6300,29 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+.wb-width-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.wb-width-slider-row .wb-range {
+  flex: 1;
+  min-width: 0;
+}
+.wb-brush-num {
+  width: 48px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-align: center;
+  flex-shrink: 0;
 }
 .wb-prop-label {
   display: flex;
@@ -6504,6 +6530,11 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   color: var(--ink);
   font-size: 11.5px;
   cursor: pointer;
+  touch-action: manipulation;
+}
+.wb-ctrl-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .wb-ctrl-btn:hover:not(:disabled) {
   background: var(--muted);
@@ -6517,6 +6548,43 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
   font-weight: 500;
+}
+.wb-zoom-menu {
+  position: absolute;
+  bottom: 56px;
+  top: auto;
+  left: 12px;
+  right: auto;
+  width: 212px;
+  z-index: 75;
+}
+.wb-zoom-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+.wb-zoom-preset-btn {
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
+}
+.wb-zoom-preset-btn:hover {
+  background: var(--muted);
+}
+.wb-zoom-preset-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: transparent;
 }
 
 /* Bottom-right status & Zen/View badges */
@@ -6867,10 +6935,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   z-index: 40;
 }
 .wb-more-menu {
-  top: calc(100% + 8px);
-  right: 0;
-  min-width: 210px;
-  z-index: 60;
+  position: absolute;
+  top: 58px;
+  bottom: auto;
+  left: 50%;
+  right: auto;
+  transform: translateX(88px);
+  width: 224px;
+  z-index: 75;
 }
 
 /* Scroll back to content pill */
@@ -7154,15 +7226,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     scrollbar-width: none;
     z-index: 22;
   }
-  /* Ensure Zoom popover menu inside top-mounted HUD opens cleanly without overflow-x clipping */
-  .wb-bottom-left .wb-menu {
-    position: fixed !important;
-    top: 98px !important;
-    bottom: auto !important;
-    left: 50% !important;
-    right: auto !important;
+  /* Stage-level Zoom popover opens cleanly below top-mounted HUD without clipping */
+  .wb-zoom-menu {
+    position: absolute;
+    top: 52px;
+    bottom: auto;
+    left: 50%;
+    right: auto;
     transform: translateX(-50%);
-    z-index: 60;
+    z-index: 75;
   }
   .wb-pill-group {
     padding: 2px;
@@ -7222,14 +7294,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     max-width: calc(100vw - 24px);
     max-height: min(60dvh, calc(100dvh - 140px));
   }
-  /* Open More-tools menu upward above the bottom dock so overflow-x:auto never clips it */
+  /* Open stage-level More-tools menu upward above the bottom dock without clipping */
   .wb-more-menu {
-    position: fixed !important;
-    top: auto !important;
-    bottom: calc(64px + env(safe-area-inset-bottom, 0px)) !important;
-    right: 12px !important;
-    left: auto !important;
-    z-index: 65;
+    position: absolute;
+    top: auto;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    right: 12px;
+    left: auto;
+    transform: none;
+    z-index: 75;
   }
   .wb-minimap-canvas {
     width: 140px;
@@ -7238,7 +7311,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 
 /* Tablets & Phones ONLY (touch devices + portrait tablets/phones; never PC/laptop):
-   Compact single-row horizontal formatting ribbon for stroke/style properties */
+   Revamped spacious horizontal formatting toolbar for stroke/style properties */
 @media (hover: none) and (pointer: coarse), (orientation: portrait) and (max-width: 1180px) {
   .wb-props {
     position: absolute;
@@ -7250,11 +7323,13 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     width: fit-content;
     max-width: calc(100% - 20px);
     height: auto;
-    max-height: 54px;
+    max-height: none;
     margin: 0;
-    padding: 6px 10px;
-    border-radius: 14px;
-    z-index: 28;
+    padding: 8px 14px;
+    border-radius: 16px;
+    z-index: 24;
+    border: 1px solid color-mix(in srgb, var(--line) 90%, transparent);
+    background: color-mix(in srgb, var(--surface) 97%, transparent);
     box-shadow: var(--shadow-lg);
     flex-direction: row;
     align-items: center;
@@ -7262,8 +7337,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     overflow-x: auto;
     overflow-y: hidden;
     -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
     scrollbar-width: none;
-    gap: 10px;
+    gap: 14px;
   }
   .wb-props::-webkit-scrollbar {
     display: none;
@@ -7271,9 +7347,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .wb-props .wb-prop-group {
     flex-direction: row;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
-    padding-right: 10px;
+    scroll-snap-align: start;
+    padding-right: 14px;
     border-right: 1px solid var(--line);
   }
   .wb-props .wb-prop-group:last-child {
@@ -7281,36 +7358,69 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     padding-right: 0;
   }
   .wb-props .wb-prop-label {
-    font-size: 10.5px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
     margin-bottom: 0;
     white-space: nowrap;
-    gap: 4px;
+    gap: 5px;
     flex-shrink: 0;
   }
   .wb-props .wb-swatches {
     flex-wrap: nowrap;
-    gap: 4px;
+    align-items: center;
+    gap: 6px;
     flex-shrink: 0;
+  }
+  .wb-props .wb-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    touch-action: manipulation;
+  }
+  .wb-props .wb-color-trigger {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    touch-action: manipulation;
+  }
+  .wb-props .wb-swatch-sep {
+    height: 22px;
+    margin: 0 2px;
   }
   .wb-props .wb-seg {
     flex-wrap: nowrap;
     flex-shrink: 0;
     width: auto;
+    gap: 3px;
+    padding: 2px;
+    border-radius: 10px;
   }
   .wb-props .wb-seg-btn {
-    height: 28px;
-    min-height: 28px;
-    min-width: 28px;
-    padding: 0 7px;
-    font-size: 11px;
+    height: 32px;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    flex-shrink: 0;
+    touch-action: manipulation;
+  }
+  .wb-props .wb-width-slider-row {
+    margin-top: 0;
+    gap: 8px;
     flex-shrink: 0;
   }
   .wb-props input[type="range"] {
-    width: 72px;
+    width: 88px;
+    height: 28px;
     flex-shrink: 0;
   }
   .wb-props .wb-brush-num {
-    width: 38px;
+    width: 44px;
+    height: 30px;
+    border-radius: 8px;
+    font-size: 11.5px;
     flex-shrink: 0;
   }
 }
@@ -7376,14 +7486,37 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     bottom: 58px;
     right: 8px;
   }
+  .wb-zoom-menu {
+    top: 46px;
+  }
   .wb-more-menu {
-    bottom: calc(58px + env(safe-area-inset-bottom, 0px)) !important;
-    right: 8px !important;
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+    right: 8px;
   }
   .wb-props {
     top: 48px;
     max-width: calc(100% - 16px);
-    padding: 5px 8px;
+    padding: 7px 10px;
+    gap: 10px;
+    border-radius: 14px;
+  }
+  .wb-props .wb-prop-group {
+    gap: 6px;
+    padding-right: 10px;
+  }
+  .wb-props .wb-swatch,
+  .wb-props .wb-color-trigger {
+    width: 24px;
+    height: 24px;
+  }
+  .wb-props .wb-seg-btn {
+    height: 30px;
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0 6px;
+  }
+  .wb-props input[type="range"] {
+    width: 72px;
   }
   .wb-eraser-bar {
     top: 48px;
