@@ -26,10 +26,78 @@ pub enum AssetLoadStatus {
 enum CachedFreehandOutline {
     Polygon {
         pts: Vec<(f64, f64)>,
+        path2d: Option<JsValue>,
     },
     Centerline {
         pts: Vec<(f64, f64)>,
+        path2d: Option<JsValue>,
     },
+}
+
+fn make_path2d_from_svg_d(d: &str) -> Option<JsValue> {
+    if d.is_empty() {
+        return None;
+    }
+    let global = js_sys::global();
+    let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("Path2D"))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    let args = js_sys::Array::of1(&JsValue::from_str(d));
+    js_sys::Reflect::construct(&ctor, &args).ok()
+}
+
+fn build_polygon_path2d(pts: &[(f64, f64)]) -> Option<JsValue> {
+    let d = pf_polygon_to_svg_d(0.0, 0.0, pts);
+    make_path2d_from_svg_d(&d)
+}
+
+fn build_centerline_path2d(pts: &[(f64, f64)]) -> Option<JsValue> {
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    use std::fmt::Write;
+    let mut d = String::with_capacity(n * 22);
+    let _ = write!(d, "M {:.2} {:.2}", pts[0].0, pts[0].1);
+    if n == 2 {
+        let _ = write!(d, " L {:.2} {:.2}", pts[1].0, pts[1].1);
+    } else {
+        let _ = write!(
+            d,
+            " L {:.2} {:.2}",
+            (pts[0].0 + pts[1].0) * 0.5,
+            (pts[0].1 + pts[1].1) * 0.5
+        );
+        for i in 1..n - 1 {
+            let cx = pts[i].0;
+            let cy = pts[i].1;
+            let nx = (pts[i].0 + pts[i + 1].0) * 0.5;
+            let ny = (pts[i].1 + pts[i + 1].1) * 0.5;
+            let _ = write!(d, " Q {:.2} {:.2} {:.2} {:.2}", cx, cy, nx, ny);
+        }
+        let last = pts[n - 1];
+        let _ = write!(d, " L {:.2} {:.2}", last.0, last.1);
+    }
+    make_path2d_from_svg_d(&d)
+}
+
+fn ctx_fill_path2d(ctx: &CanvasRenderingContext2d, path: &JsValue) -> bool {
+    if let Ok(fill_fn) = js_sys::Reflect::get(ctx.as_ref(), &JsValue::from_str("fill")) {
+        if let Ok(func) = fill_fn.dyn_into::<js_sys::Function>() {
+            return func.call1(ctx.as_ref(), path).is_ok();
+        }
+    }
+    false
+}
+
+fn ctx_stroke_path2d(ctx: &CanvasRenderingContext2d, path: &JsValue) -> bool {
+    if let Ok(stroke_fn) = js_sys::Reflect::get(ctx.as_ref(), &JsValue::from_str("stroke")) {
+        if let Ok(func) = stroke_fn.dyn_into::<js_sys::Function>() {
+            return func.call1(ctx.as_ref(), path).is_ok();
+        }
+    }
+    false
 }
 
 struct FreehandCacheEntry {
@@ -3472,11 +3540,30 @@ fn draw_smooth_freehand(
                 && entry.simulate_pressure == cache_flag
             {
                 match &entry.outline {
-                    CachedFreehandOutline::Centerline { pts } if !is_solid => {
+                    CachedFreehandOutline::Centerline { pts, path2d } if !is_solid => {
+                        if let Some(p2d) = path2d {
+                            let _ = ctx.translate(el.x, el.y);
+                            ctx.set_stroke_style_str(stroke_color);
+                            ctx.set_line_width(base_w);
+                            let ok = ctx_stroke_path2d(ctx, p2d);
+                            let _ = ctx.translate(-el.x, -el.y);
+                            if ok {
+                                return true;
+                            }
+                        }
                         draw_centerline_xy(ctx, el.x, el.y, pts, base_w, stroke_color);
                         return true;
                     }
-                    CachedFreehandOutline::Polygon { pts } if is_solid => {
+                    CachedFreehandOutline::Polygon { pts, path2d } if is_solid => {
+                        if let Some(p2d) = path2d {
+                            let _ = ctx.translate(el.x, el.y);
+                            ctx.set_fill_style_str(stroke_color);
+                            let ok = ctx_fill_path2d(ctx, p2d);
+                            let _ = ctx.translate(-el.x, -el.y);
+                            if ok {
+                                return true;
+                            }
+                        }
                         draw_pf_polygon_path(ctx, el.x, el.y, pts, stroke_color);
                         return true;
                     }
@@ -3493,7 +3580,20 @@ fn draw_smooth_freehand(
     if !is_solid {
         let smooth = smooth_freehand_points(points, pressures);
         let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
-        draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
+        let path2d = build_centerline_path2d(&pts);
+        let drawn_p2d = if let Some(ref p2d) = path2d {
+            let _ = ctx.translate(el.x, el.y);
+            ctx.set_stroke_style_str(stroke_color);
+            ctx.set_line_width(base_w);
+            let ok = ctx_stroke_path2d(ctx, p2d);
+            let _ = ctx.translate(-el.x, -el.y);
+            ok
+        } else {
+            false
+        };
+        if !drawn_p2d {
+            draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
+        }
         FREEHAND_OUTLINE_CACHE.with(|cache| {
             let mut map = cache.borrow_mut();
             if map.len() >= MAX_FREEHAND_CACHE {
@@ -3507,7 +3607,7 @@ fn draw_smooth_freehand(
                     point_len: n,
                     base_w_x100,
                     simulate_pressure: cache_flag,
-                    outline: CachedFreehandOutline::Centerline { pts },
+                    outline: CachedFreehandOutline::Centerline { pts, path2d },
                 },
             );
         });
@@ -3515,7 +3615,19 @@ fn draw_smooth_freehand(
     }
 
     let outline = get_perfect_freehand_outline(points, pressures, base_w, enable_thinning, true);
-    draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
+    let path2d = build_polygon_path2d(&outline);
+    let drawn_p2d = if let Some(ref p2d) = path2d {
+        let _ = ctx.translate(el.x, el.y);
+        ctx.set_fill_style_str(stroke_color);
+        let ok = ctx_fill_path2d(ctx, p2d);
+        let _ = ctx.translate(-el.x, -el.y);
+        ok
+    } else {
+        false
+    };
+    if !drawn_p2d {
+        draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
+    }
     FREEHAND_OUTLINE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if map.len() >= MAX_FREEHAND_CACHE {
@@ -3529,7 +3641,7 @@ fn draw_smooth_freehand(
                 point_len: n,
                 base_w_x100,
                 simulate_pressure: cache_flag,
-                outline: CachedFreehandOutline::Polygon { pts: outline },
+                outline: CachedFreehandOutline::Polygon { pts: outline, path2d },
             },
         );
     });

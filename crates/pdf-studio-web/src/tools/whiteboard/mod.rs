@@ -138,7 +138,7 @@ enum DragAction {
 
 fn canvas_dpr() -> f64 {
     web_sys::window()
-        .map(|w| w.device_pixel_ratio().clamp(1.0, 4.0))
+        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.0))
         .unwrap_or(1.0)
 }
 
@@ -2205,6 +2205,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let active_fh_rc = active_freehand.clone();
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
+        let rect_rc = cached_canvas_rect.clone();
         move || {
             if active_fh_rc.borrow().is_some() {
                 return;
@@ -2218,9 +2219,14 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let rect = main_canvas.get_bounding_client_rect();
-            let css_w = rect.width().max(1.0);
-            let css_h = rect.height().max(1.0);
+            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
+                (cw.max(1.0), ch.max(1.0))
+            } else {
+                let rect = main_canvas.get_bounding_client_rect();
+                let val = (rect.left(), rect.top(), rect.width().max(1.0), rect.height().max(1.0));
+                *rect_rc.borrow_mut() = Some(val);
+                (val.2, val.3)
+            };
             let dpr = canvas_dpr();
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
@@ -2291,6 +2297,16 @@ pub fn WhiteboardView() -> impl IntoView {
         let rect_rc = cached_canvas_rect.clone();
         let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let slot_clone = slot.clone();
+        let fade_cb: Rc<Closure<dyn FnMut()>> = {
+            let flag = fade_raf_rc.clone();
+            let next_slot = slot_clone.clone();
+            Rc::new(Closure::new(move || {
+                *flag.borrow_mut() = false;
+                if let Some(func) = next_slot.borrow().as_ref().cloned() {
+                    func();
+                }
+            }))
+        };
         let f: Rc<dyn Fn()> = Rc::new(move || {
             if active_fh_rc.borrow().is_some() {
                 return;
@@ -2362,17 +2378,8 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
                 *fade_raf_rc.borrow_mut() = true;
-                let flag = fade_raf_rc.clone();
-                let next_slot = slot_clone.clone();
                 if let Some(win) = web_sys::window() {
-                    let cb = Closure::once(move || {
-                        *flag.borrow_mut() = false;
-                        if let Some(func) = next_slot.borrow().as_ref().cloned() {
-                            func();
-                        }
-                    });
-                    let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-                    cb.forget();
+                    let _ = win.request_animation_frame(fade_cb.as_ref().as_ref().unchecked_ref());
                 }
             }
         });
@@ -2382,38 +2389,30 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let schedule_redraw = {
         let raf_flag = raf_pending.clone();
-        let drag_rc = drag_state.clone();
-        let active_fh_rc = active_freehand.clone();
-        let laser_rc = laser_trail.clone();
-        let eraser_rc = eraser_trail.clone();
-        let hover_rc = hover_cursor.clone();
-        let mm_tf = minimap_transform.clone();
-        let need_img_rc = Arc::clone(&ensure_image_asset_hydrated);
-        let need_pdf_rc = Arc::clone(&request_pdf_page_render);
-        move || {
-            if *raf_flag.borrow() {
+        let rect_rc = cached_canvas_rect.clone();
+        let flag_inner = raf_flag.clone();
+        let drag_inner = drag_state.clone();
+        let active_fh_inner = active_freehand.clone();
+        let laser_inner = laser_trail.clone();
+        let eraser_inner = eraser_trail.clone();
+        let hover_inner = hover_cursor.clone();
+        let mm_tf_inner = minimap_transform.clone();
+        let need_img_inner = Arc::clone(&ensure_image_asset_hydrated);
+        let need_pdf_inner = Arc::clone(&request_pdf_page_render);
+        let raf_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
+            *flag_inner.borrow_mut() = false;
+            let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
-            }
-            *raf_flag.borrow_mut() = true;
-            let flag_inner = raf_flag.clone();
-            let drag_inner = drag_rc.clone();
-            let active_fh_inner = active_fh_rc.clone();
-            let laser_inner = laser_rc.clone();
-            let eraser_inner = eraser_rc.clone();
-            let hover_inner = hover_rc.clone();
-            let mm_tf_inner = mm_tf.clone();
-            let need_img_inner = Arc::clone(&need_img_rc);
-            let need_pdf_inner = Arc::clone(&need_pdf_rc);
-            if let Some(win) = web_sys::window() {
-                let cb = Closure::once(move || {
-                    *flag_inner.borrow_mut() = false;
-                    let Some(canvas) = canvas_ref.get_untracked() else {
-                        return;
-                    };
-                    let rect = canvas.get_bounding_client_rect();
-                    let css_w = rect.width().max(1.0);
-                    let css_h = rect.height().max(1.0);
-                    let dpr = canvas_dpr();
+            };
+            let (css_w, css_h) = if let Some((_, _, cw, ch)) = *rect_rc.borrow() {
+                (cw.max(1.0), ch.max(1.0))
+            } else {
+                let rect = canvas.get_bounding_client_rect();
+                let val = (rect.left(), rect.top(), rect.width().max(1.0), rect.height().max(1.0));
+                *rect_rc.borrow_mut() = Some(val);
+                (val.2, val.3)
+            };
+            let dpr = canvas_dpr();
 
                     let _ = notebook.try_with_untracked(|nb| {
                         let blank_page = WhiteboardPage::new_draft(
@@ -2616,32 +2615,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             })),
                         };
                         render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                        let is_clean_scene = !is_panning
-                            && wheel_sync_timer.get_value().is_none()
-                            && sel.is_empty()
-                            && marquee.is_none()
-                            && lasso_snap.is_none()
-                            && laser_snap.is_empty()
-                            && (overlay_canvas_opt.is_some() || eraser_snap.is_empty())
-                            && edit_id.is_none()
-                            && crop_id.is_none()
-                            && binding_hi.is_none();
-                        if is_clean_scene {
-                            pan_cache_canvas.update_value(|cache| {
-                                snapshot_canvas_to_cache(canvas_el, cache);
-                            });
-                            scene_cache_sig.set_value(Some((
-                                page.id.clone(),
-                                (page.camera.x * 100.0).round() as i64,
-                                (page.camera.y * 100.0).round() as i64,
-                                (page.camera.zoom * 1000.0).round() as i64,
-                                canvas_el.width(),
-                                canvas_el.height(),
-                                dark,
-                            )));
-                        } else {
-                            scene_cache_sig.set_value(None);
-                        }
+                        scene_cache_sig.set_value(None);
                         let want_scroll_back = !page.elements.is_empty()
                             && !has_visible_elements_in_viewport(page, css_w, css_h);
                         if show_scroll_back.try_get_untracked().unwrap_or(false) != want_scroll_back {
@@ -2673,7 +2647,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                 render_cursor_to_overlay(&cc, css_w, css_h, dpr, brush_cursor, dark);
                             }
                         }
-                        if minimap_open.try_get_untracked().unwrap_or(false) {
+                        let is_gesturing = is_panning
+                            || wheel_sync_timer.get_value().is_some()
+                            || !matches!(&*drag_inner.borrow(), DragAction::None);
+                        if !is_gesturing && minimap_open.try_get_untracked().unwrap_or(false) {
                             if let Some(mm_canvas) = minimap_ref.get_untracked() {
                                 let tf = render_minimap(&mm_canvas, page, css_w, css_h, dark);
                                 *mm_tf_inner.borrow_mut() = tf;
@@ -2685,9 +2662,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         }
                     });
-                });
-                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-                cb.forget();
+        }));
+        move || {
+            if *raf_flag.borrow() {
+                return;
+            }
+            *raf_flag.borrow_mut() = true;
+            if let Some(win) = web_sys::window() {
+                let _ = win.request_animation_frame(raf_cb.as_ref().as_ref().unchecked_ref());
             }
         }
     };
@@ -3491,6 +3473,7 @@ pub fn WhiteboardView() -> impl IntoView {
     // Window listeners: theme sync, resize redraw, full Excalidraw keyboard shortcuts
     {
         let redraw_res = schedule_redraw.clone();
+        let rect_res = cached_canvas_rect.clone();
         let undo_kb = do_undo.clone();
         let redo_kb = do_redo.clone();
         let del_kb = delete_selected.clone();
@@ -3510,6 +3493,7 @@ pub fn WhiteboardView() -> impl IntoView {
             );
 
             let on_resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                *rect_res.borrow_mut() = None;
                 redraw_res();
             });
             let _ = win.add_event_listener_with_callback(
@@ -5220,15 +5204,8 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let is_idle = matches!(&*drag_rc.borrow(), DragAction::None);
-            let (rect_left, rect_top, rect_w, rect_h) = if !is_idle {
-                if let Some(cached) = *rect_rc.borrow() {
-                    cached
-                } else {
-                    let r = canvas.get_bounding_client_rect();
-                    let val = (r.left(), r.top(), r.width().max(1.0), r.height().max(1.0));
-                    *rect_rc.borrow_mut() = Some(val);
-                    val
-                }
+            let (rect_left, rect_top, rect_w, rect_h) = if let Some(cached) = *rect_rc.borrow() {
+                cached
             } else {
                 let r = canvas.get_bounding_client_rect();
                 let val = (r.left(), r.top(), r.width().max(1.0), r.height().max(1.0));
