@@ -251,15 +251,35 @@ pub fn decompress_page(id: &str, meta: &PageChunkMeta, bytes: &[u8]) -> Result<W
         return Err("Page hash mismatch".into());
     }
     let page = decode_page_chunk(&frame)?;
-    if page.id != id || page.updated_at != meta.updated_at || page_asset_refs(&page) != meta.assets {
+    if page.id != id || page.updated_at != meta.updated_at || page_asset_refs(&page).keys().ne(meta.assets.keys()) {
         return Err("Page metadata mismatch".into());
     }
     Ok(page)
 }
 
 // Storage-only URLs preserve existing cloud asset IDs and PDF page indices.
-fn page_asset_refs(page: &WhiteboardPage) -> BTreeMap<String, String> {
+pub fn is_asset_hash(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn page_asset_refs(page: &WhiteboardPage) -> BTreeMap<String, String> {
     let mut refs = BTreeMap::new();
+    for element in &page.elements {
+        let mut include = |id: &Option<String>, mime: &str| {
+            if let Some(hash) = id.as_deref().filter(|id| is_asset_hash(id)) {
+                refs.insert(hash.to_owned(), mime.to_owned());
+            }
+        };
+        match &element.kind {
+            ElementKind::Image { asset_id, .. } => include(asset_id, "image/*"),
+            ElementKind::PdfDocument { asset_id, cover_asset_id, .. } => {
+                include(asset_id, "application/pdf");
+                include(cover_asset_id, "image/*");
+            }
+            ElementKind::FileCard { asset_id, mime, .. } => include(asset_id, mime),
+            _ => {}
+        }
+    }
     for element in &page.elements {
         let urls = match &element.kind {
             ElementKind::Image { data_url, .. } => std::slice::from_ref(data_url),
@@ -277,7 +297,7 @@ fn page_asset_refs(page: &WhiteboardPage) -> BTreeMap<String, String> {
 
 pub fn asset_reference(url: &str) -> Option<(&str, &str)> {
     let (hash, mime) = url.strip_prefix("wb-asset:")?.split_once(';')?;
-    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && valid_mime(mime))
+    (is_asset_hash(hash) && valid_mime(mime))
         .then_some((hash, mime))
 }
 

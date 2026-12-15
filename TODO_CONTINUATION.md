@@ -39,13 +39,13 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - Implement `encode_page_chunk(&WhiteboardPage) -> Vec<u8>` and `decode_page_chunk(&[u8]) -> Result<WhiteboardPage, String>` with full round-trip fidelity (non-stroke fields exact, stroke coords within `<= 0.05 px`).
   - Implement deterministic `compute_content_hash(bytes: &[u8]) -> String` (hex SHA-256) for both page chunks and deduplicated assets.
 
-- [ ] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
+- [x] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
   - Audit `WhiteboardPage` / `ElementKind::Image` / PDF background page fields in `whiteboard.rs` for any inline base64/data-URL blobs.
   - Add optional `asset_hash: Option<String>` (SHA-256 hex) reference on image/PDF-backed elements and page PDF references, while keeping backward-compatible deserialization (`#[serde(default)]`) for existing inline `data_url` / `src` fields.
   - Add helper `extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>, String)>` (returns `(sha256_hex, raw_bytes, mime_type)`) that strips heavy binary payloads out of the page struct and replaces them with `asset_hash` references.
   - Ensure identical images/PDFs/templates imported across multiple pages produce the exact same `sha256_hex` and are stored only once.
 
-- [ ] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
+- [x] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
   - Create an IndexedDB database `pdf_studio_whiteboard_v2` with 4 object stores:
     1. `manifest` (key `"current"` -> `ChunkedNotebookManifest`)
     2. `pages` (key `page_id` -> gzipped `WBPG` bytes + `hash`)
@@ -94,6 +94,5 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 
 ## Changes & Status
 - **Task 1 implemented, compilation pending:** `whiteboard_codec.rs` adds WBPG v2, gzip, SHA-256, manifest with trash refs and global page order. Cargo unavailable here; verify locked build and round trips in Rust environment. Quantization is not bit-exact.
-- **Task 2 partial:** `extract_inline_assets` deduplicates base64 image/PDF data on a storage copy, retaining existing asset IDs and using `wb-asset:<hash>;<mime>` in image URLs and indexed PDF preview slots. No separate PDF field on WhiteboardPage. `compress_page` expects extraction first. Existing runtime is unchanged.
-- **Tasks 2–3 partial:** Added hash-verified `hydrate_asset_url` and `storage::whiteboard_v2` IndexedDB setup (four stores), scoped asset save/load with atomic dirty enqueue. Use `[scope, key]` for all stores. Not wired to live saves. Verify wasm-bindgen inline JS snippet packaging before activation. Still need page/manifest transactions, queue read/ack and fallback.
-- **Next:** Inspect `crates/pdf-studio-web/src/tools/whiteboard/mod.rs` and existing asset storage for original PDF bytes, import-time references and hydration. Preserve v1 until v2 can restore all assets. Then implement Task 3 in `storage.rs`.
+- **Tasks 2–3 implemented, runtime verification pending:** Existing optional asset_id and cover_asset_id now carry SHA-256 on import (no duplicate model fields); legacy IDs resolved from byte cache on storage copies. PDF previews retain indexed wb-asset: refs. `storage/whiteboard_v2.rs` exposes scoped load_workspace/save_workspace, hydrate_page, binary asset helpers and revision-checked queue. Page and manifest writes are deliberately batched, not independent. Verify WASM bindings/Trunk and offline behavior with Rust available.
+- **Next Task 4:** Implement cloud chunk transport in supabase.rs. Use scope_for(Some(uid)), idb_take_dirty and idb_ack_dirty after successful commit, never clear on read. Task 5 replaces current v1 save/load callers in whiteboard/mod.rs with async v2 helpers, guards auth changes and concurrent saves, hydrates on switch and flushes queue. Live notebook saves still use v1 until then.

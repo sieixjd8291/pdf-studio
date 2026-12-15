@@ -12,7 +12,7 @@ Deploy/CI: `cargo check --workspace` / `.github/workflows/ci.yml` / Vercel Rust 
 - `crates/pdf-studio-web/src/tools/whiteboard/sidebar.rs` — Notebook/page sidebar & page management.
 - `crates/pdf-studio-web/src/browser/pdf.rs` — Browser PDF.js interop & page rendering.
 - `crates/pdf-studio-web/src/pdf_interop.rs` — PDF loading/page extraction helpers.
-- `crates/pdf-studio-web/src/storage.rs` — IndexedDB/local persistence.
+- `crates/pdf-studio-web/src/storage.rs` — legacy persistence and asset cache; `storage/whiteboard_v2.rs` — scoped IndexedDB chunks and queue.
 - `crates/pdf-studio-web/src/supabase.rs` — Cloud sync & Supabase storage/DB calls.
 
 ## Critical Rules
