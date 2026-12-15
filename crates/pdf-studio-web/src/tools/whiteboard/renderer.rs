@@ -107,6 +107,35 @@ struct FreehandCacheEntry {
     base_w_x100: u32,
     simulate_pressure: bool,
     outline: CachedFreehandOutline,
+    origin_offset: (f64, f64),
+}
+
+pub fn freehand_element_cache_key(el: &WhiteboardElement) -> Option<u64> {
+    let ElementKind::Freehand { points, pressures } = &el.kind else { return None };
+    (points.len() > 1).then(|| {
+        freehand_cache_hash(
+            &el.id, el.updated_at, points, pressures,
+            (el.style.stroke_width.max(1.0) * 100.0).round() as u32,
+            matches!(el.style.stroke_style, StrokeStyle::Solid) && el.style.simulate_pressure,
+        )
+    })
+}
+
+pub fn retain_live_freehand_path(live_key: Option<u64>, el: &WhiteboardElement) {
+    let Some(old_key) = live_key else { return };
+    if !LIVE_FREEHAND_KEY.with(|slot| slot.get() == Some(old_key)) {
+        return;
+    }
+    LIVE_FREEHAND_KEY.with(|slot| slot.set(None));
+    let Some(key) = freehand_element_cache_key(el) else { return };
+    FREEHAND_OUTLINE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(mut entry) = map.remove(&old_key) {
+            entry.updated_at = el.updated_at;
+            entry.origin_offset = (0.0, 0.0);
+            map.insert(key, entry);
+        }
+    });
 }
 
 const MAX_FREEHAND_CACHE: usize = 2048;
@@ -1410,59 +1439,15 @@ fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingC
 }
 
 thread_local! {
-    static INK_PROGRESS: js_sys::WeakMap = js_sys::WeakMap::new();
     static CURSOR_DAMAGE: js_sys::WeakMap = js_sys::WeakMap::new();
+    static LIVE_FREEHAND_KEY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 fn reset_overlay_progress(canvas: &HtmlCanvasElement) {
-    INK_PROGRESS.with(|cache| cache.delete(canvas.unchecked_ref()));
     CURSOR_DAMAGE.with(|cache| cache.delete(canvas.unchecked_ref()));
 }
 
-// Store no additional backing buffer. Overlap is safe only for opaque solid ink;
-// transparent/highlighter ink still needs to be composited in a single fill.
-fn ink_preview_offset(
-    canvas: &HtmlCanvasElement,
-    page: &WhiteboardPage,
-    el: &WhiteboardElement,
-    cursor_present: bool,
-    resized: bool,
-    dpr: f64,
-    is_dark: bool,
-) -> Option<usize> {
-    let ElementKind::Freehand { points, pressures } = &el.kind else { return None };
-    let color = el.style.stroke_color.as_bytes();
-    if cursor_present || points.len() < 48 || points.len() != pressures.len()
-        || el.style.opacity < 1.0 || !matches!(el.style.stroke_style, StrokeStyle::Solid)
-        || !(color.len() == 4 || color.len() == 7) || color[0] != b'#'
-        || !color[1..].iter().all(u8::is_ascii_hexdigit)
-        || el.style.stroke_width * page.camera.zoom > 18.0
-    {
-        return None;
-    }
-    let key = format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", page.id, el.id, page.camera.x,
-        page.camera.y, page.camera.zoom, dpr, is_dark, page.is_notebook_mode(),
-        page.sheet_count, el.style.stroke_width, el.style.stroke_color, el.style.simulate_pressure);
-    INK_PROGRESS.with(|cache| {
-        let canvas = canvas.unchecked_ref();
-        let previous = cache.get(canvas).dyn_into::<js_sys::Array>().ok();
-        let offset = if resized { 0 } else {
-            previous.filter(|entry| entry.get(0).as_string().as_deref() == Some(key.as_str()))
-                .and_then(|entry| entry.get(1).as_f64())
-                .map_or(0, |count| {
-                    let count = count as usize;
-                    if count == points.len() { count }
-                    else if count < points.len() { count.saturating_sub(12) }
-                    else { 0 }
-                })
-        };
-        let state = js_sys::Array::of2(&key.into(), &(points.len() as f64).into());
-        cache.set(canvas, state.as_ref());
-        Some(offset)
-    })
-}
-
-/// Renders the active stroke on the transparent overlay, retaining settled opaque ink.
+/// Draws the same freehand geometry on the live overlay and the committed scene.
 pub fn render_active_stroke_to_overlay(
     overlay_canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -1488,11 +1473,7 @@ pub fn render_active_stroke_to_overlay(
         return;
     };
     CURSOR_DAMAGE.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
-    let offset = ink_preview_offset(overlay_canvas, page, active_el, brush_cursor.is_some(), resized, dpr, is_dark);
-    if offset.is_none() {
-        INK_PROGRESS.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
-    }
-    if offset.unwrap_or(0) == 0 && !resized {
+    if !resized {
         let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
     }
@@ -1520,11 +1501,13 @@ pub fn render_active_stroke_to_overlay(
         ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));
         set_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
         let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
-        let start = offset.unwrap_or(0);
-        if start < points.len() {
-            let pressure_slice = if start == 0 { pressures.as_slice() } else { &pressures[start..] };
-            draw_smooth_freehand_live(&ctx, active_el, &points[start..], pressure_slice, stroke_col);
+        if let Some(key) = freehand_element_cache_key(active_el) {
+            let previous = LIVE_FREEHAND_KEY.with(|slot| slot.replace(Some(key)));
+            if let Some(old) = previous.filter(|&old| old != key) {
+                FREEHAND_OUTLINE_CACHE.with(|cache| cache.borrow_mut().remove(&old));
+            }
         }
+        draw_smooth_freehand(&ctx, active_el, points, pressures, stroke_col);
         ctx.restore();
     } else {
         draw_element(&ctx, active_el, is_dark, None, None, None, false);
@@ -1558,7 +1541,6 @@ pub fn render_cursor_to_overlay(
         return;
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    INK_PROGRESS.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
     CURSOR_DAMAGE.with(|cache| {
         let canvas = overlay_canvas.unchecked_ref();
         if let Ok(previous) = cache.get(canvas).dyn_into::<js_sys::Array>() {
@@ -3861,97 +3843,6 @@ fn draw_centerline_xy(
     ctx.stroke();
 }
 
-fn draw_centerline_quadratic(
-    ctx: &CanvasRenderingContext2d,
-    ox: f64,
-    oy: f64,
-    points: &[(f64, f64, f64)],
-    base_w: f64,
-    stroke_color: &str,
-) {
-    let n = points.len();
-    if n == 0 {
-        return;
-    }
-    if n == 1 {
-        ctx.begin_path();
-        let _ = ctx.arc(
-            ox + points[0].0,
-            oy + points[0].1,
-            base_w * 0.5,
-            0.0,
-            std::f64::consts::TAU,
-        );
-        ctx.set_fill_style_str(stroke_color);
-        ctx.fill();
-        return;
-    }
-    ctx.begin_path();
-    ctx.move_to(ox + points[0].0, oy + points[0].1);
-    if n == 2 {
-        ctx.line_to(ox + points[1].0, oy + points[1].1);
-    } else {
-        ctx.line_to(
-            ox + (points[0].0 + points[1].0) * 0.5,
-            oy + (points[0].1 + points[1].1) * 0.5,
-        );
-        for i in 1..n - 1 {
-            let cx_p = ox + points[i].0;
-            let cy_p = oy + points[i].1;
-            let nx = ox + (points[i].0 + points[i + 1].0) * 0.5;
-            let ny = oy + (points[i].1 + points[i + 1].1) * 0.5;
-            ctx.quadratic_curve_to(cx_p, cy_p, nx, ny);
-        }
-        let last = points[n - 1];
-        ctx.line_to(ox + last.0, oy + last.1);
-    }
-    ctx.set_stroke_style_str(stroke_color);
-    ctx.set_line_width(base_w);
-    ctx.stroke();
-}
-
-fn draw_smooth_freehand_live(
-    ctx: &CanvasRenderingContext2d,
-    el: &WhiteboardElement,
-    points: &[[f64; 2]],
-    pressures: &[f64],
-    stroke_color: &str,
-) {
-    let n = points.len();
-    if n == 0 {
-        return;
-    }
-    let base_w = el.style.stroke_width.max(1.0);
-    ctx.set_line_cap("round");
-    ctx.set_line_join("round");
-    if n == 1 {
-        ctx.begin_path();
-        let _ = ctx.arc(
-            el.x + points[0][0],
-            el.y + points[0][1],
-            base_w * 0.5,
-            0.0,
-            std::f64::consts::TAU,
-        );
-        ctx.set_fill_style_str(stroke_color);
-        ctx.fill();
-        return;
-    }
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) {
-        let smooth = smooth_freehand_points(points, pressures);
-        draw_centerline_quadratic(ctx, el.x, el.y, &smooth, base_w, stroke_color);
-        return;
-    }
-    let outline = get_perfect_freehand_outline(
-        points,
-        pressures,
-        base_w,
-        el.style.simulate_pressure,
-        false,
-    );
-    draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
-}
-
 fn draw_smooth_freehand(
     ctx: &CanvasRenderingContext2d,
     el: &WhiteboardElement,
@@ -4002,32 +3893,33 @@ fn draw_smooth_freehand(
                 && entry.base_w_x100 == base_w_x100
                 && entry.simulate_pressure == cache_flag
             {
+                let (ox, oy) = (el.x + entry.origin_offset.0, el.y + entry.origin_offset.1);
                 match &entry.outline {
                     CachedFreehandOutline::Centerline { pts, path2d } if !is_solid => {
                         if let Some(p2d) = path2d {
-                            let _ = ctx.translate(el.x, el.y);
+                            let _ = ctx.translate(ox, oy);
                             ctx.set_stroke_style_str(stroke_color);
                             ctx.set_line_width(base_w);
                             let ok = ctx_stroke_path2d(ctx, p2d);
-                            let _ = ctx.translate(-el.x, -el.y);
+                            let _ = ctx.translate(-ox, -oy);
                             if ok {
                                 return true;
                             }
                         }
-                        draw_centerline_xy(ctx, el.x, el.y, pts, base_w, stroke_color);
+                        draw_centerline_xy(ctx, ox, oy, pts, base_w, stroke_color);
                         return true;
                     }
                     CachedFreehandOutline::Polygon { pts, path2d } if is_solid => {
                         if let Some(p2d) = path2d {
-                            let _ = ctx.translate(el.x, el.y);
+                            let _ = ctx.translate(ox, oy);
                             ctx.set_fill_style_str(stroke_color);
                             let ok = ctx_fill_path2d(ctx, p2d);
-                            let _ = ctx.translate(-el.x, -el.y);
+                            let _ = ctx.translate(-ox, -oy);
                             if ok {
                                 return true;
                             }
                         }
-                        draw_pf_polygon_path(ctx, el.x, el.y, pts, stroke_color);
+                        draw_pf_polygon_path(ctx, ox, oy, pts, stroke_color);
                         return true;
                     }
                     _ => {}
@@ -4040,22 +3932,36 @@ fn draw_smooth_freehand(
         return;
     }
 
+    // Build in the same local coordinates that will be saved at pointer-up.
+    let (dx, dy) = points.iter().fold((f64::INFINITY, f64::INFINITY), |(x, y), p| {
+        (x.min(p[0]), y.min(p[1]))
+    });
+    let normalized;
+    let points = if dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
+        normalized = points.iter().map(|p| [p[0] - dx, p[1] - dy]).collect::<Vec<_>>();
+        normalized.as_slice()
+    } else {
+        points
+    };
+    let offset = (if dx.is_finite() { dx } else { 0.0 }, if dy.is_finite() { dy } else { 0.0 });
+    let (ox, oy) = (el.x + offset.0, el.y + offset.1);
+
     if !is_solid {
         let smooth = smooth_freehand_points(points, pressures);
         let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
         let path2d = build_centerline_path2d(&pts);
         let drawn_p2d = if let Some(ref p2d) = path2d {
-            let _ = ctx.translate(el.x, el.y);
+            let _ = ctx.translate(ox, oy);
             ctx.set_stroke_style_str(stroke_color);
             ctx.set_line_width(base_w);
             let ok = ctx_stroke_path2d(ctx, p2d);
-            let _ = ctx.translate(-el.x, -el.y);
+            let _ = ctx.translate(-ox, -oy);
             ok
         } else {
             false
         };
         if !drawn_p2d {
-            draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
+            draw_centerline_xy(ctx, ox, oy, &pts, base_w, stroke_color);
         }
         FREEHAND_OUTLINE_CACHE.with(|cache| {
             let mut map = cache.borrow_mut();
@@ -4070,6 +3976,7 @@ fn draw_smooth_freehand(
                     point_len: n,
                     base_w_x100,
                     simulate_pressure: cache_flag,
+                origin_offset: offset,
                     outline: CachedFreehandOutline::Centerline { pts, path2d },
                 },
             );
@@ -4080,16 +3987,16 @@ fn draw_smooth_freehand(
     let outline = get_perfect_freehand_outline(points, pressures, base_w, enable_thinning, true);
     let path2d = build_polygon_path2d(&outline);
     let drawn_p2d = if let Some(ref p2d) = path2d {
-        let _ = ctx.translate(el.x, el.y);
+        let _ = ctx.translate(ox, oy);
         ctx.set_fill_style_str(stroke_color);
         let ok = ctx_fill_path2d(ctx, p2d);
-        let _ = ctx.translate(-el.x, -el.y);
+        let _ = ctx.translate(-ox, -oy);
         ok
     } else {
         false
     };
     if !drawn_p2d {
-        draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
+        draw_pf_polygon_path(ctx, ox, oy, &outline, stroke_color);
     }
     FREEHAND_OUTLINE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
@@ -4104,6 +4011,7 @@ fn draw_smooth_freehand(
                 point_len: n,
                 base_w_x100,
                 simulate_pressure: cache_flag,
+                origin_offset: offset,
                 outline: CachedFreehandOutline::Polygon { pts: outline, path2d },
             },
         );
