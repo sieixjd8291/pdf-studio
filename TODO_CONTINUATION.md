@@ -1,5 +1,8 @@
 # TODO Continuation — Lossless Compressed Per-Page Delta Sync for Whiteboard Notebooks
 
+## Resume here — new account
+Open `sieixjd8291/pdf-studio` on **`v0/whiteboard-chunks`** (base: `rust-branch`, last code commit: `05c1f58`). Read `AGENTS.md` first. Tasks 1–3 are implemented; Tasks 5–6 are partially implemented. **Start with Task 4**, then finish 5 and 6 below. Keep v1 available for rollback.
+
 ## Goal
 Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebook storage & cloud sync architecture in `pdf-studio` (pure Rust + Leptos WASM + existing Supabase `workspace-files` Storage & Realtime).
 
@@ -29,7 +32,7 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 
 ## Task Checklist (Cost-Sorted, Bottom-Up, Build-Safe)
 
-- [ ] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
+- [x] **Task 1: Add pure-Rust binary delta codec & manifest types (`crates/pdf-studio-core/src/whiteboard_codec.rs`)**
   - Export module from `crates/pdf-studio-core/src/lib.rs` (zero new heavy dependencies; reuse `serde` and existing workspace deps, or pure-Rust varint/ZigZag + SHA-256 helper so `Cargo.lock` stays untouched unless a tiny crate is already in workspace).
   - Define `ChunkedNotebookManifest` (`schema_version: 2`, `updated_at`, `folders`, `notebooks` with metadata + ordered `page_ids`, `page_hashes: BTreeMap<String, PageChunkMeta>` where `PageChunkMeta { hash, updated_at, byte_len }`, `tombstones`).
   - Implement fixed-point quantization + delta ZigZag varint encoding for `ElementKind::Freehand` stroke points:
@@ -39,13 +42,13 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
   - Implement `encode_page_chunk(&WhiteboardPage) -> Vec<u8>` and `decode_page_chunk(&[u8]) -> Result<WhiteboardPage, String>` with full round-trip fidelity (non-stroke fields exact, stroke coords within `<= 0.05 px`).
   - Implement deterministic `compute_content_hash(bytes: &[u8]) -> String` (hex SHA-256) for both page chunks and deduplicated assets.
 
-- [ ] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
+- [x] **Task 2: Separate & content-address immutable assets (`crates/pdf-studio-core/src/whiteboard.rs` & `crates/pdf-studio-web/src/tools/whiteboard/mod.rs`)**
   - Audit `WhiteboardPage` / `ElementKind::Image` / PDF background page fields in `whiteboard.rs` for any inline base64/data-URL blobs.
   - Add optional `asset_hash: Option<String>` (SHA-256 hex) reference on image/PDF-backed elements and page PDF references, while keeping backward-compatible deserialization (`#[serde(default)]`) for existing inline `data_url` / `src` fields.
   - Add helper `extract_inline_assets(page: &mut WhiteboardPage) -> Vec<(String, Vec<u8>, String)>` (returns `(sha256_hex, raw_bytes, mime_type)`) that strips heavy binary payloads out of the page struct and replaces them with `asset_hash` references.
   - Ensure identical images/PDFs/templates imported across multiple pages produce the exact same `sha256_hex` and are stored only once.
 
-- [ ] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
+- [x] **Task 3: Add IndexedDB chunked local storage & dirty-page queue (`crates/pdf-studio-web/src/storage.rs`)**
   - Create an IndexedDB database `pdf_studio_whiteboard_v2` with 4 object stores:
     1. `manifest` (key `"current"` -> `ChunkedNotebookManifest`)
     2. `pages` (key `page_id` -> gzipped `WBPG` bytes + `hash`)
@@ -93,5 +96,11 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 - **Offline safety:** Local strokes must always persist to IndexedDB immediately even when offline or logged out; cloud sync only runs when authenticated + online.
 
 ## Changes & Status
-- **Status:** Plan created; ready for implementation starting at **Task 1**.
-- **Next files to read for Task 1:** `crates/pdf-studio-core/Cargo.toml`, `crates/pdf-studio-core/src/lib.rs`, `crates/pdf-studio-core/src/whiteboard.rs` (around `ElementKind::Freehand`, `WhiteboardPage`, `NotebookWorkspace`).
+- **Task 1 implemented, compilation pending:** `whiteboard_codec.rs` adds WBPG v2, gzip, SHA-256, manifest with trash refs and global page order. Cargo unavailable here; verify locked build and round trips in Rust environment. Quantization is not bit-exact.
+- **Tasks 2–3 implemented, runtime verification pending:** Existing optional asset_id and cover_asset_id now carry SHA-256 on import (no duplicate model fields); legacy IDs resolved from byte cache on storage copies. PDF previews retain indexed wb-asset: refs. `storage/whiteboard_v2.rs` exposes scoped load_workspace/save_workspace, hydrate_page, binary asset helpers and revision-checked queue. Page and manifest writes are deliberately batched, not independent. Verify WASM bindings/Trunk and offline behavior with Rust available.
+- [x] **5 — Local:** `tools/whiteboard/mod.rs` tracks dirty pages, serializes IndexedDB writes, hydrates active-page media and debounces cloud saves by 900 ms. Current cloud saves and offline retries still use v1.
+- [x] **6 — Local:** `storage/whiteboard_v2.rs` restores scoped notebooks and migrates legacy local data without deleting the source.
+- [ ] **4 — Next:** Implement transport in `supabase.rs`. Confirm the existing `workspaces/{uid}/` bucket prefix and access policies. Use `scope_for(Some(uid))` and `idb_take_dirty`; call `idb_ack_dirty` only for matching revisions after a successful v2 manifest commit. Never acknowledge v2 on v1 success.
+- [ ] **5 — Remaining:** Connect v2 saves, startup/reconnect queue replay and missing-media downloads. Cache verified assets, address full-workspace cloning and retire the v1 retry marker after cutover.
+- [ ] **6 — Remaining:** Migrate cloud v1 only on confirmed v2 absence, not network/auth errors. Recover missing legacy binaries before publishing. Verify offline reload, account switching, interrupted uploads, two-device merges and rollback.
+- **Validation at handoff:** Only `git diff --check` and Rust delimiter checks passed for `05c1f58`. Cargo was unavailable; workspace/WASM compilation and runtime behavior remain unverified.

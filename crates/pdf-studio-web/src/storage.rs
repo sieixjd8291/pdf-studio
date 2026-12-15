@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)] // The live notebook switches to this API in the sync integration step.
+pub mod whiteboard_v2;
+
 pub const SETTINGS_STORAGE_KEY: &str = "pdf-studio-settings";
 pub const GEMINI_KEY_STORAGE_KEY: &str = "pdf-studio-gemini-key";
 pub const GEMINI_KEY_EVENT: &str = "pdf-studio-gemini-key-change";
@@ -460,16 +464,8 @@ thread_local! {
     static WB_MEM_URLS: RefCell<MemDataUrlCache> = RefCell::new(MemDataUrlCache::default());
 }
 
-pub fn compute_wb_asset_id(prefix: &str, bytes: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
-    let mut h2: u64 = 0x9e3779b97f4a7c15 ^ ((bytes.len() as u64).rotate_left(17));
-    for (i, &b) in bytes.iter().enumerate() {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x517cc1b727220a95));
-        h2 = h2.rotate_left(7).wrapping_mul(0x94d049bb133111eb);
-    }
-    format!("{prefix}_{h1:016x}{h2:016x}_{}", bytes.len())
+pub fn compute_wb_asset_id(_prefix: &str, bytes: &[u8]) -> String {
+    pdf_studio_core::whiteboard_codec::compute_content_hash(bytes)
 }
 
 pub fn encode_bytes_to_data_url(mime: &str, bytes: &[u8]) -> String {
@@ -869,6 +865,7 @@ pub fn offload_notebook_media_in_place(ws: &mut pdf_studio_core::whiteboard::Not
                 }
                 ElementKind::PdfDocument {
                     pages,
+                    asset_id,
                     cover_asset_id,
                     ..
                 } => {
@@ -879,7 +876,8 @@ pub fn offload_notebook_media_in_place(ws: &mut pdf_studio_core::whiteboard::Not
                             *cover_asset_id = Some(cov);
                         }
                     }
-                    if !pages.is_empty() {
+                    // Snapshot-only legacy PDFs have no original to render again.
+                    if asset_id.as_deref().is_some_and(|id| !id.is_empty()) && cover_asset_id.is_some() {
                         pages.clear();
                     }
                 }
@@ -1066,8 +1064,8 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
                 })
             });
             if had_inline {
+                // Keep the source intact until the v2 transaction has committed.
                 offload_notebook_media_in_place(&mut ws);
-                save_local_notebook(&ws);
             }
             ws
         }
@@ -1075,6 +1073,7 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn save_local_notebook(state: &pdf_studio_core::whiteboard::NotebookWorkspace) {
     let compact = compact_notebook_for_storage(state);
     if let Ok(json) = serde_json::to_string(&compact) {
