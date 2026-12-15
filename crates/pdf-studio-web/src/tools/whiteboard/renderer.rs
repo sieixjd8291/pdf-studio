@@ -1416,38 +1416,24 @@ pub fn render_single_element_overlay(
     }
 }
 
-/// Acquires a low-latency `{ desynchronized: true, alpha: true }` 2D context for active
-/// drawing overlay canvases, bypassing compositor frame queuing on supported hardware.
+/// Acquires a standard alpha 2D context for overlay canvases without `desynchronized: true`
+/// (which causes compositor readback stalls and mid-stroke stuttering on stacked canvases).
 fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
-    let opts = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(
-        &opts,
-        &wasm_bindgen::JsValue::from_str("desynchronized"),
-        &wasm_bindgen::JsValue::from_bool(true),
-    );
-    let _ = js_sys::Reflect::set(
-        &opts,
-        &wasm_bindgen::JsValue::from_str("alpha"),
-        &wasm_bindgen::JsValue::from_bool(true),
-    );
-    let raw = canvas
-        .get_context_with_context_options("2d", &opts)
-        .ok()
-        .flatten()
-        .or_else(|| canvas.get_context("2d").ok().flatten())?;
+    let raw = canvas.get_context("2d").ok().flatten()?;
     raw.dyn_into::<CanvasRenderingContext2d>().ok()
 }
 
 thread_local! {
-    static CURSOR_DAMAGE: js_sys::WeakMap = js_sys::WeakMap::new();
+    static CURSOR_DAMAGE: RefCell<Option<(f64, f64, f64)>> = const { RefCell::new(None) };
     static LIVE_FREEHAND_KEY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-fn reset_overlay_progress(canvas: &HtmlCanvasElement) {
-    CURSOR_DAMAGE.with(|cache| cache.delete(canvas.unchecked_ref()));
+fn reset_overlay_progress(_canvas: &HtmlCanvasElement) {
+    CURSOR_DAMAGE.with(|cache| *cache.borrow_mut() = None);
 }
 
-/// Draws the same freehand geometry on the live overlay and the committed scene.
+/// Draws the in-progress freehand stroke directly onto the transparent overlay canvas
+/// without allocating SVG path strings or constructing throwaway `Path2D` objects every frame.
 pub fn render_active_stroke_to_overlay(
     overlay_canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -1472,7 +1458,6 @@ pub fn render_active_stroke_to_overlay(
         reset_overlay_progress(overlay_canvas);
         return;
     };
-    CURSOR_DAMAGE.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
     if !resized {
         let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
@@ -1501,13 +1486,7 @@ pub fn render_active_stroke_to_overlay(
         ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));
         set_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
         let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
-        if let Some(key) = freehand_element_cache_key(active_el) {
-            let previous = LIVE_FREEHAND_KEY.with(|slot| slot.replace(Some(key)));
-            if let Some(old) = previous.filter(|&old| old != key) {
-                FREEHAND_OUTLINE_CACHE.with(|cache| cache.borrow_mut().remove(&old));
-            }
-        }
-        draw_smooth_freehand(&ctx, active_el, points, pressures, stroke_col);
+        draw_live_freehand(&ctx, active_el, points, pressures, stroke_col);
         ctx.restore();
     } else {
         draw_element(&ctx, active_el, is_dark, None, None, None, false);
@@ -1531,6 +1510,7 @@ pub fn render_cursor_to_overlay(
 ) {
     let target_w = (css_w * dpr).round().max(1.0) as u32;
     let target_h = (css_h * dpr).round().max(1.0) as u32;
+    let resized = overlay_canvas.width() != target_w || overlay_canvas.height() != target_h;
     if overlay_canvas.width() != target_w {
         overlay_canvas.set_width(target_w);
     }
@@ -1542,33 +1522,84 @@ pub fn render_cursor_to_overlay(
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     CURSOR_DAMAGE.with(|cache| {
-        let canvas = overlay_canvas.unchecked_ref();
-        if let Ok(previous) = cache.get(canvas).dyn_into::<js_sys::Array>() {
-            let radius = previous.get(2).as_f64().unwrap_or(0.0);
-            if radius > 0.0 {
-                let x = previous.get(0).as_f64().unwrap_or(0.0);
-                let y = previous.get(1).as_f64().unwrap_or(0.0);
-                ctx.clear_rect(x - radius, y - radius, 2.0 * radius + 1.0, 2.0 * radius + 1.0);
+        let mut slot = cache.borrow_mut();
+        if !resized {
+            if let Some((x, y, radius)) = *slot {
+                if radius > 0.0 {
+                    ctx.clear_rect(x - radius, y - radius, 2.0 * radius + 1.0, 2.0 * radius + 1.0);
+                }
+            } else {
+                ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
             }
-        } else {
-            ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
         }
-        let next = if let Some(cur) = brush_cursor.as_ref() {
-            js_sys::Array::of3(
-                &(cur.screen_x * dpr).floor().into(),
-                &(cur.screen_y * dpr).floor().into(),
-                &((cur.radius_px.clamp(9.0, 64.0) + 6.0) * dpr).ceil().into(),
+        *slot = brush_cursor.as_ref().map(|cur| {
+            (
+                (cur.screen_x * dpr).floor(),
+                (cur.screen_y * dpr).floor(),
+                ((cur.radius_px.clamp(9.0, 64.0) + 6.0) * dpr).ceil(),
             )
-        } else {
-            js_sys::Array::new()
-        };
-        cache.set(canvas, next.as_ref());
+        });
     });
     if let Some(cur) = brush_cursor {
         let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
         ctx.set_image_smoothing_enabled(true);
         ctx.set_line_cap("round");
         ctx.set_line_join("round");
+        draw_brush_cursor(&ctx, cur, is_dark);
+    }
+}
+
+/// Renders the fading laser pointer trail and optional cursor strictly onto the
+/// lightweight transparent overlay `<canvas>` in O(1) without touching the main scene.
+pub fn render_laser_overlay(
+    overlay_canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    laser_trail: &[TrailPoint],
+    now_ms: f64,
+    laser_color: &str,
+    laser_style: LaserStyle,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    let resized = overlay_canvas.width() != target_w || overlay_canvas.height() != target_h;
+    if overlay_canvas.width() != target_w {
+        overlay_canvas.set_width(target_w);
+    }
+    if overlay_canvas.height() != target_h {
+        overlay_canvas.set_height(target_h);
+    }
+    let Some(ctx) = get_overlay_2d_context(overlay_canvas) else {
+        return;
+    };
+    if !resized {
+        let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    }
+    if laser_trail.is_empty() && brush_cursor.is_none() {
+        return;
+    }
+
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+
+    if !laser_trail.is_empty() {
+        ctx.save();
+        let snap_x = (page.camera.x * dpr).round() / dpr;
+        let snap_y = (page.camera.y * dpr).round() / dpr;
+        let _ = ctx.translate(snap_x, snap_y);
+        let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+        draw_laser_trail(&ctx, laser_trail, now_ms, page.camera.zoom, laser_color, laser_style);
+        ctx.restore();
+    }
+
+    if let Some(cur) = brush_cursor {
         draw_brush_cursor(&ctx, cur, is_dark);
     }
 }
@@ -3841,6 +3872,54 @@ fn draw_centerline_xy(
     ctx.set_stroke_style_str(stroke_color);
     ctx.set_line_width(base_w);
     ctx.stroke();
+}
+
+/// Fast direct Canvas 2D path for in-progress freehand strokes on the overlay canvas.
+/// Avoids per-frame SVG `d` string formatting, `new Path2D(d)` JS parsing, and cache thrashing.
+fn draw_live_freehand(
+    ctx: &CanvasRenderingContext2d,
+    el: &WhiteboardElement,
+    points: &[[f64; 2]],
+    pressures: &[f64],
+    stroke_color: &str,
+) {
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    let base_w = el.style.stroke_width.max(1.0);
+    ctx.set_line_cap("round");
+    ctx.set_line_join("round");
+
+    if n == 1 {
+        ctx.begin_path();
+        let _ = ctx.arc(
+            el.x + points[0][0],
+            el.y + points[0][1],
+            base_w * 0.5,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.set_fill_style_str(stroke_color);
+        ctx.fill();
+        return;
+    }
+
+    if !matches!(el.style.stroke_style, StrokeStyle::Solid) {
+        let smooth = smooth_freehand_points(points, pressures);
+        let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
+        draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
+        return;
+    }
+
+    let outline = get_perfect_freehand_outline(
+        points,
+        pressures,
+        base_w,
+        el.style.simulate_pressure,
+        false,
+    );
+    draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
 }
 
 fn draw_smooth_freehand(

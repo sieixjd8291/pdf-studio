@@ -54,10 +54,10 @@ use pdf_studio_core::whiteboard::{
 use renderer::{
     clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
     pan_snapshot_covers_viewport, preload_whiteboard_image, render_active_stroke_to_overlay,
-    render_cursor_to_overlay, render_eraser_overlay, render_minimap, render_page_to_canvas,
-    render_pan_preview_from_cache, render_single_element_overlay, snapshot_canvas_to_cache,
-    sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay, LaserStyle, RenderOverlay,
-    TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
+    render_cursor_to_overlay, render_eraser_overlay, render_laser_overlay, render_minimap,
+    render_page_to_canvas, render_pan_preview_from_cache, render_single_element_overlay,
+    snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
+    LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
 use sidebar::{NotebookSidebar, SidebarTab};
 use std::cell::RefCell;
@@ -1085,6 +1085,8 @@ pub fn WhiteboardView() -> impl IntoView {
         snap_to_midpoints: bool,
         #[serde(default)]
         props_panel_pinned: bool,
+        #[serde(default)]
+        stylus_hover_dot: bool,
     }
     impl Default for WhiteboardPrefs {
         fn default() -> Self {
@@ -1103,6 +1105,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 arrow_binding_enabled: true,
                 snap_to_midpoints: true,
                 props_panel_pinned: false,
+                stylus_hover_dot: false,
             }
         }
     }
@@ -1143,6 +1146,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let arrow_binding_enabled = RwSignal::new(saved_prefs.arrow_binding_enabled);
     let snap_to_midpoints = RwSignal::new(saved_prefs.snap_to_midpoints);
     let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
+    let stylus_hover_dot = RwSignal::new(saved_prefs.stylus_hover_dot);
 
     Effect::new(move |_| {
         let prefs = WhiteboardPrefs {
@@ -1160,6 +1164,7 @@ pub fn WhiteboardView() -> impl IntoView {
             arrow_binding_enabled: arrow_binding_enabled.get(),
             snap_to_midpoints: snap_to_midpoints.get(),
             props_panel_pinned: props_panel_pinned.get(),
+            stylus_hover_dot: stylus_hover_dot.get(),
         };
         if let Ok(json) = serde_json::to_string(&prefs) {
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
@@ -1238,6 +1243,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let touch_tracker: Rc<RefCell<TouchTracker>> = Rc::new(RefCell::new(TouchTracker::default()));
     let laser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let laser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
+    let laser_fade_raf: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let eraser_trail: Rc<RefCell<Vec<TrailPoint>>> = Rc::new(RefCell::new(Vec::new()));
     let eraser_stroke_id: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
     let eraser_fade_raf: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
@@ -1245,6 +1251,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let last_erase_world: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
     let hover_cursor: Rc<RefCell<Option<(f64, f64, bool)>>> = Rc::new(RefCell::new(None));
     let cursor_idle_timer = StoredValue::new(Option::<i32>::None);
+    let cursor_idle_last_sched = StoredValue::new(0u64);
     let last_stroke_end = StoredValue::new_local(Option::<(f64, f64, u64)>::None);
     let pending_camera: Rc<RefCell<Option<(f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let cached_canvas_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
@@ -2181,19 +2188,23 @@ pub fn WhiteboardView() -> impl IntoView {
                 &*drag_rc.borrow(),
                 DragAction::Pan { .. } | DragAction::Pinch { .. }
             );
-            let hover_pt = *hover_rc.borrow();
+            let show_stylus_dot = stylus_hover_dot.try_get_untracked().unwrap_or(false);
+            let hover_pt = (*hover_rc.borrow()).filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot);
             let _ = notebook.try_with_untracked(|nb| {
                 let Some(page) = nb.active_page() else {
                     return;
                 };
                 if let Some(active_stroke) = active_fh_rc.borrow().as_ref() {
-                    let live_pt = if !is_space && !is_panning {
+                    let live_pt = if !is_space
+                        && !is_panning
+                        && (!active_stroke.is_pen || show_stylus_dot)
+                    {
                         hover_pt.or_else(|| {
                             if let ElementKind::Freehand { points, .. } = &active_stroke.element.kind {
                                 points.last().map(|p| {
                                     let sx = page.camera.x + (active_stroke.element.x + p[0]) * page.camera.zoom;
                                     let sy = page.camera.y + (active_stroke.element.y + p[1]) * page.camera.zoom;
-                                    (sx, sy, false)
+                                    (sx, sy, active_stroke.is_pen)
                                 })
                             } else {
                                 None
@@ -2312,7 +2323,8 @@ pub fn WhiteboardView() -> impl IntoView {
                 &*drag_rc.borrow(),
                 DragAction::Pan { .. } | DragAction::Pinch { .. }
             );
-            let hover_pt = *hover_rc.borrow();
+            let show_stylus_dot = stylus_hover_dot.try_get_untracked().unwrap_or(false);
+            let hover_pt = (*hover_rc.borrow()).filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot);
             let _ = notebook.try_with_untracked(|nb| {
                 let zoom = nb.active_page().map(|p| p.camera.zoom).unwrap_or(1.0);
                 let brush_cursor = if !nb.view_mode && !is_space && !is_panning {
@@ -2420,6 +2432,12 @@ pub fn WhiteboardView() -> impl IntoView {
             }
         }));
         Rc::new(move || {
+            let now = now_ms();
+            if cursor_idle_timer.get_value().is_some()
+                && now.saturating_sub(cursor_idle_last_sched.get_value()) < 250
+            {
+                return;
+            }
             cancel_cursor_idle_hide();
             if let Some(win) = web_sys::window() {
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -2427,6 +2445,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     700,
                 ) {
                     cursor_idle_timer.set_value(Some(handle));
+                    cursor_idle_last_sched.set_value(now);
                 }
             }
         })
@@ -2485,7 +2504,8 @@ pub fn WhiteboardView() -> impl IntoView {
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
             let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
             let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
-            let hover_pt = *hover_rc.borrow();
+            let show_stylus_dot = stylus_hover_dot.try_get_untracked().unwrap_or(false);
+            let hover_pt = (*hover_rc.borrow()).filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot);
             let brush_cursor = if cur_tool == WhiteboardTool::Eraser {
                 hover_pt.map(|(hx, hy, is_stylus)| BrushCursorOverlay {
                     screen_x: hx,
@@ -2539,6 +2559,154 @@ pub fn WhiteboardView() -> impl IntoView {
         });
         *slot.borrow_mut() = Some(f.clone());
         f
+    };
+
+    // Lightweight O(1) overlay-only laser trail + cursor renderer & self-stopping fade rAF.
+    // Never touches the main scene canvas or triggers Leptos reactive effects during laser use.
+    let draw_laser_overlay_now: Rc<dyn Fn()> = {
+        let laser_rc = laser_trail.clone();
+        let fade_raf_rc = laser_fade_raf.clone();
+        let hover_rc = hover_cursor.clone();
+        let active_fh_rc = active_freehand.clone();
+        let rect_rc = cached_canvas_rect.clone();
+        let unmounted_rc = Arc::clone(&is_unmounted);
+        let slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let slot_clone = slot.clone();
+        let fade_cb: Rc<Closure<dyn FnMut()>> = {
+            let flag = fade_raf_rc.clone();
+            let next_slot = slot_clone.clone();
+            let unmounted_cb = Arc::clone(&unmounted_rc);
+            Rc::new(Closure::new(move || {
+                *flag.borrow_mut() = false;
+                if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
+                    return;
+                }
+                if let Some(func) = next_slot.borrow().as_ref().cloned() {
+                    func();
+                }
+            }))
+        };
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed)
+                || is_document_hidden()
+                || active_fh_rc.borrow().is_some()
+            {
+                return;
+            }
+            let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
+                return;
+            };
+            let Some(main_canvas) = canvas_ref.get_untracked() else {
+                return;
+            };
+            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
+            let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
+                return;
+            };
+            let dpr = canvas_dpr_for_size(css_w, css_h);
+            let dark = is_dark.try_get_untracked().unwrap_or(false);
+            let now = now_ms() as f64;
+            let cur_laser_style = laser_style.try_get_untracked().unwrap_or(LaserStyle::Beam);
+            let cur_laser_color = laser_color
+                .try_get_untracked()
+                .unwrap_or_else(|| "#ef4444".to_string());
+            let laser_ttl = match cur_laser_style {
+                LaserStyle::Dot => 200.0,
+                LaserStyle::Beam => 900.0,
+                LaserStyle::Trail => 1650.0,
+            };
+            {
+                let mut tr = laser_rc.borrow_mut();
+                tr.retain(|p| now - p.t < laser_ttl);
+            }
+            let trail_snap = laser_rc.borrow().clone();
+            let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
+            let show_stylus_dot = stylus_hover_dot.try_get_untracked().unwrap_or(false);
+            let hover_pt = (*hover_rc.borrow()).filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot);
+            let brush_cursor = if cur_tool == WhiteboardTool::Laser {
+                hover_pt.map(|(hx, hy, is_stylus)| BrushCursorOverlay {
+                    screen_x: hx,
+                    screen_y: hy,
+                    radius_px: 6.0,
+                    color: &cur_laser_color,
+                    is_eraser: false,
+                    is_laser: true,
+                    is_stylus,
+                })
+            } else {
+                None
+            };
+            let overlay_cursor = if cursor_canvas_opt.is_some() {
+                None
+            } else {
+                brush_cursor
+            };
+            let _ = notebook.try_with_untracked(|nb| {
+                if let Some(page) = nb.active_page() {
+                    render_laser_overlay(
+                        &overlay_canvas,
+                        page,
+                        css_w,
+                        css_h,
+                        dpr,
+                        &trail_snap,
+                        now,
+                        &cur_laser_color,
+                        cur_laser_style,
+                        overlay_cursor,
+                        dark,
+                    );
+                }
+            });
+            if let Some(ref cursor_canvas) = cursor_canvas_opt {
+                render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
+            }
+            if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
+                *fade_raf_rc.borrow_mut() = true;
+                let ok = web_sys::window().is_some_and(|win| {
+                    win.request_animation_frame(fade_cb.as_ref().as_ref().unchecked_ref())
+                        .is_ok()
+                });
+                if !ok {
+                    *fade_raf_rc.borrow_mut() = false;
+                }
+            }
+        });
+        *slot.borrow_mut() = Some(f.clone());
+        f
+    };
+
+    let laser_raf_pending = Rc::new(std::cell::Cell::new(false));
+    let schedule_laser_overlay_draw: Rc<dyn Fn()> = {
+        let pending = laser_raf_pending.clone();
+        let unmounted = Arc::clone(&is_unmounted);
+        let raf_cb: Rc<Closure<dyn FnMut()>> = {
+            let pending_cb = pending.clone();
+            let draw_cb = draw_laser_overlay_now.clone();
+            let unmounted_cb = Arc::clone(&unmounted);
+            Rc::new(Closure::new(move || {
+                pending_cb.set(false);
+                if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
+                    return;
+                }
+                draw_cb();
+            }))
+        };
+        Rc::new(move || {
+            if unmounted.load(std::sync::atomic::Ordering::Relaxed) || pending.get() {
+                return;
+            }
+            pending.set(true);
+            if let Some(win) = web_sys::window() {
+                if win
+                    .request_animation_frame(raf_cb.as_ref().as_ref().unchecked_ref())
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            pending.set(false);
+        })
     };
 
     let (schedule_redraw, redraw_now) = {
@@ -2618,8 +2786,13 @@ pub fn WhiteboardView() -> impl IntoView {
                             &*drag_inner.borrow(),
                             DragAction::Pan { .. } | DragAction::Pinch { .. }
                         );
+                        let show_stylus_dot =
+                            stylus_hover_dot.try_get_untracked().unwrap_or(false);
                         let brush_cursor = if !nb.view_mode && !is_space && !is_panning {
-                            hover_inner.borrow().and_then(|(hx, hy, is_stylus)| match cur_tool {
+                            hover_inner
+                                .borrow()
+                                .filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot)
+                                .and_then(|(hx, hy, is_stylus)| match cur_tool {
                                 WhiteboardTool::Pencil => Some(BrushCursorOverlay {
                                     screen_x: hx,
                                     screen_y: hy,
@@ -2757,7 +2930,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 marquee,
                 lasso_points: lasso_snap.as_deref(),
                 lasso_candidates: lasso_cands.as_ref(),
-                laser_trail: &laser_snap,
+                laser_trail: if overlay_canvas_opt.is_some() {
+                    &[]
+                } else {
+                    &laser_snap
+                },
                 laser_color: &cur_laser_color,
                 laser_style: cur_laser_style,
                 eraser_trail: if overlay_canvas_opt.is_some() {
@@ -2840,7 +3017,21 @@ pub fn WhiteboardView() -> impl IntoView {
                             } else {
                                 brush_cursor
                             };
-                            if !eraser_snap.is_empty() {
+                            if !laser_snap.is_empty() {
+                                render_laser_overlay(
+                                    &ov,
+                                    page,
+                                    css_w,
+                                    css_h,
+                                    dpr,
+                                    &laser_snap,
+                                    now,
+                                    &cur_laser_color,
+                                    cur_laser_style,
+                                    ov_cursor,
+                                    dark,
+                                );
+                            } else if !eraser_snap.is_empty() {
                                 render_eraser_overlay(
                                     &ov,
                                     page,
@@ -2876,8 +3067,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             }
                         }
-                        if !laser_snap.is_empty()
-                            || (overlay_canvas_ref.get_untracked().is_none() && !eraser_snap.is_empty())
+                        if overlay_canvas_ref.get_untracked().is_none()
+                            && (!laser_snap.is_empty() || !eraser_snap.is_empty())
                         {
                             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         }
@@ -4456,6 +4647,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let redraw = schedule_redraw.clone();
         let draw_active_now = draw_active_stroke_now.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
+        let draw_laser_now = schedule_laser_overlay_draw.clone();
         let persist = persist_notebook.clone();
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
@@ -4935,7 +5127,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     stroke_id: sid,
                 });
                 *drag_rc.borrow_mut() = DragAction::Laser;
-                redraw();
+                draw_laser_now();
                 return;
             }
 
@@ -5652,6 +5844,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let draw_active_raf = schedule_active_stroke_draw.clone();
         let draw_hover_raf = schedule_hover_cursor_draw.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
+        let draw_laser_raf = schedule_laser_overlay_draw.clone();
         let paint_erasure = redraw_now.clone();
         move |ev: web_sys::PointerEvent, erase_samples: Option<Vec<PointerSample>>| {
             let Some(canvas) = canvas_ref.get_untracked() else {
@@ -5670,28 +5863,38 @@ pub fn WhiteboardView() -> impl IntoView {
             let is_stylus = is_stylus_pointer(&ev);
             let is_touch = ptype == "touch" && !is_stylus;
 
-            // Track live hover cursor (mouse & stylus proximity hover) for circular brush/eraser/laser indicator.
-            // Ignore tiny post-lift jitter right after finishing a stroke, and auto-hide when idle.
+            // Track live hover cursor (mouse & optional stylus proximity hover) for circular brush/eraser/laser indicator.
+            // Ignore tiny post-lift jitter right after finishing a stroke, and skip all hover work when stylus hover dot is off.
             if !is_touch {
-                let ts_mv = now_ms();
-                let post_lift_jitter = is_idle
-                    && last_stroke_end
-                        .get_value()
-                        .is_some_and(|(ex, ey, ets)| {
-                            ts_mv.saturating_sub(ets) < 140 && (sx - ex).hypot(sy - ey) < 3.0
-                        });
-                if !post_lift_jitter {
-                    *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
-                    if is_idle {
-                        if matches!(
-                            active_tool.try_get_untracked().unwrap_or_default(),
-                            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
-                        ) {
-                            draw_hover_raf();
-                            schedule_idle_hide();
-                        }
-                    } else {
+                let show_stylus_dot = stylus_hover_dot.try_get_untracked().unwrap_or(false);
+                if is_stylus && !show_stylus_dot {
+                    if hover_rc.borrow_mut().take().is_some() {
                         cancel_cursor_idle_hide();
+                        if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                            clear_overlay_canvas(&cc);
+                        }
+                    }
+                } else {
+                    let ts_mv = now_ms();
+                    let post_lift_jitter = is_idle
+                        && last_stroke_end
+                            .get_value()
+                            .is_some_and(|(ex, ey, ets)| {
+                                ts_mv.saturating_sub(ets) < 140 && (sx - ex).hypot(sy - ey) < 3.0
+                            });
+                    if !post_lift_jitter {
+                        *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
+                        if is_idle {
+                            if matches!(
+                                active_tool.try_get_untracked().unwrap_or_default(),
+                                WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                            ) {
+                                draw_hover_raf();
+                                schedule_idle_hide();
+                            }
+                        } else {
+                            cancel_cursor_idle_hide();
+                        }
                     }
                 }
             }
@@ -6565,7 +6768,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 tr.push(TrailPoint { x: wx, y: wy, t: t_now, stroke_id: sid });
                             }
                             drop(tr);
-                            redraw();
+                            draw_laser_raf();
                         }
                     });
                 }
@@ -6809,6 +7012,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let hover_rc = hover_cursor.clone();
         let pending_cam_up = pending_camera.clone();
         let draw_hover_up = draw_hover_cursor_now.clone();
+        let draw_laser_up = schedule_laser_overlay_draw.clone();
         let rect_up = cached_canvas_rect.clone();
         let eraser_up = eraser_trail.clone();
         let paint_commit = redraw_now.clone();
@@ -7425,7 +7629,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     if let Some((ux, uy)) = up_screen_pos {
                         last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
                     }
-                    redraw();
+                    draw_laser_up();
                 }
                 _ => {}
             }
@@ -10219,6 +10423,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                             >
                                                 <Icon kind=IconKind::Eraser size=14 />
                                                 <span>{move || if scribble_to_erase.get() { "Scribble to erase: On" } else { "Scribble to erase: Off" }}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if stylus_hover_dot.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                on:click=move |_| {
+                                                    let next = !stylus_hover_dot.try_get_untracked().unwrap_or(false);
+                                                    let _ = stylus_hover_dot.try_set(next);
+                                                    if !next {
+                                                        if let Some(cc) = cursor_canvas_ref.get_untracked() {
+                                                            clear_overlay_canvas(&cc);
+                                                        }
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Pencil size=14 />
+                                                <span>{move || if stylus_hover_dot.get() { "Stylus hover dot: On" } else { "Stylus hover dot: Off" }}</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
