@@ -599,14 +599,15 @@ pub fn reset_image_crop(el: &mut WhiteboardElement) {
     el.height = full_h;
 }
 
-/// Returns `true` for external media/document elements (`Image`, `PdfDocument`, `FileCard`)
-/// that must never be targeted, dimmed, or erased by dragging the Eraser tool.
+/// Returns `true` for protected elements (`Image`, `PdfDocument`, `FileCard`, `Text`)
+/// that must never be targeted, dimmed, or erased by the Eraser tool.
 pub fn is_eraser_protected(el: &WhiteboardElement) -> bool {
     matches!(
         el.kind,
         ElementKind::Image { .. }
             | ElementKind::PdfDocument { .. }
             | ElementKind::FileCard { .. }
+            | ElementKind::Text { .. }
     )
 }
 
