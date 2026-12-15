@@ -56,9 +56,17 @@ flate2 = "1.1"
 [profile.release]
 opt-level = "s"
 lto = false
-codegen-units = 16
+codegen-units = 64
 strip = true
-incremental = false
+incremental = true
+
+[profile.release.package."*"]
+opt-level = "s"
+codegen-units = 16
+
+[profile.release.package.pdf-studio-web]
+opt-level = 1
+codegen-units = 64
 
 [profile.release.package.pdf-studio-xtask]
 opt-level = 0
