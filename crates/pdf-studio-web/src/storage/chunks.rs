@@ -13,12 +13,31 @@ fn method(obj:&Js, key:&str) -> Result<Function, Js> {
     Reflect::get(obj,&key.into())?.dyn_into()
 }
 async fn wait(obj:&Js, success:&str, failure:&str) -> Result<(),Js> {
+    let mut timeout_id: Option<i32> = None;
     let p = Promise::new(&mut |resolve,reject| {
         if Reflect::set(obj,&success.into(),&resolve).is_err() || Reflect::set(obj,&failure.into(),&reject).is_err() {
             let _ = reject.call0(&Js::NULL);
+            return;
+        }
+        if let Some(win) = web_sys::window() {
+            let reject_timeout = reject.clone();
+            let cb = Closure::once(move || {
+                let _ = reject_timeout.call1(&Js::NULL, &Js::from_str("IndexedDB timed out"));
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                5_000,
+            ) {
+                timeout_id = Some(id);
+            }
+            cb.forget();
         }
     });
-    JsFuture::from(p).await.map(|_| ())
+    let res = JsFuture::from(p).await.map(|_| ());
+    if let (Some(win), Some(id)) = (web_sys::window(), timeout_id) {
+        win.clear_timeout_with_handle(id);
+    }
+    res
 }
 async fn open() -> Result<Js,Js> {
     if let Some(db)=DB.with(|d|d.borrow().clone()){return Ok(db)}
@@ -27,13 +46,52 @@ async fn open() -> Result<Js,Js> {
     let r=req.clone();
     let upgrade=Closure::once(move || {
         if let Ok(db)=Reflect::get(&r,&"result".into()) {
+            let names = Reflect::get(&db, &"objectStoreNames".into()).ok();
+            let contains = names.as_ref().and_then(|n| method(n, "contains").ok());
             if let Ok(create)=method(&db,"createObjectStore") {
-                for name in STORES {let _=create.call1(&db,&name.into());}
+                for name in STORES {
+                    let exists = names
+                        .as_ref()
+                        .zip(contains.as_ref())
+                        .and_then(|(n, f)| f.call1(n, &name.into()).ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !exists {
+                        let _=create.call1(&db,&name.into());
+                    }
+                }
             }
         }
     });
     Reflect::set(&req,&"onupgradeneeded".into(),upgrade.as_ref())?;
-    wait(&req,"onsuccess","onerror").await?;
+    let mut blocked_timeout_id: Option<i32> = None;
+    let p = Promise::new(&mut |resolve, reject| {
+        if Reflect::set(&req, &"onsuccess".into(), &resolve).is_err()
+            || Reflect::set(&req, &"onerror".into(), &reject).is_err()
+            || Reflect::set(&req, &"onblocked".into(), &reject).is_err()
+        {
+            let _ = reject.call0(&Js::NULL);
+            return;
+        }
+        if let Some(win) = web_sys::window() {
+            let reject_timeout = reject.clone();
+            let cb = Closure::once(move || {
+                let _ = reject_timeout.call1(&Js::NULL, &Js::from_str("IndexedDB open timed out"));
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                5_000,
+            ) {
+                blocked_timeout_id = Some(id);
+            }
+            cb.forget();
+        }
+    });
+    let res = JsFuture::from(p).await;
+    if let (Some(win), Some(id)) = (web_sys::window(), blocked_timeout_id) {
+        win.clear_timeout_with_handle(id);
+    }
+    res?;
     let db=Reflect::get(&req,&"result".into())?;
     DB.with(|d|*d.borrow_mut()=Some(db.clone()));
     Ok(db)
@@ -144,11 +202,11 @@ pub fn manifest(ws:&NotebookWorkspace,tombs:&HashMap<String,u64>)->ChunkedNotebo
     }
     ChunkedNotebookManifest{schema_version:2,updated_at:ws.updated_at,metadata,page_ids:ws.pages.iter().map(|p|p.id.clone()).collect(),page_hashes:BTreeMap::new(),tombstones:tombs.iter().map(|(k,v)|(k.clone(),*v)).collect()}
 }
-pub fn assemble(m:&ChunkedNotebookManifest,mut loaded:HashMap<String,WhiteboardPage>)->Result<NotebookWorkspace,String>{
+pub fn assemble(m:&ChunkedNotebookManifest,loaded:HashMap<String,WhiteboardPage>)->Result<NotebookWorkspace,String>{
     if m.schema_version!=2{return Err("Unsupported whiteboard version".into())}
     let mut ws=m.metadata.clone(); ws.pages.clear();
-    for id in &m.page_ids {ws.pages.push(loaded.remove(id).ok_or("Missing page")?);}
-    for r in &mut ws.deleted_pages {r.page=loaded.remove(&r.page.id).ok_or("Missing trash page")?;}
+    for id in &m.page_ids {ws.pages.push(loaded.get(id).cloned().ok_or("Missing page")?);}
+    for r in &mut ws.deleted_pages {r.page=loaded.get(&r.page.id).cloned().ok_or("Missing trash page")?;}
     Ok(ws)
 }
 pub async fn restore(uid:&str)->Result<Option<(NotebookWorkspace,HashMap<String,u64>,bool)>,String>{

@@ -107,7 +107,12 @@ async fn index(uid: &str) -> Result<Option<Manifest>, String> {
     };
     let m: Manifest = serde_json::from_slice(&inflate(&data)?).map_err(|e| e.to_string())?;
     if m.schema_version != 2
-        || m.page_hashes.len() != m.page_ids.len() + m.metadata.deleted_pages.len()
+        || !m.page_ids.iter().all(|id| m.page_hashes.contains_key(id))
+        || !m
+            .metadata
+            .deleted_pages
+            .iter()
+            .all(|r| m.page_hashes.contains_key(&r.page.id))
     {
         return Err("Invalid notebook index".into());
     }
@@ -130,29 +135,34 @@ async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
         tombstones: m.tombstones.clone().into_iter().collect(),
     })
 }
-async fn legacy(uid: &str) -> Result<Option<CloudNotebookPayload>, String> {
+async fn legacy(uid: &str) -> Result<Option<(CloudNotebookPayload, String)>, String> {
     let Some(bytes) = object(uid, CLOUD_NOTEBOOK_FILE_ID, None).await? else {
         return Ok(None);
     };
+    let etag = format!("legacy:{}", compute_content_hash(&bytes));
     let mut payload: CloudNotebookPayload =
         serde_json::from_str(&decode_maybe_gzipped(&bytes)).map_err(|e| e.to_string())?;
     storage::offload_notebook_media_in_place(&mut payload.notebook);
-    Ok(Some(payload))
+    Ok(Some((payload, etag)))
 }
-async fn migrate_ids(uid: &str, ws: &mut NotebookWorkspace) -> Result<(), String> {
+async fn migrate_local_ids(ws: &mut NotebookWorkspace) {
     let mut remap = HashMap::new();
     for id in db::pages(ws)
         .flat_map(db::refs)
         .filter(|id| !is_hash(id))
         .collect::<HashSet<_>>()
     {
-        let (mime, data) = match storage::get_wb_asset_bytes(&id).await {
-            Some(asset) => asset,
-            None => download_wb_asset_bytes(uid, &id).await?,
+        // Only migrate legacy assets already cached locally so sync never stalls
+        // downloading every historical media blob from Supabase.
+        let Some((mime, data)) = storage::get_wb_asset_bytes(&id).await else {
+            continue;
         };
         let hash = compute_content_hash(&data);
         storage::cache_wb_asset_bytes(&hash, &mime, data);
         remap.insert(id, hash);
+    }
+    if remap.is_empty() {
+        return;
     }
     let replace = |field: &mut Option<String>| {
         if let Some(hash) = field.as_ref().and_then(|id| remap.get(id)) {
@@ -187,7 +197,6 @@ async fn migrate_ids(uid: &str, ws: &mut NotebookWorkspace) -> Result<(), String
             }
         }
     }
-    Ok(())
 }
 fn tag(m: &Manifest) -> Result<String, String> {
     Ok(compute_content_hash(
@@ -199,15 +208,16 @@ pub(super) async fn pull_whiteboard_chunks_from_cloud(
     known: Option<&str>,
 ) -> Result<CloudNotebookFetch, String> {
     let Some(m) = index(uid).await? else {
-        let Some(old) = legacy(uid).await? else {
+        let Some((old, etag)) = legacy(uid).await? else {
             return Ok(CloudNotebookFetch::NotFound);
         };
-        let result = sync_whiteboard_chunks_to_cloud(uid, old, None).await?;
-        let (notebook, tombstones) = result.merged_remote.ok_or("Missing migration result")?;
+        if known == Some(etag.as_str()) {
+            return Ok(CloudNotebookFetch::NotModified);
+        }
         return Ok(CloudNotebookFetch::Updated {
-            notebook,
-            tombstones,
-            etag: result.etag,
+            notebook: old.notebook,
+            tombstones: old.tombstones,
+            etag: Some(etag),
         });
     };
     let etag = tag(&m)?;
@@ -231,7 +241,7 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
         let remote = match &base {
             Some(m) if attempt == 0 && known == Some(tag(m)?.as_str()) => None,
             Some(m) => Some(load(uid, m).await?),
-            None => legacy(uid).await?,
+            None => legacy(uid).await?.map(|(payload, _)| payload),
         };
         if let Some(remote) = remote {
             for (id, ts) in remote.tombstones {
@@ -242,7 +252,7 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
         }
         let ws = &mut local.notebook;
         storage::offload_notebook_media_in_place(ws);
-        migrate_ids(uid, ws).await?;
+        migrate_local_ids(ws).await;
         let mut m = db::manifest(ws, &local.tombstones);
         let mut changes = Vec::new();
         for page in db::pages(ws) {
@@ -260,7 +270,7 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             };
             m.page_hashes.insert(page.id.clone(), meta);
         }
-        let known: HashSet<_> = base
+        let known_assets: HashSet<_> = base
             .iter()
             .flat_map(|b| b.page_hashes.values())
             .flat_map(|p| p.assets.iter())
@@ -271,19 +281,15 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             .flat_map(|p| p.assets.iter())
             .collect::<HashSet<_>>()
         {
-            if known.contains(id) {
+            if known_assets.contains(id) {
                 continue;
             }
-            if !is_hash(id) {
-                return Err("Invalid media reference".into());
+            if let Some((mime, bytes)) = storage::get_wb_asset_bytes(id).await {
+                if is_hash(id) && compute_content_hash(&bytes) != *id {
+                    return Err("Media checksum mismatch".into());
+                }
+                upload_wb_asset_bytes(uid, id, &mime, &bytes).await?;
             }
-            let (mime, bytes) = storage::get_wb_asset_bytes(id)
-                .await
-                .ok_or("Media not yet available")?;
-            if compute_content_hash(&bytes) != *id {
-                return Err("Media checksum mismatch".into());
-            }
-            upload_wb_asset_bytes(uid, id, &mime, &bytes).await?;
         }
         for (path, data) in changes {
             object(uid, &path, Some(&data)).await?;
