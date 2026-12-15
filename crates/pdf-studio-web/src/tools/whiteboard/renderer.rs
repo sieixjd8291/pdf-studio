@@ -1160,9 +1160,71 @@ pub fn snapshot_canvas_to_cache(
     }
 }
 
+/// Returns true when shifting the cached scene bitmap from `(orig_cam_x, orig_cam_y)` by
+/// `(dx_css, dy_css)` is pixel-identical to a full render (no infinite grid clipping, and every
+/// element or notebook sheet intersecting the new viewport was already fully inside the snapshot).
+pub fn pan_snapshot_covers_viewport(
+    page: &WhiteboardPage,
+    orig_cam_x: f64,
+    orig_cam_y: f64,
+    dx_css: f64,
+    dy_css: f64,
+    css_w: f64,
+    css_h: f64,
+) -> bool {
+    if !page.is_notebook_mode() && page.grid_enabled {
+        return false;
+    }
+    if dx_css.abs() >= css_w || dy_css.abs() >= css_h {
+        return false;
+    }
+    let z = page.camera.zoom.max(0.05);
+    let pad = 28.0 / z;
+    let orig_x1 = -orig_cam_x / z;
+    let orig_y1 = -orig_cam_y / z;
+    let orig_x2 = (css_w - orig_cam_x) / z;
+    let orig_y2 = (css_h - orig_cam_y) / z;
+
+    let new_cam_x = orig_cam_x + dx_css;
+    let new_cam_y = orig_cam_y + dy_css;
+    let new_x1 = -new_cam_x / z - pad;
+    let new_y1 = -new_cam_y / z - pad;
+    let new_x2 = (css_w - new_cam_x) / z + pad;
+    let new_y2 = (css_h - new_cam_y) / z + pad;
+
+    if page.is_notebook_mode() {
+        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+        let total_h = page.notebook_total_height();
+        let intersects_new =
+            sheet_w + 8.0 >= new_x1 && -4.0 <= new_x2 && total_h + 12.0 >= new_y1 && -4.0 <= new_y2;
+        if intersects_new
+            && (-4.0 < orig_x1
+                || sheet_w + 8.0 > orig_x2
+                || -4.0 < orig_y1
+                || total_h + 12.0 > orig_y2)
+        {
+            return false;
+        }
+    }
+
+    for el in &page.elements {
+        let margin = (el.style.stroke_width * 2.0 + 16.0).max(20.0);
+        let (ex1, ey1, ex2, ey2) = (
+            el.x.min(el.x + el.width) - margin,
+            el.y.min(el.y + el.height) - margin,
+            el.x.max(el.x + el.width) + margin,
+            el.y.max(el.y + el.height) + margin,
+        );
+        let intersects_new = ex2 >= new_x1 && ex1 <= new_x2 && ey2 >= new_y1 && ey1 <= new_y2;
+        if intersects_new && (ex1 < orig_x1 || ex2 > orig_x2 || ey1 < orig_y1 || ey2 > orig_y2) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Ultra-fast O(1) GPU-blitted pan frame: shifts the cached scene bitmap by `(dx_css, dy_css)`
 /// with zero per-frame allocations, sorting, or element tessellation.
-#[allow(dead_code)]
 pub fn render_pan_preview_from_cache(
     canvas: &HtmlCanvasElement,
     cache: &HtmlCanvasElement,
@@ -1191,15 +1253,23 @@ pub fn render_pan_preview_from_cache(
     let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
         return false;
     };
-    let bg = match (page.background_color.as_deref(), is_dark) {
-        (Some(c), false) if !c.is_empty() => c,
-        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
-        (Some("#f5faff"), true) => "#0a1018",
-        (Some("#fffce8"), true) => "#14120a",
-        (Some("#fdf8f6"), true) => "#140d0d",
-        (Some(c), true) if !c.is_empty() => c,
-        (_, true) => "#000000",
-        (_, false) => "#ffffff",
+    let bg = if page.is_notebook_mode() {
+        if is_dark {
+            "#0b0e14"
+        } else {
+            "#e2e8f0"
+        }
+    } else {
+        match (page.background_color.as_deref(), is_dark) {
+            (Some(c), false) if !c.is_empty() => c,
+            (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+            (Some("#f5faff"), true) => "#0a1018",
+            (Some("#fffce8"), true) => "#14120a",
+            (Some("#fdf8f6"), true) => "#140d0d",
+            (Some(c), true) if !c.is_empty() => c,
+            (_, true) => "#000000",
+            (_, false) => "#ffffff",
+        }
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     ctx.set_fill_style_str(bg);
@@ -1370,9 +1440,9 @@ fn ink_preview_offset(
     {
         return None;
     }
-    let key = format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", page.id, el.id, page.camera.x,
+    let key = format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", page.id, el.id, page.camera.x,
         page.camera.y, page.camera.zoom, dpr, is_dark, page.is_notebook_mode(),
-        page.sheet_count, el.style.stroke_width, el.style.stroke_color);
+        page.sheet_count, el.style.stroke_width, el.style.stroke_color, el.style.simulate_pressure);
     INK_PROGRESS.with(|cache| {
         let canvas = canvas.unchecked_ref();
         let previous = cache.get(canvas).dyn_into::<js_sys::Array>().ok();
@@ -3177,12 +3247,12 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
     min_p.is_finite() && (max_p - min_p) > 0.03
 }
 
-// Balanced handwriting parameters modeled after Excalidraw's `perfect-freehand` engine:
-// snappy, fluid strokes without lag or over-smoothed letter corners.
-const PF_THINNING: f64 = 0.55;
+// Expressive handwriting parameters modeled after Excalidraw's `perfect-freehand` engine:
+// snappy, fluid strokes with unmistakable width modulation in Pressure mode vs uniform Normal mode.
+const PF_THINNING: f64 = 0.72;
 const PF_SMOOTHING: f64 = 0.5;
 const PF_STREAMLINE: f64 = 0.45;
-const PF_RATE_OF_PRESSURE_CHANGE: f64 = 0.275;
+const PF_RATE_OF_PRESSURE_CHANGE: f64 = 0.42;
 const PF_FIXED_PI: f64 = std::f64::consts::PI + 0.0001;
 
 #[derive(Clone, Copy)]
@@ -3207,7 +3277,8 @@ fn pf_rot_around(px: f64, py: f64, cx: f64, cy: f64, angle: f64) -> (f64, f64) {
 
 #[inline]
 fn pf_get_stroke_radius(size: f64, thinning: f64, pressure: f64) -> f64 {
-    (size * (0.5 - thinning * (0.5 - pressure))).max(0.25)
+    let p = pressure.clamp(0.05, 1.0);
+    (size * (0.5 - thinning * (0.5 - p))).max(0.25)
 }
 
 /// Pure-Rust implementation of `perfect-freehand`'s `getStrokePoints`.
@@ -3327,13 +3398,14 @@ fn pf_get_stroke_outline_points(
     let min_distance = (size * smoothing).powi(2);
 
     let mut prev_pressure = pts[0].pressure;
+    let sim_scale = (size * 0.65).max(1.5);
     if simulate_pressure {
         let warmup = n.min(10);
         for pt in &pts[..warmup] {
-            let sp = (pt.distance / size).min(1.0);
+            let sp = (pt.distance / sim_scale).min(1.0);
             let rp = (1.0 - sp).min(1.0);
             prev_pressure =
-                (prev_pressure + (rp - prev_pressure) * (sp * PF_RATE_OF_PRESSURE_CHANGE)).min(1.0);
+                (prev_pressure + (rp - prev_pressure) * (sp * PF_RATE_OF_PRESSURE_CHANGE)).clamp(0.12, 1.0);
         }
     }
 
@@ -3362,18 +3434,41 @@ fn pf_get_stroke_outline_points(
     let mut is_prev_point_sharp_corner = false;
     let mut first_radius = None;
 
+    let taper_start = if thinning != 0.0 && is_complete && total_length > size * 2.5 {
+        (size * 1.8).min(total_length * 0.12)
+    } else {
+        0.0
+    };
+    let taper_end = if thinning != 0.0 && is_complete && total_length > size * 2.5 {
+        (size * 2.4).min(total_length * 0.16)
+    } else {
+        0.0
+    };
+
     for i in 0..n {
         let pt = pts[i];
         let mut pressure = pt.pressure;
         if thinning != 0.0 {
             if simulate_pressure {
-                let sp = (pt.distance / size).min(1.0);
+                let sp = (pt.distance / sim_scale).min(1.0);
                 let rp = (1.0 - sp).min(1.0);
                 pressure = (prev_pressure
                     + (rp - prev_pressure) * (sp * PF_RATE_OF_PRESSURE_CHANGE))
-                    .min(1.0);
+                    .clamp(0.12, 1.0);
             }
-            radius = pf_get_stroke_radius(size, thinning, pressure);
+            let mut r = pf_get_stroke_radius(size, thinning, pressure);
+            if taper_start > 0.0 && pt.running_length < taper_start {
+                let t = (pt.running_length / taper_start).clamp(0.0, 1.0);
+                r *= 0.45 + 0.55 * t;
+            }
+            if taper_end > 0.0 {
+                let rem = (total_length - pt.running_length).max(0.0);
+                if rem < taper_end {
+                    let t = (rem / taper_end).clamp(0.0, 1.0);
+                    r *= 0.35 + 0.65 * t;
+                }
+            }
+            radius = r.max(0.25);
         } else {
             radius = (size * 0.5).max(0.25);
         }
@@ -3535,10 +3630,9 @@ fn get_perfect_freehand_outline(
     enable_thinning: bool,
     is_complete: bool,
 ) -> Vec<(f64, f64)> {
-    let has_real_pen_pressure = has_pressure_variation(pressures);
-    let use_thinning = enable_thinning || has_real_pen_pressure;
-    let thinning = if use_thinning { PF_THINNING } else { 0.0 };
-    let simulate_pressure = use_thinning && !has_real_pen_pressure;
+    let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
+    let has_real_pen_pressure = enable_thinning && has_pressure_variation(pressures);
+    let simulate_pressure = enable_thinning && !has_real_pen_pressure;
     let stroke_pts = pf_get_stroke_points(points, pressures, PF_STREAMLINE, is_complete);
     pf_get_stroke_outline_points(
         &stroke_pts,
