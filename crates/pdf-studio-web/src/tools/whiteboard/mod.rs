@@ -1921,6 +1921,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let active_fh_sync = active_fh_sync.clone();
             let drag_sync = drag_sync.clone();
             let pull_in_flight = pull_in_flight.clone();
+            let schedule_repush = schedule_persist.clone();
             Rc::new(move |show_syncing: bool| {
                 if restoring.get_value() || local_dirty.get_value() || pull_in_flight.get() {
                     return;
@@ -1962,6 +1963,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let pull_in_flight_inner = pull_in_flight.clone();
                 let active_fh_inner = active_fh_sync.clone();
                 let drag_inner = drag_sync.clone();
+                let schedule_repush_inner = schedule_repush.clone();
                 let epoch = cache_epoch.get_value();
                 wasm_bindgen_futures::spawn_local(async move {
                     let response = load_cloud_notebook_conditional(&uid, known_etag.as_deref()).await;
@@ -1997,6 +1999,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         .or_insert(v);
                                 }
                                 let mut changed = false;
+                                let mut needs_repush = false;
                                 let needs_initial_cloud_hydration = cloud_hydrated_uid
                                     .get_value()
                                     .as_deref()
@@ -2045,8 +2048,24 @@ pub fn WhiteboardView() -> impl IntoView {
                                             merged.active_page_id = local.active_page_id.clone();
                                         }
                                     }
-                                    if merged != *local || show_syncing || cloud_tombs != page_tombstones.get_value() {
-                                        chunks::save(&uid, &merged, &cloud_tombs, false);
+                                    needs_repush = !local_is_blank_default
+                                        && !(needs_initial_cloud_hydration && is_untouched_fresh_local)
+                                        && merged.pages.iter().any(|p| {
+                                            cloud_nb
+                                                .pages
+                                                .iter()
+                                                .find(|cp| cp.id == p.id)
+                                                .is_none_or(|cp| {
+                                                    p.updated_at > cp.updated_at
+                                                        || p.elements.len() != cp.elements.len()
+                                                })
+                                        });
+                                    if merged != *local
+                                        || show_syncing
+                                        || needs_repush
+                                        || cloud_tombs != page_tombstones.get_value()
+                                    {
+                                        chunks::save(&uid, &merged, &cloud_tombs, needs_repush);
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
                                         *local = merged;
@@ -2054,6 +2073,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 });
                                 cloud_hydrated_uid.set_value(Some(uid.clone()));
+                                if needs_repush {
+                                    schedule_repush_inner();
+                                }
                                 if changed {
                                     renderer::clear_all_asset_failures();
                                     scene_cache_sig.set_value(None);
