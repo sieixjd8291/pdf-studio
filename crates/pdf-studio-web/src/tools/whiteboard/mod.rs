@@ -6497,6 +6497,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let redraw = schedule_redraw.clone();
         let hover_rc = hover_cursor.clone();
         let draw_hover_up = draw_hover_cursor_now.clone();
+        let rect_up = cached_canvas_rect.clone();
         let undo_on_two_finger = do_undo.clone();
         move |ev: web_sys::PointerEvent, is_cancel: bool| {
             let ev_pid = ev.pointer_id();
@@ -6700,7 +6701,6 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Zero-lag O(1) commit: stamp the finalized stroke directly onto both
                             // the main canvas and the valid scene_cache bitmap BEFORE clearing
                             // the overlay so pointerup never flickers or triggers a full redraw.
-                            let rect_up = cached_canvas_rect.clone();
                             let dpr = canvas_ref
                                 .get_untracked()
                                 .and_then(|c| measure_canvas_rect(&c, &rect_up))
