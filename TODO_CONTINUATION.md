@@ -1,5 +1,8 @@
 # TODO Continuation — Lossless Compressed Per-Page Delta Sync for Whiteboard Notebooks
 
+## Resume here — new account
+Open `sieixjd8291/pdf-studio` on **`v0/whiteboard-chunks`** (base: `rust-branch`, last code commit: `05c1f58`). Read `AGENTS.md` first. Tasks 1–3 are implemented; Tasks 5–6 are partially implemented. **Start with Task 4**, then finish 5 and 6 below. Keep v1 available for rollback.
+
 ## Goal
 Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebook storage & cloud sync architecture in `pdf-studio` (pure Rust + Leptos WASM + existing Supabase `workspace-files` Storage & Realtime).
 
@@ -95,5 +98,9 @@ Implement a Notewise/Noteshelf-grade lossless, ultra-compact, low-latency notebo
 ## Changes & Status
 - **Task 1 implemented, compilation pending:** `whiteboard_codec.rs` adds WBPG v2, gzip, SHA-256, manifest with trash refs and global page order. Cargo unavailable here; verify locked build and round trips in Rust environment. Quantization is not bit-exact.
 - **Tasks 2–3 implemented, runtime verification pending:** Existing optional asset_id and cover_asset_id now carry SHA-256 on import (no duplicate model fields); legacy IDs resolved from byte cache on storage copies. PDF previews retain indexed wb-asset: refs. `storage/whiteboard_v2.rs` exposes scoped load_workspace/save_workspace, hydrate_page, binary asset helpers and revision-checked queue. Page and manifest writes are deliberately batched, not independent. Verify WASM bindings/Trunk and offline behavior with Rust available.
-- **Priority: Tasks 5 and 6 first.** Local restore, dirty writes, hydration and non-destructive migration before Task 4 transport.
-- **Task 4 dependency:** Implement cloud chunk transport in supabase.rs. Use scope_for(Some(uid)), idb_take_dirty and idb_ack_dirty after successful commit, never clear on read. Task 5/6 local portion wired in whiteboard/mod.rs and storage/whiteboard_v2.rs: scoped restore and migration, serialized dirty writes, active-page hydration, 900ms debounce and legacy offline retry marker. V1 transport remains active; do not acknowledge v2 queue on v1 success. Next: Task 4 transport, then switch startup/online flush and missing media to v2, verify cloud migration, remove legacy retry marker. Full snapshot cloning and missing legacy binaries still need attention. Cargo unavailable here; compile and runtime checks pending.
+- [x] **5 — Local:** `tools/whiteboard/mod.rs` tracks dirty pages, serializes IndexedDB writes, hydrates active-page media and debounces cloud saves by 900 ms. Current cloud saves and offline retries still use v1.
+- [x] **6 — Local:** `storage/whiteboard_v2.rs` restores scoped notebooks and migrates legacy local data without deleting the source.
+- [ ] **4 — Next:** Implement transport in `supabase.rs`. Confirm the existing `workspaces/{uid}/` bucket prefix and access policies. Use `scope_for(Some(uid))` and `idb_take_dirty`; call `idb_ack_dirty` only for matching revisions after a successful v2 manifest commit. Never acknowledge v2 on v1 success.
+- [ ] **5 — Remaining:** Connect v2 saves, startup/reconnect queue replay and missing-media downloads. Cache verified assets, address full-workspace cloning and retire the v1 retry marker after cutover.
+- [ ] **6 — Remaining:** Migrate cloud v1 only on confirmed v2 absence, not network/auth errors. Recover missing legacy binaries before publishing. Verify offline reload, account switching, interrupted uploads, two-device merges and rollback.
+- **Validation at handoff:** Only `git diff --check` and Rust delimiter checks passed for `05c1f58`. Cargo was unavailable; workspace/WASM compilation and runtime behavior remain unverified.
