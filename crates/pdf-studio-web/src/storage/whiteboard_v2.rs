@@ -259,10 +259,14 @@ pub async fn save_workspace(scope: &str, ws: &NotebookWorkspace, changed: &HashS
     let key = legacy_key(scope)?;
     let marker = format!("{key}:fallback");
     match save_chunks(scope, ws, changed, dirty).await {
-        Ok(()) => { storage_remove(&marker); Ok(()) }
+        Ok(()) => {
+            storage_remove(&marker);
+            storage_remove(&format!("{key}:recovery"));
+            Ok(())
+        }
         Err(err) if err.starts_with("IndexedDB") => {
             let json = serde_json::to_string(ws).map_err(|e| e.to_string())?;
-            if storage_set(&key, &json) && storage_set(&marker, "1") { return Ok(()); }
+            if storage_set(&format!("{key}:recovery"), &json) && storage_set(&marker, "2") { return Ok(()); }
             Err(err)
         }
         Err(err) => Err(err),
@@ -310,15 +314,43 @@ pub async fn hydrate_page(scope: &str, page: &mut WhiteboardPage) -> Result<(), 
     Ok(())
 }
 
+// This marker tracks unconfirmed legacy uploads only. A v1 success must never
+// acknowledge the independent page, asset or manifest revisions in sync_queue.
+pub fn pending_upload(uid: &str) -> Option<String> {
+    storage_get(&format!("{}:pending-upload", cloud_notebook_cache_key(uid)))
+}
+
+pub fn mark_upload(uid: &str, revision: &str) {
+    let _ = storage_set(&format!("{}:pending-upload", cloud_notebook_cache_key(uid)), revision);
+}
+
+pub fn confirm_upload(uid: &str, revision: &str) {
+    if pending_upload(uid).as_deref() == Some(revision) {
+        storage_remove(&format!("{}:pending-upload", cloud_notebook_cache_key(uid)));
+    }
+}
+
+pub async fn restore_or_migrate(scope: &str) -> Result<Option<NotebookWorkspace>, String> {
+    let Some(mut ws) = load_workspace(scope).await? else { return Ok(None) };
+    let key = legacy_key(scope)?;
+    if storage_get(&format!("{key}:fallback")).is_some() || matches!(idb_load_manifest(scope).await, Ok(None)) {
+        ws.normalize_hierarchy(&Default::default());
+        save_workspace(scope, &ws, &HashSet::new(), scope != "local").await?;
+    }
+    Ok(Some(ws))
+}
+
 pub async fn load_workspace(scope: &str) -> Result<Option<NotebookWorkspace>, String> {
     let key = legacy_key(scope)?;
-    let fallback = || storage_get(&key).map(|raw| serde_json::from_str::<NotebookWorkspace>(&raw)
+    let recovery = storage_get(&format!("{key}:fallback"));
+    let source = if recovery.as_deref() == Some("2") { format!("{key}:recovery") } else { key.clone() };
+    let fallback = || storage_get(&source).map(|raw| serde_json::from_str::<NotebookWorkspace>(&raw)
         .map_err(|e| e.to_string())).transpose();
     if storage_get(&format!("{key}:fallback")).is_some() { return fallback(); }
     let manifest = match idb_load_manifest(scope).await {
         Ok(Some(m)) => m,
         Ok(None) => return fallback(),
-        Err(err) if err.starts_with("IndexedDB") => return fallback()?.map(Some).ok_or(err),
+        Err(err) if err.starts_with("IndexedDB") => return fallback(),
         Err(err) => return Err(err),
     };
     let mut ws = NotebookWorkspace::fresh(manifest.updated_at);
@@ -331,9 +363,7 @@ pub async fn load_workspace(scope: &str) -> Result<Option<NotebookWorkspace>, St
     ws.extensions = manifest.extensions;
     for id in manifest.page_ids {
         let meta = manifest.page_hashes.get(&id).ok_or("Missing page metadata")?;
-        let mut page = idb_load_page_chunk(scope, &id, meta).await?;
-        if ws.active_page_id.as_ref() == Some(&id) { hydrate_page(scope, &mut page).await?; }
-        ws.pages.push(page);
+        ws.pages.push(idb_load_page_chunk(scope, &id, meta).await?);
     }
     for t in manifest.tombstones {
         let meta = manifest.page_hashes.get(&t.page_id).ok_or("Missing deleted page metadata")?;

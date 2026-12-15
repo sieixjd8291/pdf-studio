@@ -12,11 +12,15 @@ use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::toast::use_toast;
 use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
+#[cfg(target_arch = "wasm32")]
+use crate::storage::whiteboard_v2 as chunks;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::storage::save_local_notebook;
 use crate::storage::{
     cache_wb_asset_bytes, compute_wb_asset_id, decode_base64_data_url, encode_bytes_to_data_url,
     get_wb_asset_bytes, get_wb_asset_data_url, get_wb_asset_data_url_sync,
     load_cloud_cached_notebook, load_local_notebook, next_uid, now_ms,
-    offload_notebook_media_in_place, save_cloud_cached_notebook, save_local_notebook,
+    offload_notebook_media_in_place, save_cloud_cached_notebook,
 };
 use crate::supabase::{
     connect_whiteboard_realtime, disconnect_whiteboard_realtime, download_wb_asset_bytes,
@@ -1713,14 +1717,92 @@ pub fn WhiteboardView() -> impl IntoView {
         })
     };
 
-    // Fast coalescing local + cloud persistence: short 250ms debounce so edits flush rapidly
-    // without stalling behind requestIdleCallback, and cloud_status only reports "synced"
-    // after a confirmed 2xx Supabase Storage upload.
+    let cache_epoch = StoredValue::new(0u64);
+    let cache_ready = RwSignal::new(!cfg!(target_arch = "wasm32"));
+    let dirty_page_ids = StoredValue::new(HashSet::<String>::new());
+    let cache_running = StoredValue::new(false);
+    let cache_requested = StoredValue::new(false);
+    let write_cache = move || {
+        cache_requested.set_value(true);
+        if !cache_ready.get_untracked() || cache_running.get_value() { return; }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let epoch = cache_epoch.get_value();
+            let uid = active_mode_uid.get_value();
+            let scope = chunks::scope_for(uid.as_deref());
+            cache_running.set_value(true);
+            // Run after notebook.update releases its write lock. One writer coalesces
+            // edits made while the previous transaction was in flight.
+            wasm_bindgen_futures::spawn_local(async move {
+                while cache_epoch.try_get_value() == Some(epoch) && cache_requested.get_value() {
+                    let Some(snapshot) = notebook.try_get_untracked() else { return };
+                    cache_requested.set_value(false);
+                    let ids = dirty_page_ids.get_value();
+                    dirty_page_ids.set_value(HashSet::new());
+                    let result = chunks::save_workspace(&scope, &snapshot, &ids, uid.is_some()).await;
+                    if cache_epoch.try_get_value() != Some(epoch) { return; }
+                    if let Err(err) = result {
+                        dirty_page_ids.update_value(|pending| pending.extend(ids));
+                        cache_requested.set_value(true);
+                        toast.error(format!("Notebook cache not saved: {err}"));
+                        break;
+                    }
+                }
+                if cache_epoch.try_get_value() == Some(epoch) { cache_running.set_value(false); }
+            });
+        }
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let active_media = Memo::new(move |_| {
+            if !cache_ready.get() { return None; }
+            notebook.with(|ws| ws.active_page().map(|p| (cache_epoch.get_value(), p.id.clone())))
+        });
+        Effect::new(move |_| {
+            let Some((epoch, id)) = active_media.get() else { return };
+            let Some(mut page) = notebook.with_untracked(|ws| ws.active_page().cloned()) else { return };
+            let scope = chunks::scope_for(active_mode_uid.get_value().as_deref());
+            wasm_bindgen_futures::spawn_local(async move {
+                if pdf_studio_core::whiteboard_codec::page_asset_refs(&page).is_empty()
+                    || chunks::hydrate_page(&scope, &mut page).await.is_err()
+                    || cache_epoch.try_get_value() != Some(epoch) { return; }
+                let _ = notebook.try_update(|ws| {
+                    if ws.active_page_id.as_ref() != Some(&id) { return; }
+                    let Some(current) = ws.pages.iter_mut().find(|p| p.id == id && p.updated_at == page.updated_at) else { return };
+                    for element in &mut current.elements {
+                        let ElementKind::PdfDocument { pages, .. } = &mut element.kind else { continue };
+                        let Some(source) = page.elements.iter().find(|e| e.id == element.id) else { continue };
+                        if let ElementKind::PdfDocument { pages: hydrated, .. } = &source.kind {
+                            for (url, data) in pages.iter_mut().zip(hydrated) {
+                                if pdf_studio_core::whiteboard_codec::asset_reference(url).is_some()
+                                    && data.starts_with("data:") { url.clone_from(data); }
+                            }
+                        }
+                    }
+                });
+                renderer::clear_all_asset_failures();
+                scene_cache_sig.set_value(None);
+                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+            });
+        });
+    }
+
+    // Keep the v1 transport until the chunk publisher can acknowledge its own queue.
     let flush_persist_now = move |expected_rev: u64, show_error_toast: bool| {
+        if !cache_ready.get_untracked() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
+        if cache_requested.get_value() { write_cache(); }
+        if active_mode_uid.get_value().is_some() && web_sys::window().is_some_and(|w| !w.navigator().on_line()) {
+            let _ = cloud_status.try_set("local");
+            return;
+        }
+        let epoch = cache_epoch.get_value();
         let _ = notebook.try_with_untracked(|latest| {
             sync_element_tombstones(latest);
             if let Some(u) = auth.user.try_get_untracked().flatten() {
                 let uid = u.uid.clone();
+                #[cfg(target_arch = "wasm32")]
+                let pending = chunks::pending_upload(&uid);
                 save_cloud_cached_notebook(&uid, latest);
                 let tombs = page_tombstones.get_value();
                 upload_in_flight.set_value(true);
@@ -1731,6 +1813,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     latest.clone(),
                     tombs,
                     move |res| {
+                        if cache_epoch.try_get_value() != Some(epoch) { return; }
                         if !auth
                             .user
                             .try_get_untracked()
@@ -1776,12 +1859,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                         page_tombstones.set_value(merged_tombs);
                                         refresh_known_element_ids(&merged_nb);
                                         save_cloud_cached_notebook(&uid, &merged_nb);
+                                        write_cache();
                                         scene_cache_sig.set_value(None);
                                         let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                     }
                                 }
                                 upload_in_flight.set_value(false);
                                 if local_dirty_rev.get_value() == expected_rev {
+                                    #[cfg(target_arch = "wasm32")]
+                                    if let Some(revision) = pending.as_deref() {
+                                        chunks::confirm_upload(&uid, revision);
+                                    }
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
                                 }
@@ -1798,6 +1886,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     },
                 );
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
                 save_local_notebook(latest);
                 upload_in_flight.set_value(false);
                 if local_dirty_rev.get_value() == expected_rev {
@@ -1809,6 +1898,7 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let flush_before_unload = move || {
+        if !cache_ready.get_untracked() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
         if let Some(win) = web_sys::window() {
             if let Some(prev) = persist_timer.get_value() {
                 win.clear_timeout_with_handle(prev);
@@ -1825,6 +1915,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let tombs = page_tombstones.get_value();
                 flush_cloud_notebook_keepalive(&u.uid, latest, &tombs);
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
                 save_local_notebook(latest);
             }
         });
@@ -1870,11 +1961,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = if auth.user.try_get_untracked().flatten().is_some() {
-                    450
-                } else {
-                    900
-                };
+                let debounce_ms = 900;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -1887,7 +1974,15 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> = {
         let schedule_persist = schedule_persist.clone();
-        Arc::new(move |_nb: &NotebookWorkspace| {
+        Arc::new(move |nb: &NotebookWorkspace| {
+            if let Some(page) = nb.active_page() {
+                dirty_page_ids.update_value(|ids| { ids.insert(page.id.clone()); });
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(uid) = active_mode_uid.get_value() {
+                chunks::mark_upload(&uid, &format!("{}:{}:{}", nb.updated_at, now_ms(), local_dirty_rev.get_value()));
+            }
+            write_cache();
             schedule_persist();
         })
     };
@@ -1921,7 +2016,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let drag_sync = drag_sync.clone();
             let pull_in_flight = pull_in_flight.clone();
             Rc::new(move |show_syncing: bool| {
-                if pull_in_flight.get() {
+                if !cache_ready.get_untracked() || pull_in_flight.get() {
                     return;
                 }
                 let Some(u) = auth.user.try_get_untracked().flatten() else {
@@ -1961,8 +2056,11 @@ pub fn WhiteboardView() -> impl IntoView {
                 let pull_in_flight_inner = pull_in_flight.clone();
                 let active_fh_inner = active_fh_sync.clone();
                 let drag_inner = drag_sync.clone();
+                let epoch = cache_epoch.get_value();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match load_cloud_notebook_conditional(&uid, known_etag.as_deref()).await {
+                    let response = load_cloud_notebook_conditional(&uid, known_etag.as_deref()).await;
+                    if cache_epoch.try_get_value() != Some(epoch) { return; }
+                    match response {
                         CloudNotebookFetch::Updated {
                             notebook: cloud_nb,
                             tombstones: mut cloud_tombs,
@@ -2049,6 +2147,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
                                         save_cloud_cached_notebook(&uid, &merged);
+                                        write_cache();
                                         *local = merged;
                                         changed = true;
                                     }
@@ -2096,8 +2195,71 @@ pub fn WhiteboardView() -> impl IntoView {
 
         let pull_on_auth = pull_cloud_now.clone();
         let pull_in_flight_auth = pull_in_flight.clone();
+        let restored_scope = StoredValue::new(None::<Option<String>>);
         Effect::new(move |_| {
-            let Some(u) = auth.user.get() else {
+            let user = auth.user.get();
+            let uid = user.as_ref().map(|u| u.uid.clone());
+            if restored_scope.get_value().as_ref() == Some(&uid) { return; }
+            restored_scope.set_value(Some(uid.clone()));
+            cache_epoch.update_value(|epoch| *epoch = epoch.wrapping_add(1));
+            pull_in_flight_auth.set(false);
+            if active_mode_uid.get_value() != uid {
+                if let (Some(win), Some(handle)) = (web_sys::window(), persist_timer.get_value()) {
+                    win.clear_timeout_with_handle(handle);
+                }
+                persist_timer.set_value(None);
+                upload_in_flight.set_value(false);
+                page_tombstones.set_value(HashMap::new());
+                cache_running.set_value(false);
+                cache_requested.set_value(false);
+                dirty_page_ids.set_value(HashSet::new());
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                cache_ready.set(false);
+                let epoch = cache_epoch.get_value();
+                let pull = pull_on_auth.clone();
+                let scope = chunks::scope_for(uid.as_deref());
+                wasm_bindgen_futures::spawn_local(async move {
+                    let restored = chunks::restore_or_migrate(&scope).await;
+                    if cache_epoch.try_get_value() != Some(epoch)
+                        || auth.user.try_get_untracked().flatten().map(|u| u.uid) != uid { return; }
+                    match restored {
+                        Ok(Some(mut cached)) => {
+                            if local_dirty.get_value() {
+                                let Some(current) = notebook.try_get_untracked() else { return };
+                                cached = merge_notebooks(&current, &cached, &page_tombstones.get_value());
+                            }
+                            if uid.as_deref().and_then(chunks::pending_upload)
+                                .is_some_and(|rev| rev.starts_with(&format!("{}:", cached.updated_at))) {
+                                local_dirty.set_value(true);
+                            }
+                            refresh_known_element_ids(&cached);
+                            let _ = notebook.try_set(cached);
+                            renderer::clear_all_asset_failures();
+                            scene_cache_sig.set_value(None);
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            toast.error(format!("Could not restore notebook cache: {err}"));
+                            if uid.is_none() { return; }
+                        }
+                    }
+                    cache_ready.set(true);
+                    if cache_requested.get_value() { write_cache(); }
+                    if uid.is_some() {
+                        if local_dirty.get_value() {
+                            if web_sys::window().is_some_and(|w| w.navigator().on_line()) {
+                                flush_persist_now(local_dirty_rev.get_value(), false);
+                            }
+                        } else {
+                            pull(true);
+                        }
+                    }
+                });
+            }
+            let Some(u) = user else {
                 disconnect_whiteboard_realtime();
                 last_cloud_etag.set_value(None);
                 cloud_hydrated_uid.set_value(None);
@@ -2133,6 +2295,7 @@ pub fn WhiteboardView() -> impl IntoView {
             renderer::clear_all_asset_failures();
             scene_cache_sig.set_value(None);
             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+            #[cfg(not(target_arch = "wasm32"))]
             pull_on_auth(true);
             let pull_rt = pull_on_auth.clone();
             let pull_flag_rt = pull_in_flight_auth.clone();

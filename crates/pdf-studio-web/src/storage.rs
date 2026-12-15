@@ -1064,8 +1064,8 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
                 })
             });
             if had_inline {
+                // Keep the source intact until the v2 transaction has committed.
                 offload_notebook_media_in_place(&mut ws);
-                save_local_notebook(&ws);
             }
             ws
         }
@@ -1073,6 +1073,7 @@ pub fn load_local_notebook() -> pdf_studio_core::whiteboard::NotebookWorkspace {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn save_local_notebook(state: &pdf_studio_core::whiteboard::NotebookWorkspace) {
     let compact = compact_notebook_for_storage(state);
     if let Ok(json) = serde_json::to_string(&compact) {
