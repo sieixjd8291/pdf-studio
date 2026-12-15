@@ -15,6 +15,82 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)] // Consumed by the v2 page loader once migration is enabled.
+pub mod whiteboard_v2 {
+    use js_sys::{Promise, Uint8Array};
+    use pdf_studio_core::whiteboard_codec::{asset_reference, compute_content_hash, hydrate_asset_url};
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::JsFuture;
+
+    #[wasm_bindgen(inline_js = r#"
+    export async function whiteboardAsset(scope, hash, bytes, mime, dirty) {
+        const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open('pdf_studio_whiteboard_v2', 1);
+            let blocked = false;
+            req.onupgradeneeded = () => {
+                for (const name of ['manifest', 'pages', 'assets', 'sync_queue']) {
+                    if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
+                }
+            };
+            req.onblocked = () => { blocked = true; reject(new Error('Whiteboard database blocked')); };
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => blocked ? req.result.close() : resolve(req.result);
+        });
+        try {
+            return await new Promise((resolve, reject) => {
+                const write = bytes != null;
+                const tx = db.transaction(dirty ? ['assets','sync_queue'] : ['assets'],
+                    write ? 'readwrite' : 'readonly');
+                const store = tx.objectStore('assets');
+                const key = [scope, hash];
+                let result;
+                tx.oncomplete = () => resolve(result);
+                tx.onabort = () => reject(tx.error || new Error('Whiteboard asset transaction aborted'));
+                if (!write) {
+                    const read = store.get(key);
+                    read.onsuccess = () => { result = read.result?.bytes; };
+                    return;
+                }
+                const lookup = store.getKey(key);
+                lookup.onsuccess = () => {
+                    if (lookup.result === undefined) store.add({bytes, mime}, key);
+                    if (dirty) tx.objectStore('sync_queue').put({hash, mime}, [scope, 'asset:' + hash]);
+                };
+            });
+        } finally { db.close(); }
+    }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(js_name = whiteboardAsset)]
+        fn asset_transaction(scope: &str, hash: &str, bytes: JsValue, mime: &str, dirty: bool) -> Promise;
+    }
+
+    pub async fn idb_save_asset(
+        scope: &str, hash: &str, bytes: &[u8], mime: &str, dirty: bool,
+    ) -> Result<(), JsValue> {
+        if scope.is_empty() || compute_content_hash(bytes) != hash
+            || asset_reference(&format!("wb-asset:{hash};{mime}")).is_none()
+        {
+            return Err(JsValue::from_str("Invalid whiteboard asset"));
+        }
+        let data = Uint8Array::from(bytes);
+        JsFuture::from(asset_transaction(scope, hash, data.into(), mime, dirty)).await?;
+        Ok(())
+    }
+
+    pub async fn idb_load_asset(scope: &str, reference: &str) -> Result<Option<String>, JsValue> {
+        let (hash, mime) = asset_reference(reference).filter(|_| !scope.is_empty())
+            .ok_or_else(|| JsValue::from_str("Invalid whiteboard asset reference"))?;
+        let data = JsFuture::from(asset_transaction(scope, hash, JsValue::UNDEFINED, mime, false)).await?;
+        if data.is_undefined() {
+            return Ok(None);
+        }
+        let bytes = data.dyn_into::<Uint8Array>()?.to_vec();
+        hydrate_asset_url(reference, &bytes).map(Some).map_err(|e| JsValue::from_str(&e))
+    }
+}
+
 pub const SETTINGS_STORAGE_KEY: &str = "pdf-studio-settings";
 pub const GEMINI_KEY_STORAGE_KEY: &str = "pdf-studio-gemini-key";
 pub const GEMINI_KEY_EVENT: &str = "pdf-studio-gemini-key-change";

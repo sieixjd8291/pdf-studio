@@ -281,6 +281,15 @@ pub fn asset_reference(url: &str) -> Option<(&str, &str)> {
         .then_some((hash, mime))
 }
 
+/// Restore a storage reference only after verifying the cached bytes.
+pub fn hydrate_asset_url(reference: &str, bytes: &[u8]) -> Result<String, String> {
+    let (hash, mime) = asset_reference(reference).ok_or("Invalid asset reference")?;
+    if compute_content_hash(bytes) != hash {
+        return Err("Whiteboard asset hash mismatch".into());
+    }
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
 fn valid_mime(mime: &str) -> bool {
     (mime.starts_with("image/") || mime == "application/pdf")
         && mime.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.-+".contains(&b))
