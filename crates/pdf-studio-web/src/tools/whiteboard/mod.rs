@@ -1876,6 +1876,7 @@ pub fn WhiteboardView() -> impl IntoView {
         };
 
         let pull_on_auth = pull_cloud_now.clone();
+        let pull_in_flight_auth = pull_in_flight.clone();
         Effect::new(move |_| {
             let Some(u) = auth.user.get() else {
                 disconnect_whiteboard_realtime();
@@ -1915,7 +1916,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
             pull_on_auth(true);
             let pull_rt = pull_on_auth.clone();
-            let pull_flag_rt = pull_in_flight.clone();
+            let pull_flag_rt = pull_in_flight_auth.clone();
             connect_whiteboard_realtime(u.uid, move || {
                 if pull_flag_rt.get() {
                     // Coalesce concurrent realtime notifications so a second remote stroke
