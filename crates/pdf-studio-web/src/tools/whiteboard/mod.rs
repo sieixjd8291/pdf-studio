@@ -5407,7 +5407,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             };
             let is_idle = matches!(&*drag_rc.borrow(), DragAction::None);
-            let Some((rect_left, rect_top, _rect_w, _rect_h)) =
+            let Some((rect_left, rect_top, rect_w, rect_h)) =
                 measure_canvas_rect(&canvas, &rect_rc)
             else {
                 return;
