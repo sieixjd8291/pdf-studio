@@ -573,6 +573,86 @@ pub struct RenderOverlay<'a> {
 pub const MINIMAP_WIDTH: f64 = 176.0;
 pub const MINIMAP_HEIGHT: f64 = 112.0;
 
+#[derive(Default)]
+struct FrameStats {
+    count: u32,
+    total_ms: f64,
+    peak_ms: f64,
+    previous_start: Option<f64>,
+    peak_gap_ms: f64,
+    peak_input_ms: f64,
+}
+
+thread_local! {
+    static PROFILE_ENABLED: bool = web_sys::window()
+        .and_then(|win| win.location().search().ok())
+        .is_some_and(|query| query.trim_start_matches('?').split('&').any(|p| p == "wb-perf=1"));
+    static INK_STATS: RefCell<FrameStats> = RefCell::new(FrameStats::default());
+    static SCENE_STATS: RefCell<FrameStats> = RefCell::new(FrameStats::default());
+    static FIRST_PENDING_INK: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn note_ink_input(timestamp: f64) {
+    if PROFILE_ENABLED.with(|enabled| *enabled) && timestamp.is_finite() {
+        FIRST_PENDING_INK.with(|pending| pending.set(Some(pending.get().unwrap_or(timestamp))));
+    }
+}
+
+struct FrameTiming<'a> {
+    canvas: &'a HtmlCanvasElement,
+    clock: web_sys::Performance,
+    start: f64,
+    ink: bool,
+}
+
+impl<'a> FrameTiming<'a> {
+    fn start(canvas: &'a HtmlCanvasElement, ink: bool) -> Option<Self> {
+        if !PROFILE_ENABLED.with(|enabled| *enabled) {
+            return None;
+        }
+        let clock = web_sys::window()?.performance()?;
+        Some(Self { canvas, start: clock.now(), clock, ink })
+    }
+}
+
+impl Drop for FrameTiming<'_> {
+    fn drop(&mut self) {
+        let stats = if self.ink { &INK_STATS } else { &SCENE_STATS };
+        stats.with(|stats| {
+            let mut stats = stats.borrow_mut();
+            let finish = self.clock.now();
+            let elapsed = finish - self.start;
+            if self.ink {
+                if let Some(input) = FIRST_PENDING_INK.with(|pending| pending.take()) {
+                    let latency = finish - input;
+                    if (0.0..=250.0).contains(&latency) {
+                        stats.peak_input_ms = stats.peak_input_ms.max(latency);
+                    }
+                }
+            }
+            if let Some(previous) = stats.previous_start {
+                let gap = self.start - previous;
+                if gap <= 250.0 {
+                    stats.peak_gap_ms = stats.peak_gap_ms.max(gap);
+                }
+            }
+            stats.previous_start = Some(self.start);
+            stats.count += 1;
+            stats.total_ms += elapsed;
+            stats.peak_ms = stats.peak_ms.max(elapsed);
+            if stats.count == 60 {
+                let pixels = u64::from(self.canvas.width()) * u64::from(self.canvas.height());
+                let value = format!(
+                    "frames=60 avg_ms={:.2} max_ms={:.2} max_gap_ms={:.2} max_input_ms={:.2} backing_pixels={pixels}",
+                    stats.total_ms / 60.0, stats.peak_ms, stats.peak_gap_ms, stats.peak_input_ms,
+                );
+                let _ = self.canvas.set_attribute("data-wb-frame-stats", &value);
+                *stats = FrameStats { previous_start: Some(self.start), ..FrameStats::default() };
+            }
+        });
+    }
+}
+
 /// Interactive backing-buffer DPR bounded so huge HiDPI screens don't allocate
 /// excessive GPU memory or burn battery across stacked canvases.
 pub fn interactive_canvas_dpr(css_w: f64, css_h: f64) -> f64 {
@@ -580,9 +660,10 @@ pub fn interactive_canvas_dpr(css_w: f64, css_h: f64) -> f64 {
         .map(|w| w.device_pixel_ratio().clamp(1.0, 2.0))
         .unwrap_or(1.0);
     let area = (css_w.max(1.0)) * (css_h.max(1.0));
-    const MAX_INTERACTIVE_PIXELS: f64 = 2_600_000.0;
-    let max_dpr = (MAX_INTERACTIVE_PIXELS / area).sqrt();
-    raw.min(max_dpr).max(1.0)
+    // Scene, ink, cursor and the optional scene snapshot share the same DPR.
+    const MAX_LAYERED_PIXELS: f64 = 10_400_000.0;
+    let max_dpr = (MAX_LAYERED_PIXELS / (4.0 * area)).sqrt();
+    raw.min(max_dpr)
 }
 
 pub fn render_page_to_canvas(
@@ -593,6 +674,7 @@ pub fn render_page_to_canvas(
     dpr: f64,
     overlay: &RenderOverlay<'_>,
 ) {
+    let _timing = FrameTiming::start(canvas, false);
     let target_w = (css_w * dpr).round().max(1.0) as u32;
     let target_h = (css_h * dpr).round().max(1.0) as u32;
     if canvas.width() != target_w {
@@ -1257,8 +1339,60 @@ fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingC
     raw.dyn_into::<CanvasRenderingContext2d>().ok()
 }
 
-/// Renders ONLY the in-progress freehand stroke + optional brush cursor onto a dedicated
-/// transparent overlay `<canvas>` — zero full-scene redraws and zero bitmap blits.
+thread_local! {
+    static INK_PROGRESS: js_sys::WeakMap = js_sys::WeakMap::new();
+    static CURSOR_DAMAGE: js_sys::WeakMap = js_sys::WeakMap::new();
+}
+
+fn reset_overlay_progress(canvas: &HtmlCanvasElement) {
+    INK_PROGRESS.with(|cache| cache.delete(canvas.unchecked_ref()));
+    CURSOR_DAMAGE.with(|cache| cache.delete(canvas.unchecked_ref()));
+}
+
+// Store no additional backing buffer. Overlap is safe only for opaque solid ink;
+// transparent/highlighter ink still needs to be composited in a single fill.
+fn ink_preview_offset(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    el: &WhiteboardElement,
+    cursor_present: bool,
+    resized: bool,
+    dpr: f64,
+    is_dark: bool,
+) -> Option<usize> {
+    let ElementKind::Freehand { points, pressures } = &el.kind else { return None };
+    let color = el.style.stroke_color.as_bytes();
+    if cursor_present || points.len() < 48 || points.len() != pressures.len()
+        || el.style.opacity < 1.0 || !matches!(el.style.stroke_style, StrokeStyle::Solid)
+        || !(color.len() == 4 || color.len() == 7) || color[0] != b'#'
+        || !color[1..].iter().all(u8::is_ascii_hexdigit)
+        || el.style.stroke_width * page.camera.zoom > 18.0
+    {
+        return None;
+    }
+    let key = format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", page.id, el.id, page.camera.x,
+        page.camera.y, page.camera.zoom, dpr, is_dark, page.is_notebook_mode(),
+        page.sheet_count, el.style.stroke_width, el.style.stroke_color);
+    INK_PROGRESS.with(|cache| {
+        let canvas = canvas.unchecked_ref();
+        let previous = cache.get(canvas).dyn_into::<js_sys::Array>().ok();
+        let offset = if resized { 0 } else {
+            previous.filter(|entry| entry.get(0).as_string().as_deref() == Some(key.as_str()))
+                .and_then(|entry| entry.get(1).as_f64())
+                .map_or(0, |count| {
+                    let count = count as usize;
+                    if count == points.len() { count }
+                    else if count < points.len() { count.saturating_sub(12) }
+                    else { 0 }
+                })
+        };
+        let state = js_sys::Array::of2(&key.into(), &(points.len() as f64).into());
+        cache.set(canvas, state.as_ref());
+        Some(offset)
+    })
+}
+
+/// Renders the active stroke on the transparent overlay, retaining settled opaque ink.
 pub fn render_active_stroke_to_overlay(
     overlay_canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -1269,8 +1403,10 @@ pub fn render_active_stroke_to_overlay(
     brush_cursor: Option<BrushCursorOverlay<'_>>,
     is_dark: bool,
 ) {
+    let _timing = FrameTiming::start(overlay_canvas, true);
     let target_w = (css_w * dpr).round().max(1.0) as u32;
     let target_h = (css_h * dpr).round().max(1.0) as u32;
+    let resized = overlay_canvas.width() != target_w || overlay_canvas.height() != target_h;
     if overlay_canvas.width() != target_w {
         overlay_canvas.set_width(target_w);
     }
@@ -1278,10 +1414,18 @@ pub fn render_active_stroke_to_overlay(
         overlay_canvas.set_height(target_h);
     }
     let Some(ctx) = get_overlay_2d_context(overlay_canvas) else {
+        reset_overlay_progress(overlay_canvas);
         return;
     };
-    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    CURSOR_DAMAGE.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
+    let offset = ink_preview_offset(overlay_canvas, page, active_el, brush_cursor.is_some(), resized, dpr, is_dark);
+    if offset.is_none() {
+        INK_PROGRESS.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
+    }
+    if offset.unwrap_or(0) == 0 && !resized {
+        let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    }
 
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
     ctx.set_line_cap("round");
@@ -1306,7 +1450,11 @@ pub fn render_active_stroke_to_overlay(
         ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));
         set_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
         let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
-        draw_smooth_freehand_live(&ctx, active_el, points, pressures, stroke_col);
+        let start = offset.unwrap_or(0);
+        if start < points.len() {
+            let pressure_slice = if start == 0 { pressures.as_slice() } else { &pressures[start..] };
+            draw_smooth_freehand_live(&ctx, active_el, &points[start..], pressure_slice, stroke_col);
+        }
         ctx.restore();
     } else {
         draw_element(&ctx, active_el, is_dark, None, None, None, false);
@@ -1340,7 +1488,30 @@ pub fn render_cursor_to_overlay(
         return;
     };
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    INK_PROGRESS.with(|cache| cache.delete(overlay_canvas.unchecked_ref()));
+    CURSOR_DAMAGE.with(|cache| {
+        let canvas = overlay_canvas.unchecked_ref();
+        if let Ok(previous) = cache.get(canvas).dyn_into::<js_sys::Array>() {
+            let radius = previous.get(2).as_f64().unwrap_or(0.0);
+            if radius > 0.0 {
+                let x = previous.get(0).as_f64().unwrap_or(0.0);
+                let y = previous.get(1).as_f64().unwrap_or(0.0);
+                ctx.clear_rect(x - radius, y - radius, 2.0 * radius + 1.0, 2.0 * radius + 1.0);
+            }
+        } else {
+            ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+        }
+        let next = if let Some(cur) = brush_cursor.as_ref() {
+            js_sys::Array::of3(
+                &(cur.screen_x * dpr).floor().into(),
+                &(cur.screen_y * dpr).floor().into(),
+                &((cur.radius_px.clamp(9.0, 64.0) + 6.0) * dpr).ceil().into(),
+            )
+        } else {
+            js_sys::Array::new()
+        };
+        cache.set(canvas, next.as_ref());
+    });
     if let Some(cur) = brush_cursor {
         let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
         ctx.set_image_smoothing_enabled(true);
@@ -1363,6 +1534,7 @@ pub fn render_eraser_overlay(
     brush_cursor: Option<BrushCursorOverlay<'_>>,
     is_dark: bool,
 ) {
+    reset_overlay_progress(overlay_canvas);
     let target_w = (css_w * dpr).round().max(1.0) as u32;
     let target_h = (css_h * dpr).round().max(1.0) as u32;
     if overlay_canvas.width() != target_w {
@@ -1403,6 +1575,7 @@ pub fn render_eraser_overlay(
 
 /// Clears the transparent active-stroke overlay `<canvas>`.
 pub fn clear_overlay_canvas(overlay_canvas: &HtmlCanvasElement) {
+    reset_overlay_progress(overlay_canvas);
     let w = overlay_canvas.width();
     let h = overlay_canvas.height();
     if w == 0 || h == 0 {
@@ -1702,6 +1875,7 @@ thread_local! {
 struct MinimapContentCache {
     canvas: HtmlCanvasElement,
     key: (String, bool, bool, u32, usize, u64, u64, u64, u64),
+    transform: (f64, f64, f64),
 }
 
 fn minimap_elements_fingerprint(elements: &[WhiteboardElement]) -> u64 {
@@ -1732,6 +1906,7 @@ pub fn render_minimap(
     viewport_h: f64,
     is_dark: bool,
     frozen_tf: Option<(f64, f64, f64)>,
+    camera_gesture: bool,
 ) -> (f64, f64, f64) {
     let mw = MINIMAP_WIDTH;
     let mh = MINIMAP_HEIGHT;
@@ -1746,6 +1921,30 @@ pub fn render_minimap(
     let vy1 = -page.camera.y / z;
     let vx2 = (viewport_w - page.camera.x) / z;
     let vy2 = (viewport_h - page.camera.y) / z;
+
+    let view = (vx1, vy1, vx2, vy2);
+    if camera_gesture && frozen_tf.is_none() {
+        let reused = MINIMAP_CACHE.with(|cell| {
+            let guard = cell.borrow();
+            let cache = guard.as_ref()?;
+            let (page_id, dark, notebook_mode, sheets, count, ..) = &cache.key;
+            let tf = cache.transform;
+            let (x, y, scale) = tf;
+            if page_id != &page.id || *dark != is_dark || *notebook_mode != page.is_notebook_mode()
+                || *sheets != page.sheet_count.max(1) || *count != page.elements.len()
+                || vx1 < x || vy1 < y || (vx2 - x) * scale > mw || (vy2 - y) * scale > mh
+            {
+                return None;
+            }
+            let ctx = canvas.get_context("2d").ok()??.dyn_into::<CanvasRenderingContext2d>().ok()?;
+            ctx.draw_image_with_html_canvas_element(&cache.canvas, 0.0, 0.0).ok()?;
+            draw_minimap_viewport(&ctx, view, tf);
+            Some(tf)
+        });
+        if let Some(tf) = reused {
+            return tf;
+        }
+    }
 
     let (origin_x, origin_y, scale) = if let Some(tf) = frozen_tf {
         (tf.0, tf.1, tf.2.max(1e-6))
@@ -1825,6 +2024,7 @@ pub fn render_minimap(
                             *guard = Some(MinimapContentCache {
                                 canvas: off,
                                 key: cache_key.clone(),
+                                transform: (origin_x, origin_y, scale),
                             });
                         } else {
                             return false;
@@ -1845,19 +2045,26 @@ pub fn render_minimap(
                 draw_minimap_content(&ctx, page, origin_x, origin_y, scale, mw, mh, is_dark);
             }
 
-            // Viewport box
-            let bx = (vx1 - origin_x) * scale;
-            let by = (vy1 - origin_y) * scale;
-            let bw = ((vx2 - vx1) * scale).max(8.0);
-            let bh = ((vy2 - vy1) * scale).max(6.0);
-            ctx.set_fill_style_str("rgba(99, 102, 241, 0.14)");
-            ctx.set_stroke_style_str("#6366f1");
-            ctx.set_line_width(1.25);
-            ctx.fill_rect(bx, by, bw, bh);
-            ctx.stroke_rect(bx, by, bw, bh);
+            draw_minimap_viewport(&ctx, view, (origin_x, origin_y, scale));
         }
     }
     (origin_x, origin_y, scale)
+}
+
+fn draw_minimap_viewport(
+    ctx: &CanvasRenderingContext2d,
+    (vx1, vy1, vx2, vy2): (f64, f64, f64, f64),
+    (origin_x, origin_y, scale): (f64, f64, f64),
+) {
+    let bx = (vx1 - origin_x) * scale;
+    let by = (vy1 - origin_y) * scale;
+    let bw = ((vx2 - vx1) * scale).max(8.0);
+    let bh = ((vy2 - vy1) * scale).max(6.0);
+    ctx.set_fill_style_str("rgba(99, 102, 241, 0.14)");
+    ctx.set_stroke_style_str("#6366f1");
+    ctx.set_line_width(1.25);
+    ctx.fill_rect(bx, by, bw, bh);
+    ctx.stroke_rect(bx, by, bw, bh);
 }
 
 fn draw_minimap_content(
