@@ -3970,9 +3970,20 @@ pub fn WhiteboardView() -> impl IntoView {
                     let len = files.length();
                     if len > 0 {
                         ev.prevent_default();
+                        let base_pos = if len > 1 {
+                            notebook.try_get_untracked().and_then(|nb| {
+                                nb.active_page()
+                                    .map(|p| screen_to_world(&p.camera, 280.0, 180.0))
+                            })
+                        } else {
+                            None
+                        };
                         for i in 0..len {
                             if let Some(f) = files.get(i) {
-                                import_paste(f, None);
+                                let pos = base_pos.map(|(x, y)| {
+                                    (x + (i as f64) * 32.0, y + (i as f64) * 32.0)
+                                });
+                                import_paste(f, pos);
                             }
                         }
                     }
@@ -7095,7 +7106,7 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
-    // Image insertion
+    // Image insertion (supports selecting multiple images at once)
     let on_image_selected = {
         let push = push_history;
         let persist = persist_notebook.clone();
@@ -7109,78 +7120,105 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(files) = input.files() else {
                 return;
             };
-            let Some(file) = files.get(0) else {
-                return;
-            };
+            let mut picked: Vec<web_sys::File> = Vec::new();
+            for i in 0..files.length() {
+                if let Some(f) = files.get(i) {
+                    picked.push(f);
+                }
+            }
             input.set_value("");
+            if picked.is_empty() {
+                return;
+            }
             let persist_inner = persist.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
-                    return;
-                };
-                let bytes = js_sys::Uint8Array::new(&ab).to_vec();
-                let mime = {
-                    let t = file.type_();
-                    if t.is_empty() {
-                        "image/png".to_string()
+                let mut prepared: Vec<(String, String, u32, u32, f64, f64)> = Vec::new();
+                for file in picked {
+                    let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
+                        continue;
+                    };
+                    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                    let mime = {
+                        let t = file.type_();
+                        if t.is_empty() {
+                            "image/png".to_string()
+                        } else {
+                            t
+                        }
+                    };
+                    let data_url = encode_bytes_to_data_url(&mime, &bytes);
+                    let asset_id = compute_wb_asset_id("img", &bytes);
+                    cache_wb_asset_bytes(&asset_id, &mime, bytes);
+                    let (nat_w, nat_h) = measure_image_data_url(&data_url)
+                        .await
+                        .unwrap_or((320, 220));
+                    let disp_w = (nat_w as f64).clamp(120.0, 560.0);
+                    let disp_h = if nat_w > 0 {
+                        (disp_w * (nat_h as f64 / nat_w as f64)).max(40.0)
                     } else {
-                        t
-                    }
-                };
-                let data_url = encode_bytes_to_data_url(&mime, &bytes);
-                let asset_id = compute_wb_asset_id("img", &bytes);
-                cache_wb_asset_bytes(&asset_id, &mime, bytes);
-                let (nat_w, nat_h) = measure_image_data_url(&data_url)
-                    .await
-                    .unwrap_or((320, 220));
-                let disp_w = (nat_w as f64).clamp(120.0, 560.0);
-                let disp_h = if nat_w > 0 {
-                    (disp_w * (nat_h as f64 / nat_w as f64)).max(40.0)
-                } else {
-                    220.0
-                };
+                        220.0
+                    };
+                    prepared.push((data_url, asset_id, nat_w, nat_h, disp_w, disp_h));
+                }
+                if prepared.is_empty() {
+                    return;
+                }
 
                 push();
-                let id = next_uid("img");
                 let ts = now_ms();
+                let mut inserted_ids: Vec<String> = Vec::with_capacity(prepared.len());
+                let mut preload_urls: Vec<String> = Vec::with_capacity(prepared.len());
                 let mut updated_nb = None;
                 let _ = notebook.try_update(|nb| {
                     if let Some(p) = nb.active_page_mut() {
-                        let (wx, wy) = screen_to_world(&p.camera, 280.0, 180.0);
-                        let max_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                        p.elements.push(WhiteboardElement {
-                            id: id.clone(),
-                            x: wx,
-                            y: wy,
-                            width: disp_w,
-                            height: disp_h,
-                            angle: 0.0,
-                            seed: (ts as u32).max(1),
-                            style: ElementStyle::default(),
-                            kind: ElementKind::Image {
-                                data_url: String::new(),
-                                natural_width: nat_w,
-                                natural_height: nat_h,
-                                crop: None,
-                                asset_id: Some(asset_id.clone()),
-                            },
-                            group_ids: Vec::new(),
-                            locked: false,
-                            z_index: max_z + 1,
-                            updated_at: ts,
-                        });
+                        let mut next_z = p.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
+                        for (idx, (data_url, asset_id, nat_w, nat_h, disp_w, disp_h)) in
+                            prepared.into_iter().enumerate()
+                        {
+                            let id = next_uid("img");
+                            let offset = (idx as f64) * 28.0;
+                            let (wx, wy) =
+                                screen_to_world(&p.camera, 280.0 + offset, 180.0 + offset);
+                            next_z += 1;
+                            p.elements.push(WhiteboardElement {
+                                id: id.clone(),
+                                x: wx,
+                                y: wy,
+                                width: disp_w,
+                                height: disp_h,
+                                angle: 0.0,
+                                seed: ((ts as u32).wrapping_add(idx as u32)).max(1),
+                                style: ElementStyle::default(),
+                                kind: ElementKind::Image {
+                                    data_url: String::new(),
+                                    natural_width: nat_w,
+                                    natural_height: nat_h,
+                                    crop: None,
+                                    asset_id: Some(asset_id),
+                                },
+                                group_ids: Vec::new(),
+                                locked: false,
+                                z_index: next_z,
+                                updated_at: ts,
+                            });
+                            inserted_ids.push(id);
+                            preload_urls.push(data_url);
+                        }
                         p.updated_at = ts;
                         nb.updated_at = ts;
                         updated_nb = Some(nb.clone());
                     }
                 });
-                let _ = last_written_element_id.try_set(Some(id.clone()));
-                preload_whiteboard_image(&data_url, move || {
-                    scene_cache_sig.set_value(None);
-                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                });
-                let mut sel = HashSet::new();
-                sel.insert(id);
+                if let Some(last_id) = inserted_ids.last() {
+                    let _ = last_written_element_id.try_set(Some(last_id.clone()));
+                }
+                for data_url in preload_urls {
+                    preload_whiteboard_image(&data_url, move || {
+                        scene_cache_sig.set_value(None);
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                    });
+                }
+                let sel: HashSet<String> = inserted_ids.into_iter().collect();
                 let _ = selected_ids.try_set(sel);
                 let _ = active_tool.try_set(WhiteboardTool::Select);
                 if let Some(nb) = updated_nb {
@@ -7203,9 +7241,21 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(files) = input.files() else {
                 return;
             };
-            for i in 0..files.length() {
+            let len = files.length();
+            let base_pos = if len > 1 {
+                notebook.try_get_untracked().and_then(|nb| {
+                    nb.active_page()
+                        .map(|p| screen_to_world(&p.camera, 280.0, 180.0))
+                })
+            } else {
+                None
+            };
+            for i in 0..len {
                 if let Some(f) = files.get(i) {
-                    imp(f, None);
+                    let pos = base_pos.map(|(x, y)| {
+                        (x + (i as f64) * 32.0, y + (i as f64) * 32.0)
+                    });
+                    imp(f, pos);
                 }
             }
             input.set_value("");
@@ -7495,9 +7545,22 @@ pub fn WhiteboardView() -> impl IntoView {
                         });
                         if let Some(dt) = ev.data_transfer() {
                             if let Some(files) = dt.files() {
-                                for i in 0..files.length() {
+                                let len = files.length();
+                                let base_pos = drop_pos.or_else(|| {
+                                    if len > 1 {
+                                        notebook.try_get_untracked().and_then(|nb| {
+                                            nb.active_page()
+                                                .map(|p| screen_to_world(&p.camera, 280.0, 180.0))
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                });
+                                for i in 0..len {
                                     if let Some(f) = files.get(i) {
-                                        let pos = drop_pos.map(|(x, y)| (x + (i as f64) * 28.0, y + (i as f64) * 28.0));
+                                        let pos = base_pos.map(|(x, y)| {
+                                            (x + (i as f64) * 28.0, y + (i as f64) * 28.0)
+                                        });
                                         imp(f, pos);
                                     }
                                 }
@@ -7509,6 +7572,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 <input
                     type="file"
                     accept="image/*"
+                    multiple=true
                     class="wb-hidden-input"
                     node_ref=image_input_ref
                     on:change=on_image_selected

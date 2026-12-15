@@ -902,50 +902,78 @@ pub fn NotebookSidebar(
             return;
         };
         let Some(files) = input.files() else { return };
-        let Some(file) = files.get(0) else { return };
+        let mut picked: Vec<web_sys::File> = Vec::new();
+        for i in 0..files.length() {
+            if let Some(f) = files.get(i) {
+                picked.push(f);
+            }
+        }
         input.set_value("");
-        let filename = file.name();
-        let lower = filename.to_lowercase();
+        if picked.is_empty() {
+            return;
+        }
         let persist_inner = Arc::clone(&persist_for_import);
         wasm_bindgen_futures::spawn_local(async move {
-            let ts = now_ms();
-            let parsed = if lower.ends_with(".zip") {
-                match JsFuture::from(file.array_buffer()).await {
-                    Ok(buf) => {
-                        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                        page_tombstones
-                            .with_value(|t| import_workspace_from_zip_bytes(&bytes, ts, t))
+            let mut total_pages = 0usize;
+            let mut imported_files = 0usize;
+            let mut last_name = String::new();
+            let mut last_err: Option<String> = None;
+            for file in picked {
+                let filename = file.name();
+                let lower = filename.to_lowercase();
+                let ts = now_ms();
+                let parsed = if lower.ends_with(".zip") {
+                    match JsFuture::from(file.array_buffer()).await {
+                        Ok(buf) => {
+                            let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                            page_tombstones
+                                .with_value(|t| import_workspace_from_zip_bytes(&bytes, ts, t))
+                        }
+                        Err(_) => Err("Failed to read ZIP file".to_string()),
                     }
-                    Err(_) => Err("Failed to read ZIP file".to_string()),
-                }
-            } else {
-                match JsFuture::from(file.text()).await {
-                    Ok(val) => {
-                        let raw = val.as_string().unwrap_or_default();
-                        page_tombstones.with_value(|t| import_whiteboard_json(&raw, ts, t))
+                } else {
+                    match JsFuture::from(file.text()).await {
+                        Ok(val) => {
+                            let raw = val.as_string().unwrap_or_default();
+                            page_tombstones.with_value(|t| import_whiteboard_json(&raw, ts, t))
+                        }
+                        Err(_) => Err("Failed to read JSON file".to_string()),
                     }
-                    Err(_) => Err("Failed to read JSON file".to_string()),
-                }
-            };
-            match parsed {
-                Ok(incoming) => {
-                    let mut imported_pages = 0usize;
-                    notebook.update(|nb| {
-                        page_tombstones.with_value(|t| {
-                            imported_pages = merge_imported_workspace(nb, incoming, ts, t);
+                };
+                match parsed {
+                    Ok(incoming) => {
+                        let mut imported_pages = 0usize;
+                        notebook.update(|nb| {
+                            page_tombstones.with_value(|t| {
+                                imported_pages = merge_imported_workspace(nb, incoming, ts, t);
+                            });
                         });
-                    });
-                    selected_ids.set(HashSet::new());
-                    active_tab.set(SidebarTab::Explorer);
-                    notebook.with_untracked(|nb| persist_inner(nb));
+                        total_pages += imported_pages;
+                        imported_files += 1;
+                        last_name = filename;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            if imported_files > 0 {
+                selected_ids.set(HashSet::new());
+                active_tab.set(SidebarTab::Explorer);
+                notebook.with_untracked(|nb| persist_inner(nb));
+                if imported_files == 1 {
                     show_status(format!(
-                        "Imported {imported_pages} page{} from {filename}",
-                        if imported_pages == 1 { "" } else { "s" }
+                        "Imported {total_pages} page{} from {last_name}",
+                        if total_pages == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    show_status(format!(
+                        "Imported {total_pages} page{} from {imported_files} files",
+                        if total_pages == 1 { "" } else { "s" }
                     ));
                 }
-                Err(err) => {
-                    show_status(format!("Import error: {err}"));
-                }
+            } else if let Some(err) = last_err {
+                show_status(format!("Import error: {err}"));
             }
         });
     };
@@ -955,6 +983,7 @@ pub fn NotebookSidebar(
             <input
                 type="file"
                 accept=".zip,.json,.excalidraw,application/zip,application/json"
+                multiple=true
                 class="wb-hidden-input"
                 node_ref=import_input_ref
                 on:change=on_import_file
