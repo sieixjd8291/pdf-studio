@@ -1892,11 +1892,15 @@ pub fn WhiteboardView() -> impl IntoView {
             schedule_persist();
         })
     };
+    let pull_trigger = StoredValue::new_local(Option::<Rc<dyn Fn(bool)>>::None);
     let sync_cloud_now: Arc<dyn Fn() + Send + Sync> = {
         let flush_persist_now = flush_persist_now.clone();
         Arc::new(move || {
-            if auth.user.try_get_untracked().flatten().is_none() {
+            let Some(u) = auth.user.try_get_untracked().flatten() else {
                 let _ = cloud_status.try_set("local");
+                return;
+            };
+            if restoring.get_value() {
                 return;
             }
             if let Some(win) = web_sys::window() {
@@ -1904,6 +1908,16 @@ pub fn WhiteboardView() -> impl IntoView {
                     win.clear_timeout_with_handle(prev);
                     persist_timer.set_value(None);
                 }
+            }
+            let hydrated = cloud_hydrated_uid.get_value().as_deref() == Some(u.uid.as_str());
+            if !local_dirty.get_value() || !hydrated {
+                toast.info("Syncing Whiteboard from Cloud…");
+                pull_trigger.with_value(|f| {
+                    if let Some(pull) = f {
+                        pull(true);
+                    }
+                });
+                return;
             }
             let rev_now = local_dirty_rev.get_value();
             let _ = cloud_status.try_set("syncing");
@@ -1917,14 +1931,27 @@ pub fn WhiteboardView() -> impl IntoView {
         let active_fh_sync = active_freehand.clone();
         let drag_sync = drag_state.clone();
         let pull_in_flight = Rc::new(std::cell::Cell::new(false));
+        let pull_started_ms = Rc::new(std::cell::Cell::new(0u64));
         let pull_cloud_now: Rc<dyn Fn(bool)> = {
             let active_fh_sync = active_fh_sync.clone();
             let drag_sync = drag_sync.clone();
             let pull_in_flight = pull_in_flight.clone();
+            let pull_started_ms = pull_started_ms.clone();
             let schedule_repush = schedule_persist.clone();
             Rc::new(move |show_syncing: bool| {
-                if restoring.get_value() || local_dirty.get_value() || pull_in_flight.get() {
+                if restoring.get_value() || local_dirty.get_value() {
                     return;
+                }
+                if pull_in_flight.get() {
+                    // Recover if an earlier pull stalled past 90s
+                    if pull_started_ms.get() > 0
+                        && now_ms().saturating_sub(pull_started_ms.get()) > 90_000
+                    {
+                        pull_in_flight.set(false);
+                        pull_started_ms.set(0);
+                    } else {
+                        return;
+                    }
                 }
                 let Some(u) = auth.user.try_get_untracked().flatten() else {
                     return;
@@ -1951,6 +1978,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 let rev_before = local_dirty_rev.get_value();
                 pull_in_flight.set(true);
+                pull_started_ms.set(now_ms());
                 if show_syncing {
                     let _ = cloud_status.try_set("syncing");
                 }
@@ -1961,6 +1989,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     last_cloud_etag.get_value()
                 };
                 let pull_in_flight_inner = pull_in_flight.clone();
+                let pull_started_inner = pull_started_ms.clone();
                 let active_fh_inner = active_fh_sync.clone();
                 let drag_inner = drag_sync.clone();
                 let schedule_repush_inner = schedule_repush.clone();
@@ -2112,12 +2141,15 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
                     pull_in_flight_inner.set(false);
+                    pull_started_inner.set(0);
                 });
             })
         };
+        pull_trigger.set_value(Some(pull_cloud_now.clone()));
 
         let pull_on_auth = pull_cloud_now.clone();
         let pull_in_flight_auth = pull_in_flight.clone();
+        let pull_started_auth = pull_started_ms.clone();
         let restore_epoch = cache_epoch;
         let mut previous_mode = None;
         Effect::new(move |_| {
@@ -2129,6 +2161,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let epoch = restore_epoch.get_value().wrapping_add(1);
             restore_epoch.set_value(epoch);
             pull_in_flight_auth.set(false);
+            pull_started_auth.set(0);
             page_tombstones.set_value(HashMap::new());
             upload_in_flight.set_value(false);
             if let (Some(win),Some(timer))=(web_sys::window(),persist_timer.get_value()) {
@@ -2158,13 +2191,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         render_tick.update(|t|*t=t.wrapping_add(1));
                     }
                     Ok(None) => {
-                        pending |= !uid.is_empty() && load_cloud_cached_notebook(&uid).is_some();
                         notebook.update(offload_notebook_media_in_place);
                     }
                     Err(err) => {
-                        toast.error(err);
-                        cloud_status.set("error");
-                        return;
+                        if uid.is_empty() {
+                            restoring.set_value(false);
+                            toast.error(err);
+                            cloud_status.set("error");
+                            return;
+                        }
+                        // In Cloud Mode, local IndexedDB is only a cache; always recover from cloud.
                     }
                 }
                 restoring.set_value(false);
@@ -2238,6 +2274,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let pull_interval = pull_cloud_now.clone();
             let flush_interval = flush_persist_now.clone();
             let pull_flag_watchdog = pull_in_flight.clone();
+            let pull_started_watchdog = pull_started_ms.clone();
             let drag_interval = drag_state.clone();
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
@@ -2251,6 +2288,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     {
                         upload_in_flight.set_value(false);
                         upload_started_ms.set_value(0);
+                        let _ = cloud_status.try_set("error");
+                    }
+                    if pull_flag_watchdog.get()
+                        && pull_started_watchdog.get() > 0
+                        && now_ms().saturating_sub(pull_started_watchdog.get()) > 90_000
+                    {
+                        pull_flag_watchdog.set(false);
+                        pull_started_watchdog.set(0);
                         let _ = cloud_status.try_set("error");
                     }
                     let pointer_busy = is_drawing_freehand.get_value()
