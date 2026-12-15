@@ -5883,6 +5883,31 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   height: 100%;
   display: block;
   touch-action: none;
+  contain: strict;
+}
+.wb-overlay-canvas {
+  will-change: contents;
+}
+.wb-dom-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 15;
+  pointer-events: none;
+  border-radius: 9999px;
+  box-sizing: border-box;
+  will-change: transform;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  contain: layout style;
+}
+.wb-dom-cursor-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  pointer-events: none;
+  display: none;
 }
 
 .wb-hidden-input {
@@ -5976,9 +6001,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   margin: 0;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  background: var(--surface);
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(8px);
+  contain: layout paint style;
   min-width: 0;
   max-width: 100%;
   overflow: visible;
@@ -6072,7 +6097,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   padding: 0 10px;
   border-radius: 9px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  background: var(--surface);
   color: var(--ink);
   font-size: 12px;
   font-weight: 500;
@@ -6080,7 +6105,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   flex-shrink: 0;
   cursor: pointer;
   box-shadow: var(--shadow-xs);
-  backdrop-filter: blur(8px);
   transition: transform 110ms ease-out, opacity 110ms ease-out, background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
 }
 .wb-pill-btn:hover {
@@ -6287,9 +6311,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   padding: 12px;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  background: var(--surface);
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(10px);
+  contain: layout paint style;
   display: flex;
   flex-direction: column;
   gap: 11px;
@@ -6513,9 +6537,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   padding: 3px;
   border-radius: 10px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  background: var(--surface);
   box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(8px);
+  contain: layout paint style;
 }
 .wb-ctrl-btn {
   display: inline-flex;
@@ -6987,9 +7011,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   padding: 5px 8px;
   border-radius: 10px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--surface);
   box-shadow: var(--shadow-sm);
+  contain: layout paint style;
 }
 .wb-eraser-btn {
   display: inline-flex;

@@ -54,7 +54,7 @@ use pdf_studio_core::whiteboard::{
 use renderer::{
     clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
     pan_snapshot_covers_viewport, preload_whiteboard_image, render_active_stroke_to_overlay,
-    render_cursor_to_overlay, render_eraser_overlay, render_laser_overlay, render_minimap,
+    render_eraser_overlay, render_laser_overlay, render_minimap,
     render_page_to_canvas, render_pan_preview_from_cache, render_single_element_overlay,
     snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
     LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
@@ -695,20 +695,177 @@ fn expand_group_selection(page: &WhiteboardPage, ids: &mut HashSet<String>) {
 }
 
 /// Reads sub-pixel `clientX`/`clientY` as `f64` from any `PointerEvent` (avoiding `i32`
-/// truncation on high-DPI Android phones/tablets and styluses).
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(method, getter, js_name = "clientX")]
+    fn pointer_client_x_f64(this: &web_sys::PointerEvent) -> f64;
+    #[wasm_bindgen(method, getter, js_name = "clientY")]
+    fn pointer_client_y_f64(this: &web_sys::PointerEvent) -> f64;
+}
+
+thread_local! {
+    static GET_COALESCED_KEY: JsValue = JsValue::from_str("getCoalescedEvents");
+    static DOM_CURSOR_CACHE: RefCell<DomCursorCache> = RefCell::new(DomCursorCache::default());
+}
+
+#[derive(Default, PartialEq)]
+struct DomCursorCache {
+    visible: bool,
+    radius_tenths: i32,
+    color: String,
+    is_eraser: bool,
+    is_laser: bool,
+    is_stylus: bool,
+    is_dark: bool,
+}
+
+fn hide_dom_cursor(cursor_ref: &NodeRef<leptos::html::Div>) {
+    let was_visible = DOM_CURSOR_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let prev = cache.visible;
+        cache.visible = false;
+        prev
+    });
+    if !was_visible {
+        return;
+    }
+    if let Some(el) = cursor_ref.get_untracked() {
+        let _ = el.style().set_property("display", "none");
+    }
+}
+
+fn update_dom_cursor(
+    cursor_ref: &NodeRef<leptos::html::Div>,
+    dot_ref: &NodeRef<leptos::html::Div>,
+    brush_cursor: Option<BrushCursorOverlay<'_>>,
+    is_dark: bool,
+) {
+    let Some(cur) = brush_cursor else {
+        hide_dom_cursor(cursor_ref);
+        return;
+    };
+    let Some(el) = cursor_ref.get_untracked() else {
+        return;
+    };
+    let r = cur.radius_px.clamp(2.5, 64.0);
+    let tx = cur.screen_x - r;
+    let ty = cur.screen_y - r;
+    let style = el.style();
+    let _ = style.set_property(
+        "transform",
+        &format!("translate3d({tx:.2}px,{ty:.2}px,0)"),
+    );
+
+    let radius_tenths = (r * 10.0).round() as i32;
+    let style_changed = DOM_CURSOR_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let changed = !cache.visible
+            || cache.radius_tenths != radius_tenths
+            || cache.is_eraser != cur.is_eraser
+            || cache.is_laser != cur.is_laser
+            || cache.is_stylus != cur.is_stylus
+            || cache.is_dark != is_dark
+            || cache.color != cur.color;
+        if changed {
+            cache.visible = true;
+            cache.radius_tenths = radius_tenths;
+            cache.is_eraser = cur.is_eraser;
+            cache.is_laser = cur.is_laser;
+            cache.is_stylus = cur.is_stylus;
+            cache.is_dark = is_dark;
+            cache.color.clear();
+            cache.color.push_str(cur.color);
+        }
+        changed
+    });
+
+    if !style_changed {
+        return;
+    }
+
+    let diam = r * 2.0;
+    let _ = style.set_property("display", "flex");
+    let _ = style.set_property("width", &format!("{diam:.1}px"));
+    let _ = style.set_property("height", &format!("{diam:.1}px"));
+
+    let (border, bg, shadow, show_dot, dot_bg) = if cur.is_laser {
+        (
+            format!("2px solid {}", cur.color),
+            "transparent".to_string(),
+            format!("0 0 8px {}", cur.color),
+            true,
+            cur.color.to_string(),
+        )
+    } else if cur.is_eraser {
+        let ring = if is_dark {
+            "rgba(241,245,249,0.9)"
+        } else {
+            "rgba(15,23,42,0.8)"
+        };
+        let fill = if is_dark {
+            "rgba(255,255,255,0.12)"
+        } else {
+            "rgba(15,23,42,0.06)"
+        };
+        (
+            format!("1.5px solid {ring}"),
+            fill.to_string(),
+            if is_dark {
+                "0 0 0 1px rgba(0,0,0,0.65)".to_string()
+            } else {
+                "0 0 0 1px rgba(255,255,255,0.85)".to_string()
+            },
+            r >= 9.0,
+            ring.to_string(),
+        )
+    } else {
+        let stroke_col = if cur.color.eq_ignore_ascii_case("#0f172a")
+            || cur.color.eq_ignore_ascii_case("#000000")
+            || cur.color.eq_ignore_ascii_case("#111827")
+        {
+            if is_dark { "#f8fafc" } else { cur.color }
+        } else {
+            cur.color
+        };
+        let halo = if is_dark {
+            "0 0 0 1px rgba(0,0,0,0.75)"
+        } else {
+            "0 0 0 1px rgba(255,255,255,0.9)"
+        };
+        (
+            format!("1.5px solid {stroke_col}"),
+            "transparent".to_string(),
+            halo.to_string(),
+            cur.is_stylus || r >= 8.0,
+            stroke_col.to_string(),
+        )
+    };
+
+    let _ = style.set_property("border", &border);
+    let _ = style.set_property("background", &bg);
+    let _ = style.set_property("box-shadow", &shadow);
+
+    if let Some(dot) = dot_ref.get_untracked() {
+        let dstyle = dot.style();
+        if show_dot {
+            let _ = dstyle.set_property("display", "block");
+            let _ = dstyle.set_property("background", &dot_bg);
+        } else {
+            let _ = dstyle.set_property("display", "none");
+        }
+    }
+}
+
+/// Zero-reflection sub-pixel `clientX`/`clientY` getter preserving fractional coordinates
+/// on high-DPI displays and styluses without per-event JS string allocations.
 #[inline]
 fn pointer_client_xy(ev: &web_sys::PointerEvent) -> (f64, f64) {
-    let cx = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("clientX"))
-        .ok()
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or_else(|| ev.client_x() as f64);
-    let cy = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("clientY"))
-        .ok()
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or_else(|| ev.client_y() as f64);
-    (cx, cy)
+    let cx = ev.pointer_client_x_f64();
+    let cy = ev.pointer_client_y_f64();
+    (
+        if cx.is_finite() { cx } else { ev.client_x() as f64 },
+        if cy.is_finite() { cy } else { ev.client_y() as f64 },
+    )
 }
 
 /// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
@@ -749,7 +906,7 @@ fn extract_coalesced_samples(
         }
     };
 
-    if let Ok(func_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getCoalescedEvents")) {
+    if let Ok(func_val) = GET_COALESCED_KEY.with(|k| js_sys::Reflect::get(ev.as_ref(), k)) {
         if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
             if let Ok(list) = func.call0(ev.as_ref()) {
                 if let Ok(arr) = list.dyn_into::<js_sys::Array>() {
@@ -793,12 +950,17 @@ fn extract_coalesced_samples(
 /// Detects native & Bluetooth stylus input even when tablet browsers report quirky pointerType
 /// values by checking both `pointerType == "pen"` and hardware tilt/twist telemetry.
 #[inline]
-fn is_stylus_pointer(ev: &web_sys::PointerEvent) -> bool {
-    let ptype = ev.pointer_type();
+fn is_stylus_pointer_with_type(ev: &web_sys::PointerEvent, ptype: &str) -> bool {
     if ptype == "pen" {
         return true;
     }
     ptype == "touch" && (ev.tilt_x() != 0 || ev.tilt_y() != 0 || ev.twist() != 0)
+}
+
+#[inline]
+fn is_stylus_pointer(ev: &web_sys::PointerEvent) -> bool {
+    let ptype = ev.pointer_type();
+    is_stylus_pointer_with_type(ev, &ptype)
 }
 
 /// Detects resting palm/hand-edge contacts on tablets (Android/iPad/Windows) using contact geometry.
@@ -1289,7 +1451,9 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let overlay_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
-    let cursor_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let cursor_dom_ref = NodeRef::<leptos::html::Div>::new();
+    let cursor_dot_ref = NodeRef::<leptos::html::Div>::new();
+    let last_pointer_activity_ms = StoredValue::new_value(0u64);
     let minimap_ref = NodeRef::<leptos::html::Canvas>::new();
     let stage_ref = NodeRef::<leptos::html::Div>::new();
     let image_input_ref = NodeRef::<leptos::html::Input>::new();
@@ -1998,6 +2162,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let pull_interval = pull_cloud_now.clone();
             let flush_interval = flush_persist_now.clone();
             let pull_flag_watchdog = pull_in_flight.clone();
+            let drag_interval = drag_state.clone();
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
@@ -2012,10 +2177,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         upload_started_ms.set_value(0);
                         let _ = cloud_status.try_set("error");
                     }
+                    let pointer_busy = is_drawing_freehand.get_value()
+                        || !matches!(&*drag_interval.borrow(), DragAction::None)
+                        || now_ms().saturating_sub(last_pointer_activity_ms.get_value()) < 3_000;
+                    if pointer_busy {
+                        return;
+                    }
                     let dirty = local_dirty.get_value();
                     let no_timer = persist_timer.get_value().is_none();
                     let not_uploading = !upload_in_flight.get_value();
-                    if dirty && no_timer && not_uploading && !is_drawing_freehand.get_value() {
+                    if dirty && no_timer && not_uploading {
                         flush_interval(local_dirty_rev.get_value(), false);
                     } else if cloud_status.try_get_untracked() == Some("syncing")
                         && no_timer
@@ -2038,7 +2209,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let interval_id = win
                 .set_interval_with_callback_and_timeout_and_arguments_0(
                     interval_cb.as_ref().unchecked_ref(),
-                    2_000,
+                    15_000,
                 )
                 .ok();
 
@@ -2176,7 +2347,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
             let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
                 return;
             };
@@ -2222,11 +2392,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         is_laser: false,
                         is_stylus: is_sty,
                     });
-                    let stroke_cursor = if cursor_canvas_opt.is_some() {
-                        None
-                    } else {
-                        brush_cursor
-                    };
                     // Keep the in-progress preview separate from the committed scene.
                     render_active_stroke_to_overlay(
                         &overlay_canvas,
@@ -2235,12 +2400,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         css_w,
                         css_h,
                         dpr,
-                        stroke_cursor,
+                        None,
                         dark,
                     );
-                    if let Some(ref cursor_canvas) = cursor_canvas_opt {
-                        render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
-                    }
+                    update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
                 }
             });
         }
@@ -2281,14 +2444,13 @@ pub fn WhiteboardView() -> impl IntoView {
         })
     };
 
-    // O(1) hover-cursor-only renderer onto the dedicated transparent cursor overlay canvas.
-    // Never touches the main scene canvas so hovering never triggers full-scene redraws
-    // and never bakes a cursor dot into the main canvas before pointerdown.
+    // Zero-canvas GPU-composited hover cursor updater (`transform: translate3d`).
+    // Never touches any 2D canvas, never allocates/clears a HiDPI backing store,
+    // and never triggers full-scene redraws on hover.
     let draw_hover_cursor_now = {
         let active_fh_rc = active_freehand.clone();
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
-        let rect_rc = cached_canvas_rect.clone();
         let unmounted_rc = Arc::clone(&is_unmounted);
         move || {
             if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed)
@@ -2297,19 +2459,6 @@ pub fn WhiteboardView() -> impl IntoView {
             {
                 return;
             }
-            let Some(target_canvas) = cursor_canvas_ref
-                .get_untracked()
-                .or_else(|| overlay_canvas_ref.get_untracked())
-            else {
-                return;
-            };
-            let Some(main_canvas) = canvas_ref.get_untracked() else {
-                return;
-            };
-            let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
-                return;
-            };
-            let dpr = canvas_dpr_for_size(css_w, css_h);
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
             let cur_style = default_style.try_get_untracked().unwrap_or_default();
@@ -2365,7 +2514,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 } else {
                     None
                 };
-                render_cursor_to_overlay(&target_canvas, css_w, css_h, dpr, brush_cursor, dark);
+                update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
             });
         }
     };
@@ -2427,9 +2576,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 return;
             }
             *hover_rc.borrow_mut() = None;
-            if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                clear_overlay_canvas(&cc);
-            }
+            hide_dom_cursor(&cursor_dom_ref);
         }));
         Rc::new(move || {
             let now = now_ms();
@@ -2489,7 +2636,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
             let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
                 return;
             };
@@ -2523,11 +2669,6 @@ pub fn WhiteboardView() -> impl IntoView {
             } else {
                 None
             };
-            let overlay_cursor = if cursor_canvas_opt.is_some() {
-                None
-            } else {
-                brush_cursor
-            };
             let _ = notebook.try_with_untracked(|nb| {
                 if let Some(page) = nb.active_page() {
                     render_eraser_overlay(
@@ -2538,14 +2679,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         dpr,
                         &trail_snap,
                         now,
-                        overlay_cursor,
+                        None,
                         dark,
                     );
                 }
             });
-            if let Some(ref cursor_canvas) = cursor_canvas_opt {
-                render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
-            }
+            update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
             if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
                 *fade_raf_rc.borrow_mut() = true;
                 let ok = web_sys::window().is_some_and(|win| {
@@ -2599,7 +2738,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(main_canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
             let Some((_, _, css_w, css_h)) = measure_canvas_rect(&main_canvas, &rect_rc) else {
                 return;
             };
@@ -2636,11 +2774,6 @@ pub fn WhiteboardView() -> impl IntoView {
             } else {
                 None
             };
-            let overlay_cursor = if cursor_canvas_opt.is_some() {
-                None
-            } else {
-                brush_cursor
-            };
             let _ = notebook.try_with_untracked(|nb| {
                 if let Some(page) = nb.active_page() {
                     render_laser_overlay(
@@ -2653,14 +2786,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         now,
                         &cur_laser_color,
                         cur_laser_style,
-                        overlay_cursor,
+                        None,
                         dark,
                     );
                 }
             });
-            if let Some(ref cursor_canvas) = cursor_canvas_opt {
-                render_cursor_to_overlay(cursor_canvas, css_w, css_h, dpr, brush_cursor, dark);
-            }
+            update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
             if !trail_snap.is_empty() && !*fade_raf_rc.borrow() {
                 *fade_raf_rc.borrow_mut() = true;
                 let ok = web_sys::window().is_some_and(|win| {
@@ -2892,12 +3023,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         // render ONLY onto the dedicated transparent overlay canvas.
                         if let Some(active_stroke) = active_fh_inner.borrow().as_ref() {
                             if let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() {
-                                let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
-                                let stroke_cursor = if cursor_canvas_opt.is_some() {
-                                    None
-                                } else {
-                                    brush_cursor
-                                };
                                 render_active_stroke_to_overlay(
                                     &overlay_canvas,
                                     page,
@@ -2905,12 +3030,10 @@ pub fn WhiteboardView() -> impl IntoView {
                                     css_w,
                                     css_h,
                                     dpr,
-                                    stroke_cursor,
+                                    None,
                                     dark,
                                 );
-                                if let Some(ref cc) = cursor_canvas_opt {
-                                    render_cursor_to_overlay(cc, css_w, css_h, dpr, brush_cursor, dark);
-                                }
+                                update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
                                 return;
                             }
                             render_single_element_overlay(
@@ -3011,12 +3134,6 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         if let Some(ov) = overlay_canvas_opt {
-                            let cursor_canvas_opt = cursor_canvas_ref.get_untracked();
-                            let ov_cursor = if cursor_canvas_opt.is_some() {
-                                None
-                            } else {
-                                brush_cursor
-                            };
                             if !laser_snap.is_empty() {
                                 render_laser_overlay(
                                     &ov,
@@ -3028,7 +3145,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     now,
                                     &cur_laser_color,
                                     cur_laser_style,
-                                    ov_cursor,
+                                    None,
                                     dark,
                                 );
                             } else if !eraser_snap.is_empty() {
@@ -3040,16 +3157,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                     dpr,
                                     &eraser_snap,
                                     now,
-                                    ov_cursor,
+                                    None,
                                     dark,
                                 );
                             } else {
-                                render_cursor_to_overlay(&ov, css_w, css_h, dpr, ov_cursor, dark);
-                            }
-                            if let Some(cc) = cursor_canvas_opt {
-                                render_cursor_to_overlay(&cc, css_w, css_h, dpr, brush_cursor, dark);
+                                clear_overlay_canvas(&ov);
                             }
                         }
+                        update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
                         if minimap_open.try_get_untracked().unwrap_or(false) {
                             if let Some(mm_canvas) = minimap_ref.get_untracked() {
                                 let frozen_tf = minimap_drag.get_value().map(|(_, _, _, _, tf)| tf);
@@ -5860,8 +5975,12 @@ pub fn WhiteboardView() -> impl IntoView {
             let sx = ev_cx - rect_left;
             let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
-            let is_stylus = is_stylus_pointer(&ev);
+            let is_stylus = is_stylus_pointer_with_type(&ev, &ptype);
             let is_touch = ptype == "touch" && !is_stylus;
+            let ts_activity = now_ms();
+            if ts_activity.saturating_sub(last_pointer_activity_ms.get_value()) > 500 {
+                last_pointer_activity_ms.set_value(ts_activity);
+            }
 
             // Track live hover cursor (mouse & optional stylus proximity hover) for circular brush/eraser/laser indicator.
             // Ignore tiny post-lift jitter right after finishing a stroke, and skip all hover work when stylus hover dot is off.
@@ -5870,9 +5989,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if is_stylus && !show_stylus_dot {
                     if hover_rc.borrow_mut().take().is_some() {
                         cancel_cursor_idle_hide();
-                        if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                            clear_overlay_canvas(&cc);
-                        }
+                        hide_dom_cursor(&cursor_dom_ref);
                     }
                 } else {
                     let ts_mv = now_ms();
@@ -7276,9 +7393,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
-                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&cc);
-                            }
+                            hide_dom_cursor(&cursor_dom_ref);
                             *hover_rc.borrow_mut() = None;
                             if did_update {
                                 let _ = notebook.try_with_untracked(|nb| persist(nb));
@@ -7288,9 +7403,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
                                 clear_overlay_canvas(&ov);
                             }
-                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&cc);
-                            }
+                            hide_dom_cursor(&cursor_dom_ref);
                             *hover_rc.borrow_mut() = None;
                             let mut did_update = false;
                             let committed_id = el.id.clone();
@@ -7364,9 +7477,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 DragAction::Create { element_id, .. } => {
                     *hover_rc.borrow_mut() = None;
-                    if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                        clear_overlay_canvas(&cc);
-                    }
+                    hide_dom_cursor(&cursor_dom_ref);
                     if let Some((ux, uy)) = up_screen_pos {
                         last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
                     }
@@ -7589,9 +7700,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         clear_overlay_canvas(&ov);
                     }
                     *hover_rc.borrow_mut() = None;
-                    if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                        clear_overlay_canvas(&cc);
-                    }
+                    hide_dom_cursor(&cursor_dom_ref);
                     if let Some((ux, uy)) = up_screen_pos {
                         last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
                     }
@@ -7623,9 +7732,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 DragAction::Laser => {
                     *hover_rc.borrow_mut() = None;
-                    if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                        clear_overlay_canvas(&cc);
-                    }
+                    hide_dom_cursor(&cursor_dom_ref);
                     if let Some((ux, uy)) = up_screen_pos {
                         last_stroke_end.set_value(Some((ux, uy, ts_up_now)));
                     }
@@ -8380,9 +8487,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         move |_: web_sys::PointerEvent| {
                             cancel_cursor_idle_hide();
                             *hover_rc.borrow_mut() = None;
-                            if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&cc);
-                            }
+                            hide_dom_cursor(&cursor_dom_ref);
                             draw_hover_now();
                         }
                     }
@@ -8487,12 +8592,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     class="wb-canvas wb-overlay-canvas"
                     style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
                 />
-                <canvas
-                    node_ref=cursor_canvas_ref
-                    class="wb-canvas wb-cursor-canvas"
+                <div
+                    node_ref=cursor_dom_ref
+                    class="wb-dom-cursor"
                     aria-hidden="true"
-                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
-                />
+                >
+                    <div node_ref=cursor_dot_ref class="wb-dom-cursor-dot" />
+                </div>
 
             // Excalidraw-style Right-Click Contextual Menu
                 {move || {
@@ -10431,9 +10537,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     let next = !stylus_hover_dot.try_get_untracked().unwrap_or(false);
                                                     let _ = stylus_hover_dot.try_set(next);
                                                     if !next {
-                                                        if let Some(cc) = cursor_canvas_ref.get_untracked() {
-                                                            clear_overlay_canvas(&cc);
-                                                        }
+                                                        hide_dom_cursor(&cursor_dom_ref);
                                                     }
                                                 }
                                             >
