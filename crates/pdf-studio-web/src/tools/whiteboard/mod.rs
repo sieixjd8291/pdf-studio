@@ -5015,12 +5015,13 @@ pub fn WhiteboardView() -> impl IntoView {
                 let mut style = default_style.try_get_untracked().unwrap_or_default();
                 let is_pen = ptype == "pen";
                 let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
-                style.simulate_pressure = use_pressure;
-                let init_p = if use_pressure {
-                    if is_pen {
-                        resolve_brush_pressure_damped(ev.pressure() as f64, 0.0, 16.0, 0.52, true)
+                style.simulate_pressure = use_pressure || is_pen;
+                let init_p = if is_pen {
+                    let raw_p = ev.pressure() as f64;
+                    if raw_p.is_finite() && raw_p > 0.01 {
+                        resolve_brush_pressure_damped(raw_p, 0.0, 16.0, raw_p.clamp(0.05, 1.0), true)
                     } else {
-                        0.52
+                        0.5
                     }
                 } else {
                     0.5
@@ -5494,12 +5495,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                 return;
                             }
                             let is_pen = active.is_pen;
-                            let (min_screen_px, streamline_alpha) = if is_pen {
-                                (1.25_f64, 0.72_f64)
+                            // Preserve high-frequency coalesced coordinates for `perfect-freehand`
+                            // (`streamline: 0.45`, `smoothing: 0.5`, `thinning: 0.55`) without
+                            // double-smoothing or dropping fast stylus curve inflections.
+                            let min_screen_px = if is_pen {
+                                0.55_f64
                             } else if is_touch {
-                                (1.8_f64, 0.64_f64)
+                                1.1_f64
                             } else {
-                                (1.25_f64, 0.75_f64)
+                                0.75_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -5527,43 +5531,40 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     let rx = rw_x - origin_x;
                                     let ry = rw_y - origin_y;
-                                    active.ema_x += (rx - active.ema_x) * streamline_alpha;
-                                    active.ema_y += (ry - active.ema_y) * streamline_alpha;
+                                    active.ema_x = rx;
+                                    active.ema_y = ry;
                                     if let Some(last) = points.last().copied() {
-                                        let world_dist =
-                                            (active.ema_x - last[0]).hypot(active.ema_y - last[1]);
+                                        let world_dist = (rx - last[0]).hypot(ry - last[1]);
                                         let screen_dist = world_dist * cam.zoom.max(0.05);
-                                        let raw_screen_dist =
-                                            (rx - last[0]).hypot(ry - last[1]) * cam.zoom.max(0.05);
-                                        if screen_dist >= min_screen_px
-                                            && raw_screen_dist >= min_screen_px * 0.55
-                                        {
+                                        if screen_dist >= min_screen_px {
                                             let dt = if sample_ts.is_finite()
                                                 && sample_ts > active.last_sample_ms
                                             {
-                                                (sample_ts - active.last_sample_ms).clamp(4.0, 64.0)
+                                                (sample_ts - active.last_sample_ms).clamp(2.0, 64.0)
                                             } else {
-                                                12.0
+                                                8.0
                                             };
                                             if sample_ts.is_finite()
                                                 && sample_ts > active.last_sample_ms
                                             {
                                                 active.last_sample_ms = sample_ts;
                                             }
-                                            let p_val = if use_pressure {
+                                            let p_val = if is_pen && raw_p.is_finite() && raw_p > 0.01 {
                                                 let next_p = resolve_brush_pressure_damped(
                                                     raw_p,
                                                     world_dist,
                                                     dt,
                                                     active.smooth_pressure,
-                                                    is_pen,
+                                                    true,
                                                 );
                                                 active.smooth_pressure = next_p;
                                                 next_p
+                                            } else if use_pressure && is_pen {
+                                                active.smooth_pressure
                                             } else {
                                                 0.5
                                             };
-                                            points.push([active.ema_x, active.ema_y]);
+                                            points.push([rx, ry]);
                                             pressures.push(p_val);
                                             changed = true;
                                         }
