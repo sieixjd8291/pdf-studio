@@ -1423,17 +1423,54 @@ fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingC
     raw.dyn_into::<CanvasRenderingContext2d>().ok()
 }
 
+#[derive(Clone)]
+struct IncrementalStrokeState {
+    element_id: String,
+    cam_x_bits: u64,
+    cam_y_bits: u64,
+    cam_zoom_bits: u64,
+    dpr_bits: u64,
+    target_w: u32,
+    target_h: u32,
+    is_dark: bool,
+    drawn_points: usize,
+    last_mid_x: f64,
+    last_mid_y: f64,
+    last_width: f64,
+}
+
 thread_local! {
     static CURSOR_DAMAGE: RefCell<Option<(f64, f64, f64)>> = const { RefCell::new(None) };
     static LIVE_FREEHAND_KEY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static INCREMENTAL_STROKE: RefCell<Option<IncrementalStrokeState>> = const { RefCell::new(None) };
 }
 
 fn reset_overlay_progress(_canvas: &HtmlCanvasElement) {
     CURSOR_DAMAGE.with(|cache| *cache.borrow_mut() = None);
+    INCREMENTAL_STROKE.with(|cache| *cache.borrow_mut() = None);
 }
 
-/// Draws the in-progress freehand stroke directly onto the transparent overlay canvas
-/// without allocating SVG path strings or constructing throwaway `Path2D` objects every frame.
+#[inline]
+fn incremental_segment_width(
+    base_w: f64,
+    pressures: &[f64],
+    idx: usize,
+    simulate_pressure: bool,
+    prev_w: f64,
+) -> f64 {
+    if !simulate_pressure {
+        return base_w;
+    }
+    let p = pressures.get(idx).copied().unwrap_or(0.5).clamp(0.1, 1.0);
+    let target = (base_w * (0.45 + 0.85 * p)).max(0.75);
+    prev_w * 0.45 + target * 0.55
+}
+
+/// Draws the in-progress freehand stroke onto the transparent overlay canvas.
+/// Uses true O(1) incremental segment appending for opaque solid strokes so frame cost
+/// stays constant regardless of stroke length (zero full-canvas clears, zero per-frame
+/// `perfect-freehand` recomputation). Final `perfect-freehand` outline is computed once
+/// on commit.
 pub fn render_active_stroke_to_overlay(
     overlay_canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -1458,6 +1495,161 @@ pub fn render_active_stroke_to_overlay(
         reset_overlay_progress(overlay_canvas);
         return;
     };
+
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let cam_x_bits = snap_x.to_bits();
+    let cam_y_bits = snap_y.to_bits();
+    let cam_zoom_bits = page.camera.zoom.to_bits();
+    let dpr_bits = dpr.to_bits();
+
+    // O(1) incremental path for opaque solid freehand strokes with no baked-in cursor
+    if brush_cursor.is_none()
+        && matches!(active_el.style.stroke_style, StrokeStyle::Solid)
+        && active_el.style.opacity >= 0.99
+    {
+        if let ElementKind::Freehand { points, pressures } = &active_el.kind {
+            let n = points.len();
+            if n == 0 {
+                return;
+            }
+            let base_w = active_el.style.stroke_width.max(1.0);
+            let ox = active_el.x;
+            let oy = active_el.y;
+            let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
+
+            let can_append = !resized
+                && INCREMENTAL_STROKE.with(|cell| {
+                    cell.borrow().as_ref().is_some_and(|st| {
+                        st.element_id == active_el.id
+                            && st.cam_x_bits == cam_x_bits
+                            && st.cam_y_bits == cam_y_bits
+                            && st.cam_zoom_bits == cam_zoom_bits
+                            && st.dpr_bits == dpr_bits
+                            && st.target_w == target_w
+                            && st.target_h == target_h
+                            && st.is_dark == is_dark
+                            && st.drawn_points <= n
+                    })
+                });
+
+            if can_append {
+                let already = INCREMENTAL_STROKE.with(|cell| {
+                    cell.borrow().as_ref().map(|st| st.drawn_points).unwrap_or(0)
+                });
+                if already == n {
+                    return;
+                }
+            } else if !resized {
+                let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
+            }
+
+            let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+            ctx.set_line_cap("round");
+            ctx.set_line_join("round");
+            ctx.save();
+            let _ = ctx.translate(snap_x, snap_y);
+            let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+            if page.is_notebook_mode() {
+                let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+                let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+                let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+                let sidx = page.notebook_nearest_sheet_index(active_el.y);
+                let sy = sidx as f64 * (sheet_h + sheet_gap);
+                ctx.begin_path();
+                ctx.rect(0.0, sy, sheet_w, sheet_h);
+                ctx.clip();
+            }
+
+            ctx.set_global_alpha(1.0);
+            ctx.set_stroke_style_str(stroke_col);
+            ctx.set_fill_style_str(stroke_col);
+            set_stroke_dash(&ctx, StrokeStyle::Solid, base_w);
+
+            let (start_idx, mut last_mid_x, mut last_mid_y, mut last_w) = if can_append {
+                INCREMENTAL_STROKE.with(|cell| {
+                    let b = cell.borrow();
+                    let st = b.as_ref().unwrap();
+                    (st.drawn_points, st.last_mid_x, st.last_mid_y, st.last_width)
+                })
+            } else {
+                let p0x = ox + points[0][0];
+                let p0y = oy + points[0][1];
+                let w0 = incremental_segment_width(
+                    base_w,
+                    pressures,
+                    0,
+                    active_el.style.simulate_pressure,
+                    base_w,
+                );
+                ctx.begin_path();
+                let _ = ctx.arc(p0x, p0y, w0 * 0.5, 0.0, std::f64::consts::TAU);
+                ctx.fill();
+                (1usize, p0x, p0y, w0)
+            };
+
+            if active_el.style.simulate_pressure {
+                for i in start_idx..n {
+                    let prev_x = ox + points[i - 1][0];
+                    let prev_y = oy + points[i - 1][1];
+                    let cur_x = ox + points[i][0];
+                    let cur_y = oy + points[i][1];
+                    let mid_x = (prev_x + cur_x) * 0.5;
+                    let mid_y = (prev_y + cur_y) * 0.5;
+                    let w = incremental_segment_width(base_w, pressures, i, true, last_w);
+                    ctx.begin_path();
+                    ctx.move_to(last_mid_x, last_mid_y);
+                    ctx.quadratic_curve_to(prev_x, prev_y, mid_x, mid_y);
+                    ctx.set_line_width(w);
+                    ctx.stroke();
+                    last_mid_x = mid_x;
+                    last_mid_y = mid_y;
+                    last_w = w;
+                }
+            } else if start_idx < n {
+                ctx.begin_path();
+                ctx.move_to(last_mid_x, last_mid_y);
+                for i in start_idx..n {
+                    let prev_x = ox + points[i - 1][0];
+                    let prev_y = oy + points[i - 1][1];
+                    let cur_x = ox + points[i][0];
+                    let cur_y = oy + points[i][1];
+                    let mid_x = (prev_x + cur_x) * 0.5;
+                    let mid_y = (prev_y + cur_y) * 0.5;
+                    ctx.quadratic_curve_to(prev_x, prev_y, mid_x, mid_y);
+                    last_mid_x = mid_x;
+                    last_mid_y = mid_y;
+                }
+                ctx.set_line_width(base_w);
+                ctx.stroke();
+                last_w = base_w;
+            }
+
+            ctx.restore();
+
+            INCREMENTAL_STROKE.with(|cell| {
+                *cell.borrow_mut() = Some(IncrementalStrokeState {
+                    element_id: active_el.id.clone(),
+                    cam_x_bits,
+                    cam_y_bits,
+                    cam_zoom_bits,
+                    dpr_bits,
+                    target_w,
+                    target_h,
+                    is_dark,
+                    drawn_points: n,
+                    last_mid_x,
+                    last_mid_y,
+                    last_width: last_w,
+                });
+            });
+            return;
+        }
+    }
+
+    // Fallback for translucent highlighters, dashed/dotted strokes, or hold-to-shape previews
+    INCREMENTAL_STROKE.with(|cell| *cell.borrow_mut() = None);
     if !resized {
         let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         ctx.clear_rect(0.0, 0.0, target_w as f64, target_h as f64);
@@ -1467,8 +1659,6 @@ pub fn render_active_stroke_to_overlay(
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
     ctx.save();
-    let snap_x = (page.camera.x * dpr).round() / dpr;
-    let snap_y = (page.camera.y * dpr).round() / dpr;
     let _ = ctx.translate(snap_x, snap_y);
     let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
     if page.is_notebook_mode() {
@@ -1500,6 +1690,7 @@ pub fn render_active_stroke_to_overlay(
 
 /// Renders ONLY the hover brush/eraser/laser cursor onto the dedicated transparent
 /// overlay `<canvas>` in O(1) without touching or re-rendering the main scene canvas.
+#[allow(dead_code)]
 pub fn render_cursor_to_overlay(
     overlay_canvas: &HtmlCanvasElement,
     css_w: f64,
@@ -1564,6 +1755,7 @@ pub fn render_laser_overlay(
     brush_cursor: Option<BrushCursorOverlay<'_>>,
     is_dark: bool,
 ) {
+    reset_overlay_progress(overlay_canvas);
     let target_w = (css_w * dpr).round().max(1.0) as u32;
     let target_h = (css_h * dpr).round().max(1.0) as u32;
     let resized = overlay_canvas.width() != target_w || overlay_canvas.height() != target_h;
@@ -3880,7 +4072,7 @@ fn draw_live_freehand(
     ctx: &CanvasRenderingContext2d,
     el: &WhiteboardElement,
     points: &[[f64; 2]],
-    pressures: &[f64],
+    _pressures: &[f64],
     stroke_color: &str,
 ) {
     let n = points.len();
@@ -3905,21 +4097,28 @@ fn draw_live_freehand(
         return;
     }
 
-    if !matches!(el.style.stroke_style, StrokeStyle::Solid) {
-        let smooth = smooth_freehand_points(points, pressures);
-        let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
-        draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
-        return;
+    // Fast single-path centerline curve for translucent highlighters / dashed live strokes
+    // (avoids per-frame `perfect-freehand` polygon outline math while drawing).
+    let ox = el.x;
+    let oy = el.y;
+    ctx.begin_path();
+    ctx.move_to(ox + points[0][0], oy + points[0][1]);
+    if n == 2 {
+        ctx.line_to(ox + points[1][0], oy + points[1][1]);
+    } else {
+        for i in 1..(n - 1) {
+            let p1 = points[i];
+            let p2 = points[i + 1];
+            let mx = ox + (p1[0] + p2[0]) * 0.5;
+            let my = oy + (p1[1] + p2[1]) * 0.5;
+            ctx.quadratic_curve_to(ox + p1[0], oy + p1[1], mx, my);
+        }
+        let last = points[n - 1];
+        ctx.line_to(ox + last[0], oy + last[1]);
     }
-
-    let outline = get_perfect_freehand_outline(
-        points,
-        pressures,
-        base_w,
-        el.style.simulate_pressure,
-        false,
-    );
-    draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
+    ctx.set_stroke_style_str(stroke_color);
+    ctx.set_line_width(base_w);
+    ctx.stroke();
 }
 
 fn draw_smooth_freehand(
