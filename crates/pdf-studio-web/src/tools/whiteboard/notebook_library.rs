@@ -47,7 +47,6 @@ enum LibUndoPayload {
 
 #[derive(Clone)]
 struct LibUndoBanner {
-    token: u64,
     label: String,
     payload: LibUndoPayload,
 }
@@ -268,7 +267,6 @@ pub fn NotebookLibrary(
             token = *s;
         });
         undo_banner.set(Some(LibUndoBanner {
-            token,
             label,
             payload,
         }));

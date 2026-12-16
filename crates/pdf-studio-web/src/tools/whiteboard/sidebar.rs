@@ -232,9 +232,6 @@ enum Action {
         dst_id: String,
         position: &'static str,
     },
-    MoveFolderToRoot(String),
-    MoveBookToRoot(String),
-    MoveFolderStep(String, isize),
     Delete(Kind, String),
     RestoreDeleted(String),
     PermanentDelete(String),
@@ -782,48 +779,6 @@ pub fn NotebookSidebar(
                         _ => return,
                     }
                     page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
-                }
-                Action::MoveFolderToRoot(id) => {
-                    if !nb.move_folder(&id, None, FolderMovePosition::Inside, ts) {
-                        return;
-                    }
-                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
-                }
-                Action::MoveBookToRoot(id) => {
-                    let already_root = nb
-                        .notebooks
-                        .iter()
-                        .find(|b| b.id == id)
-                        .is_some_and(|b| b.folder_id.is_none());
-                    if already_root {
-                        return;
-                    }
-                    let next_order = nb
-                        .notebooks
-                        .iter()
-                        .filter(|b| b.folder_id.is_none() && b.id != id)
-                        .map(|b| b.order)
-                        .max()
-                        .unwrap_or(-1)
-                        .saturating_add(1);
-                    if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == id) {
-                        b.folder_id = None;
-                        b.order = next_order;
-                        b.updated_at = ts;
-                    }
-                    for p in nb
-                        .pages
-                        .iter_mut()
-                        .filter(|p| p.notebook_id.as_ref() == Some(&id))
-                    {
-                        p.folder_id = None;
-                    }
-                    page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
-                }
-                Action::MoveFolderStep(id, delta) => {
-                    if !nb.move_folder_step(&id, delta, ts) {
-                        return;
-                    }
                 }
                 Action::Delete(Kind::Folder, id) => {
                     nb.folders.retain(|f| f.id != id);
