@@ -224,6 +224,11 @@ pub(super) async fn pull_whiteboard_chunks_from_cloud(
     if known == Some(etag.as_str()) {
         return Ok(CloudNotebookFetch::NotModified);
     }
+    if let Some(last_pushed) = get_last_pushed_updated_at(uid) {
+        if m.updated_at < last_pushed {
+            return Ok(CloudNotebookFetch::NotModified);
+        }
+    }
     let payload = load(uid, &m).await?;
     Ok(CloudNotebookFetch::Updated {
         notebook: payload.notebook,
@@ -236,6 +241,7 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
     mut local: CloudNotebookPayload,
     known: Option<&str>,
 ) -> Result<CloudNotebookSaveOutcome, String> {
+    let mut did_merge_remote = false;
     for attempt in 0..3 {
         let base = index(uid).await?;
         let remote = match &base {
@@ -244,11 +250,16 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             None => legacy(uid).await?.map(|(payload, _)| payload),
         };
         if let Some(remote) = remote {
+            let prev_nb = local.notebook.clone();
+            let prev_tombs = local.tombstones.clone();
             for (id, ts) in remote.tombstones {
                 let v = local.tombstones.entry(id).or_default();
                 *v = (*v).max(ts);
             }
             local.notebook = merge_notebooks(&local.notebook, &remote.notebook, &local.tombstones);
+            if local.notebook != prev_nb || local.tombstones != prev_tombs {
+                did_merge_remote = true;
+            }
         }
         let ws = &mut local.notebook;
         storage::offload_notebook_media_in_place(ws);
@@ -297,14 +308,24 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
         if index(uid).await? != base {
             continue;
         }
+        let new_etag = tag(&m)?;
         if base.as_ref() != Some(&m) {
             let data = gzip(&serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
             object(uid, INDEX, Some(&data)).await?;
-            notify_whiteboard_realtime(uid, m.updated_at);
+            set_last_notebook_etag(uid, new_etag.clone());
+            set_last_pushed_updated_at(uid, m.updated_at);
+            notify_whiteboard_realtime(uid, m.updated_at, Some(&new_etag));
+        } else {
+            set_last_notebook_etag(uid, new_etag.clone());
+            set_last_pushed_updated_at(uid, m.updated_at);
         }
         return Ok(CloudNotebookSaveOutcome {
-            merged_remote: Some((local.notebook, local.tombstones)),
-            etag: Some(tag(&m)?),
+            merged_remote: if did_merge_remote {
+                Some((local.notebook, local.tombstones))
+            } else {
+                None
+            },
+            etag: Some(new_etag),
         });
     }
     Err("Notebook changed during sync; retrying later".into())
