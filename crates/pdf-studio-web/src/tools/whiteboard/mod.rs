@@ -8798,7 +8798,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let persist_for_library = persist_notebook.clone();
     let sync_for_library = Arc::clone(&sync_cloud_now);
     let persist_for_sidebar = persist_notebook.clone();
-    let sync_for_sidebar = Arc::clone(&sync_cloud_now);
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();

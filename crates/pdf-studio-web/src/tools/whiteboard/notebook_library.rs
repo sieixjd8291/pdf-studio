@@ -925,6 +925,7 @@ pub fn NotebookLibrary(
                                         {breadcrumbs.into_iter().map(|(fid, fname)| {
                                             let is_last = cur_fid.as_deref() == Some(fid.as_str());
                                             let fid_click = fid.clone();
+                                            let fid_over = fid.clone();
                                             let fid_drop = fid.clone();
                                             let p_crumb = Arc::clone(&persist_body);
                                             view! {
@@ -935,7 +936,7 @@ pub fn NotebookLibrary(
                                                     on:click=move |_| current_folder_id.set(Some(fid_click.clone()))
                                                     on:dragover=move |ev: web_sys::DragEvent| {
                                                         if let Some((sk, sid)) = drag_item.get_untracked() {
-                                                            if sk == LibDragKind::Folder && sid == fid_drop { return; }
+                                                            if sk == LibDragKind::Folder && sid == fid_over { return; }
                                                             ev.prevent_default();
                                                         }
                                                     }
