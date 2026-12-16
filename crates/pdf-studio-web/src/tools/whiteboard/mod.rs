@@ -3809,7 +3809,6 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let do_undo = {
         let persist = persist_notebook.clone();
-        let redraw = schedule_redraw.clone();
         move || {
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
@@ -3905,14 +3904,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                 }
                 let _ = notebook.try_with_untracked(|nb| persist(nb));
-                redraw();
+                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
             }
         }
     };
 
     let do_redo = {
         let persist = persist_notebook.clone();
-        let redraw = schedule_redraw.clone();
         move || {
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
@@ -4008,7 +4006,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                 }
                 let _ = notebook.try_with_untracked(|nb| persist(nb));
-                redraw();
+                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
             }
         }
     };
