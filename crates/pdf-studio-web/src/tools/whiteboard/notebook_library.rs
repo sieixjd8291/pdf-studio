@@ -287,7 +287,7 @@ pub fn NotebookLibrary(
     };
 
     let persist_undo = Arc::clone(&persist_notebook);
-    let do_undo = move |_| {
+    let do_undo = Callback::new(move |_: ()| {
         let Some(state) = undo_banner.get_untracked() else {
             return;
         };
@@ -330,7 +330,7 @@ pub fn NotebookLibrary(
             nb.updated_at = ts;
         });
         notebook.with_untracked(|nb| persist_undo(nb));
-    };
+    });
 
     let open_page_in_editor = {
         let persist = Arc::clone(&persist_notebook);
@@ -709,7 +709,7 @@ pub fn NotebookLibrary(
             {move || undo_banner.get().map(|b| view! {
                 <div class="wb-lib-banner undo" role="status">
                     <span>{b.label}</span>
-                    <button type="button" class="wb-lib-btn" on:click=do_undo>"Undo"</button>
+                    <button type="button" class="wb-lib-btn" on:click=move |_| do_undo.run(())>"Undo"</button>
                 </div>
             })}
 

@@ -8795,6 +8795,8 @@ pub fn WhiteboardView() -> impl IntoView {
             )
     });
 
+    let persist_for_library = persist_notebook.clone();
+    let sync_for_library = Arc::clone(&sync_cloud_now);
     let persist_for_sidebar = persist_notebook.clone();
     let sync_for_sidebar = Arc::clone(&sync_cloud_now);
     let persist_for_mode_banners = persist_notebook.clone();
@@ -8846,8 +8848,8 @@ pub fn WhiteboardView() -> impl IntoView {
         }>
             {move || {
                 (view_mode.get() == WhiteboardViewMode::Library).then(|| {
-                    let p_lib = persist_for_sidebar.clone();
-                    let s_lib = Arc::clone(&sync_for_sidebar);
+                    let p_lib = persist_for_library.clone();
+                    let s_lib = Arc::clone(&sync_for_library);
                     view! {
                         <NotebookLibrary
                             notebook=notebook
