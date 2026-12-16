@@ -715,6 +715,13 @@ fn default_schema_version() -> u32 {
     WHITEBOARD_SCHEMA_VERSION
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderMovePosition {
+    Before,
+    After,
+    Inside,
+}
+
 impl NotebookWorkspace {
     pub fn fresh(now: u64) -> Self {
         Self {
@@ -771,6 +778,38 @@ impl NotebookWorkspace {
     }
 
     pub fn normalize_hierarchy(&mut self, deleted: &HashMap<String, u64>) {
+        // Repair broken or cyclic folder parent_id pointers deterministically.
+        let valid_ids: std::collections::HashSet<String> =
+            self.folders.iter().map(|f| f.id.clone()).collect();
+        let parent_map: HashMap<String, Option<String>> = self
+            .folders
+            .iter()
+            .map(|f| (f.id.clone(), f.parent_id.clone()))
+            .collect();
+        for folder in &mut self.folders {
+            let mut bad = false;
+            if let Some(ref pid) = folder.parent_id {
+                if pid == &folder.id || !valid_ids.contains(pid) {
+                    bad = true;
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    seen.insert(folder.id.as_str());
+                    let mut cursor = Some(pid.as_str());
+                    while let Some(cur) = cursor {
+                        if !seen.insert(cur) {
+                            bad = true;
+                            break;
+                        }
+                        cursor = parent_map
+                            .get(cur)
+                            .and_then(|p| p.as_deref());
+                    }
+                }
+            }
+            if bad {
+                folder.parent_id = None;
+            }
+        }
         for book in &mut self.notebooks {
             if book.folder_id.as_ref().is_some_and(|id| !self.folders.iter().any(|f| &f.id == id)) {
                 book.folder_id = None;
@@ -826,6 +865,210 @@ impl NotebookWorkspace {
             .and_then(|id| self.pages.iter().position(|p| p.id == id))
             .unwrap_or(0);
         self.pages.get_mut(idx)
+    }
+
+    /// Returns the effective parent ID of a folder, falling back to `None` (root)
+    /// if the parent is missing, self-referential, or forms a cycle.
+    pub fn folder_parent_effective<'a>(&'a self, folder_id: &str) -> Option<&'a str> {
+        let folder = self.folders.iter().find(|f| f.id == folder_id)?;
+        let pid = folder.parent_id.as_deref()?;
+        if pid == folder_id || !self.folders.iter().any(|f| f.id == pid) {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(folder_id);
+        let mut cursor = Some(pid);
+        while let Some(cur) = cursor {
+            if !seen.insert(cur) {
+                return None;
+            }
+            cursor = self
+                .folders
+                .iter()
+                .find(|f| f.id == cur)
+                .and_then(|f| f.parent_id.as_deref());
+        }
+        Some(pid)
+    }
+
+    /// True if `candidate_id` is `ancestor_id` or a nested descendant of `ancestor_id` (cycle-safe).
+    pub fn folder_is_descendant(&self, candidate_id: &str, ancestor_id: &str) -> bool {
+        if candidate_id == ancestor_id {
+            return true;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = Some(candidate_id);
+        while let Some(cur) = cursor {
+            if !seen.insert(cur) {
+                break;
+            }
+            if cur == ancestor_id {
+                return true;
+            }
+            cursor = self
+                .folders
+                .iter()
+                .find(|f| f.id == cur)
+                .and_then(|f| f.parent_id.as_deref());
+        }
+        false
+    }
+
+    /// Returns the root-to-folder breadcrumb chain for `folder_id` (cycle-safe).
+    pub fn folder_breadcrumbs(&self, folder_id: &str) -> Vec<&NotebookFolder> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = Some(folder_id);
+        while let Some(cur) = cursor {
+            if !seen.insert(cur) {
+                break;
+            }
+            let Some(f) = self.folders.iter().find(|f| f.id == cur) else {
+                break;
+            };
+            chain.push(f);
+            cursor = self.folder_parent_effective(cur);
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Returns child folders under `parent_id` (`None` = root) sorted deterministically by `(order, name, id)`.
+    pub fn ordered_child_folders(&self, parent_id: Option<&str>) -> Vec<&NotebookFolder> {
+        let mut list: Vec<&NotebookFolder> = self
+            .folders
+            .iter()
+            .filter(|f| self.folder_parent_effective(&f.id) == parent_id)
+            .collect();
+        list.sort_by(|a, b| (a.order, &a.name, &a.id).cmp(&(b.order, &b.name, &b.id)));
+        list
+    }
+
+    /// Validates and moves `src_id` before/after/inside `target_folder_id` (or to root when `target_folder_id` is `None`).
+    /// Returns `true` only when the workspace actually changed.
+    pub fn move_folder(
+        &mut self,
+        src_id: &str,
+        target_folder_id: Option<&str>,
+        position: FolderMovePosition,
+        now: u64,
+    ) -> bool {
+        if !self.folders.iter().any(|f| f.id == src_id) {
+            return false;
+        }
+        let new_parent: Option<String> = match target_folder_id {
+            None => None,
+            Some(dst_id) => {
+                if dst_id == src_id || !self.folders.iter().any(|f| f.id == dst_id) {
+                    return false;
+                }
+                match position {
+                    FolderMovePosition::Inside => {
+                        if self.folder_is_descendant(dst_id, src_id) {
+                            return false;
+                        }
+                        Some(dst_id.to_string())
+                    }
+                    FolderMovePosition::Before | FolderMovePosition::After => {
+                        let parent = self
+                            .folder_parent_effective(dst_id)
+                            .map(ToString::to_string);
+                        if parent
+                            .as_deref()
+                            .is_some_and(|p| p == src_id || self.folder_is_descendant(p, src_id))
+                        {
+                            return false;
+                        }
+                        parent
+                    }
+                }
+            }
+        };
+
+        let old_parent = self.folder_parent_effective(src_id).map(ToString::to_string);
+        let old_siblings: Vec<String> = self
+            .ordered_child_folders(new_parent.as_deref())
+            .into_iter()
+            .map(|f| f.id.clone())
+            .collect();
+
+        let mut next_siblings: Vec<String> = old_siblings
+            .iter()
+            .filter(|id| id.as_str() != src_id)
+            .cloned()
+            .collect();
+
+        let insert_idx = match (target_folder_id, position) {
+            (Some(dst_id), FolderMovePosition::Before) => next_siblings
+                .iter()
+                .position(|id| id == dst_id)
+                .unwrap_or(next_siblings.len()),
+            (Some(dst_id), FolderMovePosition::After) => next_siblings
+                .iter()
+                .position(|id| id == dst_id)
+                .map(|i| i + 1)
+                .unwrap_or(next_siblings.len()),
+            _ => next_siblings.len(),
+        };
+        next_siblings.insert(insert_idx, src_id.to_string());
+
+        if old_parent == new_parent && old_siblings == next_siblings {
+            return false;
+        }
+
+        if let Some(dst_id) = target_folder_id {
+            if position == FolderMovePosition::Inside {
+                if let Some(dst) = self.folders.iter_mut().find(|f| f.id == dst_id) {
+                    dst.collapsed = false;
+                    dst.updated_at = now;
+                }
+            }
+        }
+        if let Some(src) = self.folders.iter_mut().find(|f| f.id == src_id) {
+            src.parent_id = new_parent;
+            src.updated_at = now;
+        }
+        for (i, fid) in next_siblings.into_iter().enumerate() {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == fid) {
+                let next_order = i as i64;
+                if f.order != next_order || f.id == src_id {
+                    f.order = next_order;
+                    f.updated_at = now;
+                }
+            }
+        }
+        self.updated_at = now;
+        true
+    }
+
+    /// Reorders `src_id` up (`delta = -1`) or down (`delta = 1`) among its siblings.
+    pub fn move_folder_step(&mut self, src_id: &str, delta: isize, now: u64) -> bool {
+        if delta == 0 || !self.folders.iter().any(|f| f.id == src_id) {
+            return false;
+        }
+        let parent = self.folder_parent_effective(src_id).map(ToString::to_string);
+        let mut siblings: Vec<String> = self
+            .ordered_child_folders(parent.as_deref())
+            .into_iter()
+            .map(|f| f.id.clone())
+            .collect();
+        let Some(pos) = siblings.iter().position(|id| id == src_id) else {
+            return false;
+        };
+        let target_pos = (pos as isize + delta).clamp(0, siblings.len().saturating_sub(1) as isize) as usize;
+        if target_pos == pos {
+            return false;
+        }
+        let item = siblings.remove(pos);
+        siblings.insert(target_pos, item);
+        for (i, fid) in siblings.into_iter().enumerate() {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == fid) {
+                f.order = i as i64;
+                f.updated_at = now;
+            }
+        }
+        self.updated_at = now;
+        true
     }
 }
 

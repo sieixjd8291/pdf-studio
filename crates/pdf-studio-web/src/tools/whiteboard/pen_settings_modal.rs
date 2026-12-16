@@ -3,6 +3,7 @@
 use crate::icons::{Icon, IconKind};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
@@ -158,14 +159,123 @@ impl Default for StylusSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ManualPenSetup {
+    #[default]
+    Auto,
+    AndroidStylus,
+    DesktopPenTablet,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabletTelemetry {
-    pub detected: bool,
-    pub brand: Option<String>,
+    /// True when real pen pointer input was observed on a mobile/tablet environment (seen this session).
+    pub stylus_seen: bool,
+    /// True when real pen pointer input was observed on desktop/ambiguous environment without WebHID confirmation.
+    pub unknown_pen_seen: bool,
+    /// True only when an authorized WebHID digitizer device is currently reported by the browser.
+    pub pen_tablet_connected: bool,
+    pub pen_tablet_brand: Option<String>,
+    pub webhid_supported: bool,
+    /// True when the user tested the pad with a mouse event (e.g. tablet driver emulating mouse).
+    pub mouse_only_hint: bool,
     pub pressure_pct: u8,
     pub tilt_x: i32,
     pub tilt_y: i32,
     pub buttons_mask: u16,
+    pub last_sample_ms: u64,
+}
+
+impl TabletTelemetry {
+    pub fn any_pen_seen(&self) -> bool {
+        self.stylus_seen || self.unknown_pen_seen || self.pen_tablet_connected
+    }
+
+    /// Record real pen pointer input (`pointerType == "pen"` or hardware tilt/twist).
+    /// Never called for finger touch, ordinary mouse, or keyboard shortcuts.
+    /// Throttles visible numeric telemetry to ~10 Hz and skips no-op updates.
+    pub fn record_pen_pointer(
+        signal: RwSignal<TabletTelemetry>,
+        ev: &web_sys::PointerEvent,
+        now_ms: u64,
+        modal_open: bool,
+    ) {
+        let mobile_tablet = is_mobile_or_tablet_env();
+        let p_pct = (ev.pressure().clamp(0.0, 1.0) * 100.0).round() as u8;
+        let tx = ev.tilt_x();
+        let ty = ev.tilt_y();
+        let mask = ev.buttons();
+
+        let should_update = signal
+            .try_with_untracked(|t| {
+                let evidence_missing = if mobile_tablet {
+                    !t.stylus_seen
+                } else {
+                    !t.unknown_pen_seen
+                };
+                if evidence_missing || t.mouse_only_hint {
+                    return true;
+                }
+                if !modal_open {
+                    return false;
+                }
+                if now_ms.saturating_sub(t.last_sample_ms) < 100 {
+                    return false;
+                }
+                t.pressure_pct != p_pct
+                    || t.tilt_x != tx
+                    || t.tilt_y != ty
+                    || t.buttons_mask != mask
+            })
+            .unwrap_or(false);
+
+        if !should_update {
+            return;
+        }
+
+        let _ = signal.try_update(|t| {
+            if mobile_tablet {
+                t.stylus_seen = true;
+            } else {
+                t.unknown_pen_seen = true;
+            }
+            t.mouse_only_hint = false;
+            t.pressure_pct = p_pct;
+            t.tilt_x = tx;
+            t.tilt_y = ty;
+            t.buttons_mask = mask;
+            t.last_sample_ms = now_ms;
+        });
+    }
+}
+
+fn is_mobile_or_tablet_env() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Some(win) = web_sys::window() else {
+            return false;
+        };
+        let ua = win
+            .navigator()
+            .user_agent()
+            .unwrap_or_default()
+            .to_lowercase();
+        if ua.contains("android")
+            || ua.contains("ipad")
+            || ua.contains("tablet")
+            || ua.contains("mobile")
+            || ua.contains("harmonyos")
+        {
+            return true;
+        }
+        // iPadOS Safari reports Macintosh UA but has coarse primary pointer.
+        if let Ok(Some(mql)) = win.match_media("(pointer: coarse)") {
+            if mql.matches() {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,30 +296,71 @@ fn vendor_id_to_brand(vid: u32) -> Option<&'static str> {
         0x28bd => Some("XP-Pen / UGEE"),
         0x256c => Some("Huion / Gaomon"),
         0x2feb => Some("Veikk"),
+        0x2179 => Some("Xencelabs"),
+        0x0b57 => Some("Hanvon"),
         _ => None,
     }
 }
 
-fn probe_webhid_tablet_brand(telemetry: RwSignal<TabletTelemetry>) {
+fn hid_device_is_digitizer(dev: &wasm_bindgen::JsValue, known_brand: bool) -> bool {
+    let Ok(collections_val) =
+        js_sys::Reflect::get(dev, &wasm_bindgen::JsValue::from_str("collections"))
+    else {
+        return known_brand;
+    };
+    if !js_sys::Array::is_array(&collections_val) {
+        return known_brand;
+    }
+    let cols = js_sys::Array::from(&collections_val);
+    if cols.length() == 0 {
+        return known_brand;
+    }
+    for j in 0..cols.length() {
+        let col = cols.get(j);
+        let usage_page =
+            js_sys::Reflect::get(&col, &wasm_bindgen::JsValue::from_str("usagePage"))
+                .ok()
+                .and_then(|v| v.as_f64())
+                .map(|v| v as u32)
+                .unwrap_or(0);
+        // HID Usage Page 0x0D (13) = Digitizers (Pen, Graphics Tablet, etc.)
+        if usage_page == 0x0D {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_webhid_tablet(
+    telemetry: RwSignal<TabletTelemetry>,
+    probe_gen: RwSignal<u64>,
+    expected_gen: u64,
+    is_open: RwSignal<bool>,
+) {
     let Some(win) = web_sys::window() else {
         return;
     };
     let nav = win.navigator();
     let Ok(hid) = js_sys::Reflect::get(nav.as_ref(), &wasm_bindgen::JsValue::from_str("hid"))
     else {
+        let _ = telemetry.try_update(|t| t.webhid_supported = false);
         return;
     };
     if hid.is_undefined() || hid.is_null() {
+        let _ = telemetry.try_update(|t| t.webhid_supported = false);
         return;
     }
     let Ok(get_devices_fn) =
         js_sys::Reflect::get(&hid, &wasm_bindgen::JsValue::from_str("getDevices"))
     else {
+        let _ = telemetry.try_update(|t| t.webhid_supported = false);
         return;
     };
     let Ok(f) = get_devices_fn.dyn_into::<js_sys::Function>() else {
+        let _ = telemetry.try_update(|t| t.webhid_supported = false);
         return;
     };
+    let _ = telemetry.try_update(|t| t.webhid_supported = true);
     let Ok(promise_val) = f.call0(&hid) else {
         return;
     };
@@ -220,7 +371,14 @@ fn probe_webhid_tablet_brand(telemetry: RwSignal<TabletTelemetry>) {
         let Ok(devs_val) = wasm_bindgen_futures::JsFuture::from(promise).await else {
             return;
         };
+        if !is_open.try_get_untracked().unwrap_or(false)
+            || probe_gen.try_get_untracked().unwrap_or(0) != expected_gen
+        {
+            return;
+        }
         let arr = js_sys::Array::from(&devs_val);
+        let mut found_brand: Option<String> = None;
+        let mut found_digitizer = false;
         for i in 0..arr.length() {
             let dev = arr.get(i);
             let vid = js_sys::Reflect::get(&dev, &wasm_bindgen::JsValue::from_str("vendorId"))
@@ -228,15 +386,39 @@ fn probe_webhid_tablet_brand(telemetry: RwSignal<TabletTelemetry>) {
                 .and_then(|v| v.as_f64())
                 .map(|v| v as u32)
                 .unwrap_or(0);
-            if let Some(brand) = vendor_id_to_brand(vid) {
-                let _ = telemetry.try_update(|t| {
-                    t.detected = true;
-                    t.brand = Some(brand.to_string());
+            let brand = vendor_id_to_brand(vid);
+            if hid_device_is_digitizer(&dev, brand.is_some()) {
+                found_digitizer = true;
+                found_brand = brand.map(ToString::to_string).or_else(|| {
+                    js_sys::Reflect::get(&dev, &wasm_bindgen::JsValue::from_str("productName"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
                 });
                 break;
             }
         }
+        let _ = telemetry.try_update(|t| {
+            t.pen_tablet_connected = found_digitizer;
+            t.pen_tablet_brand = if found_digitizer { found_brand } else { None };
+        });
     });
+}
+
+fn dialog_is_open(el: &web_sys::HtmlElement) -> bool {
+    js_sys::Reflect::get(el.as_ref(), &wasm_bindgen::JsValue::from_str("open"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn call_dialog_method(el: &web_sys::HtmlElement, method: &str) {
+    if let Ok(val) = js_sys::Reflect::get(el.as_ref(), &wasm_bindgen::JsValue::from_str(method)) {
+        if let Ok(func) = val.dyn_into::<js_sys::Function>() {
+            let _ = func.call0(el.as_ref());
+        }
+    }
 }
 
 const TABLET_SHORTCUTS: [(&str, &str); 9] = [
@@ -256,17 +438,95 @@ pub fn PenSettingsModal(
     is_open: RwSignal<bool>,
     settings: RwSignal<StylusSettings>,
     telemetry: RwSignal<TabletTelemetry>,
+    two_finger_tap_undo: RwSignal<bool>,
+    stylus_hover_dot: RwSignal<bool>,
+    hold_to_shape: RwSignal<bool>,
+    scribble_to_erase: RwSignal<bool>,
+    on_hide_hover_dot: Callback<()>,
+    return_focus_to: NodeRef<leptos::html::Button>,
 ) -> impl IntoView {
     let active_tab = RwSignal::new(PenSettingsTab::Stylus);
     let capturing_slot = RwSignal::new(Option::<CaptureSlot>::None);
+    let manual_setup = RwSignal::new(ManualPenSetup::Auto);
+    let probe_gen = RwSignal::new(0u64);
+    let dialog_ref = NodeRef::<leptos::html::Dialog>::new();
+    let close_btn_ref = NodeRef::<leptos::html::Button>::new();
+    let was_open = StoredValue::new(false);
 
-    // Probe WebHID when modal opens (graceful no-op on unsupported browsers).
+    // Sync native top-layer <dialog> with Leptos open signal, probe WebHID once per open, and manage focus.
     Effect::new(move |_| {
-        if is_open.get() {
-            probe_webhid_tablet_brand(telemetry);
+        let open = is_open.get();
+        let dlg_opt = dialog_ref.get();
+        if open {
+            if let Some(dlg) = dlg_opt {
+                let html_el: &web_sys::HtmlElement = dlg.as_ref();
+                if !dialog_is_open(html_el) {
+                    call_dialog_method(html_el, "showModal");
+                }
+            }
+            if !was_open.get_value() {
+                was_open.set_value(true);
+                let next_gen = probe_gen.get_untracked().wrapping_add(1);
+                let _ = probe_gen.try_set(next_gen);
+                probe_webhid_tablet(telemetry, probe_gen, next_gen, is_open);
+                if let Some(btn) = close_btn_ref.get_untracked() {
+                    let _ = btn.focus();
+                }
+            }
         } else {
             let _ = capturing_slot.try_set(None);
+            if let Some(dlg) = dlg_opt {
+                let html_el: &web_sys::HtmlElement = dlg.as_ref();
+                if dialog_is_open(html_el) {
+                    call_dialog_method(html_el, "close");
+                }
+            }
+            if was_open.get_value() {
+                was_open.set_value(false);
+                if let Some(btn) = return_focus_to.get_untracked() {
+                    let _ = btn.focus();
+                }
+            }
         }
+    });
+
+    // Listen for WebHID disconnect events only while settings are open.
+    Effect::new(move |_| {
+        if !is_open.get() {
+            return;
+        }
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let nav = win.navigator();
+        let Ok(hid) = js_sys::Reflect::get(nav.as_ref(), &wasm_bindgen::JsValue::from_str("hid"))
+        else {
+            return;
+        };
+        if hid.is_undefined() || hid.is_null() {
+            return;
+        }
+        let Ok(hid_target) = hid.dyn_into::<web_sys::EventTarget>() else {
+            return;
+        };
+        let on_disconnect = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+            let next_gen = probe_gen.try_get_untracked().unwrap_or(0).wrapping_add(1);
+            let _ = probe_gen.try_set(next_gen);
+            probe_webhid_tablet(telemetry, probe_gen, next_gen, is_open);
+        });
+        let _ = hid_target.add_event_listener_with_callback(
+            "disconnect",
+            on_disconnect.as_ref().unchecked_ref(),
+        );
+        let holder = StoredValue::new_local((hid_target, on_disconnect));
+        on_cleanup(move || {
+            holder.with_value(|(target, cb)| {
+                let _ = target.remove_event_listener_with_callback(
+                    "disconnect",
+                    cb.as_ref().unchecked_ref(),
+                );
+            });
+        });
     });
 
     // Live-capture listener for Bluetooth stylus keys & barrel buttons when "Detect Button" is active.
@@ -337,67 +597,130 @@ pub fn PenSettingsModal(
         });
     });
 
-    view! {
-        {move || is_open.get().then(|| view! {
-            <div
-                class="wb-pen-modal-backdrop"
-                on:click=move |_| {
-                    let _ = capturing_slot.try_set(None);
-                    let _ = is_open.try_set(false);
+    let close_modal = move || {
+        let _ = capturing_slot.try_set(None);
+        let _ = is_open.try_set(false);
+    };
+
+    let on_test_pad_pointer = move |ev: web_sys::PointerEvent, is_down: bool| {
+        let ptype = ev.pointer_type();
+        let is_pen = ptype == "pen"
+            || (ptype != "mouse" && (ev.tilt_x() != 0 || ev.tilt_y() != 0 || ev.twist() != 0));
+        if is_pen {
+            let ts = js_sys::Date::now() as u64;
+            TabletTelemetry::record_pen_pointer(telemetry, &ev, ts, true);
+        } else if is_down && ptype == "mouse" {
+            let _ = telemetry.try_update(|t| {
+                t.mouse_only_hint = true;
+            });
+        }
+    };
+
+    let on_tabs_keydown = move |ev: web_sys::KeyboardEvent| match ev.key().as_str() {
+        "ArrowRight" | "ArrowLeft" | "Home" | "End" => {
+            ev.prevent_default();
+            let next = match ev.key().as_str() {
+                "Home" => PenSettingsTab::Stylus,
+                "End" => PenSettingsTab::PenTablet,
+                _ => {
+                    if active_tab.get_untracked() == PenSettingsTab::Stylus {
+                        PenSettingsTab::PenTablet
+                    } else {
+                        PenSettingsTab::Stylus
+                    }
                 }
-            >
+            };
+            let _ = active_tab.try_set(next);
+        }
+        _ => {}
+    };
+
+    view! {
+        <dialog
+            node_ref=dialog_ref
+            class="wb-pen-dialog"
+            aria-labelledby="wb-pen-dialog-title"
+            on:cancel=move |ev: web_sys::Event| {
+                if capturing_slot.get_untracked().is_some() {
+                    ev.prevent_default();
+                    let _ = capturing_slot.try_set(None);
+                } else {
+                    ev.prevent_default();
+                    close_modal();
+                }
+            }
+            on:close=move |_| {
+                if is_open.try_get_untracked().unwrap_or(false) {
+                    close_modal();
+                }
+            }
+            on:click=move |ev: web_sys::MouseEvent| {
+                if let (Some(dlg), Some(target)) = (dialog_ref.get_untracked(), ev.target()) {
+                    let dlg_node: &web_sys::Node = dlg.as_ref();
+                    if let Ok(target_node) = target.dyn_into::<web_sys::Node>() {
+                        if dlg_node.is_same_node(Some(&target_node)) {
+                            close_modal();
+                        }
+                    }
+                }
+            }
+        >
+            {move || is_open.get().then(|| view! {
                 <div
-                    class="wb-pen-modal"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label="Pen Settings"
+                    class="wb-pen-modal-shell"
                     on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
                 >
                     <div class="wb-pen-modal-header">
                         <div class="wb-pen-modal-title">
                             <Icon kind=IconKind::PenTool size=16 />
-                            <span>"Pen Settings"</span>
+                            <h2 id="wb-pen-dialog-title">"Pen & Stylus"</h2>
                         </div>
                         <button
+                            node_ref=close_btn_ref
                             type="button"
                             class="wb-pen-modal-close"
-                            aria-label="Close Pen Settings"
-                            on:click=move |_| {
-                                let _ = capturing_slot.try_set(None);
-                                let _ = is_open.try_set(false);
-                            }
+                            aria-label="Close Pen & Stylus settings"
+                            on:click=move |_| close_modal()
                         >
                             <Icon kind=IconKind::X size=15 />
                         </button>
                     </div>
 
-                    <div class="wb-pen-tabs" role="tablist">
+                    <div class="wb-pen-tabs" role="tablist" aria-label="Pen device categories" on:keydown=on_tabs_keydown>
                         <button
                             type="button"
                             role="tab"
+                            id="wb-pen-tab-stylus"
+                            aria-controls="wb-pen-panel-stylus"
                             aria-selected=move || if active_tab.get() == PenSettingsTab::Stylus { "true" } else { "false" }
                             class=move || if active_tab.get() == PenSettingsTab::Stylus { "wb-pen-tab active" } else { "wb-pen-tab" }
                             on:click=move |_| { let _ = active_tab.try_set(PenSettingsTab::Stylus); }
                         >
-                            "Stylus"
+                            <span>"Stylus"</span>
+                            {move || telemetry.with(|t| t.stylus_seen).then(|| view! {
+                                <span class="wb-pen-tab-dot" title="Stylus input seen this session" />
+                            })}
                         </button>
                         <button
                             type="button"
                             role="tab"
+                            id="wb-pen-tab-tablet"
+                            aria-controls="wb-pen-panel-tablet"
                             aria-selected=move || if active_tab.get() == PenSettingsTab::PenTablet { "true" } else { "false" }
                             class=move || if active_tab.get() == PenSettingsTab::PenTablet { "wb-pen-tab active" } else { "wb-pen-tab" }
-                            on:click=move |_| {
-                                let _ = active_tab.try_set(PenSettingsTab::PenTablet);
-                                probe_webhid_tablet_brand(telemetry);
-                            }
+                            on:click=move |_| { let _ = active_tab.try_set(PenSettingsTab::PenTablet); }
                         >
-                            "Pen Tablet"
+                            <span>"Pen Tablet"</span>
+                            {move || telemetry.with(|t| t.pen_tablet_connected).then(|| view! {
+                                <span class="wb-pen-tab-dot" title="Connected pen tablet detected" />
+                            })}
                         </button>
                     </div>
 
                     {move || match active_tab.get() {
                         PenSettingsTab::Stylus => {
                             let s = settings.get();
+                            let t = telemetry.get();
                             let preset = s.preset;
                             let primary_lbl = preset.primary_button_label();
                             let secondary_lbl = preset.secondary_button_label();
@@ -405,8 +728,112 @@ pub fn PenSettingsModal(
                             let s_key = s.secondary_key.clone();
                             let cap_now = capturing_slot.get();
 
+                            let (stylus_badge, stylus_title, stylus_sub, stylus_active) = if t.stylus_seen {
+                                (
+                                    "Seen this session",
+                                    "Stylus detected",
+                                    "Inferred from pen input on this mobile/tablet browser. Does not verify Bluetooth pairing or brand.",
+                                    true,
+                                )
+                            } else if t.unknown_pen_seen {
+                                (
+                                    "Seen this session",
+                                    "Pen input detected — device type unknown",
+                                    "Pen pointer events were received, but browsers cannot tell an integrated stylus from an external digitizer on this device.",
+                                    false,
+                                )
+                            } else if t.mouse_only_hint {
+                                (
+                                    "Mouse input",
+                                    "No stylus pointer detected yet",
+                                    "Only mouse input was seen in the test pad. Touch or hover with your stylus below to check.",
+                                    false,
+                                )
+                            } else {
+                                (
+                                    "Not seen yet",
+                                    "Waiting for stylus input",
+                                    "Hover or touch the test pad below (or the canvas) with your Android/tablet stylus. Finger touch is ignored.",
+                                    false,
+                                )
+                            };
+
                             view! {
-                                <div class="wb-pen-body">
+                                <div class="wb-pen-body" role="tabpanel" id="wb-pen-panel-stylus" aria-labelledby="wb-pen-tab-stylus">
+                                    <div class=if stylus_active { "wb-pen-status-card detected" } else { "wb-pen-status-card" }>
+                                        <div class="wb-pen-status-head">
+                                            <Icon kind=if stylus_active { IconKind::CheckCircle2 } else { IconKind::PenTool } size=15 />
+                                            <span class="wb-pen-status-title">{stylus_title}</span>
+                                            <span class="wb-pen-status-badge">{stylus_badge}</span>
+                                        </div>
+                                        <p class="wb-pen-status-sub">{stylus_sub}</p>
+                                        <div
+                                            class="wb-pen-test-pad"
+                                            on:pointerdown=move |ev| on_test_pad_pointer(ev, true)
+                                            on:pointermove=move |ev| on_test_pad_pointer(ev, false)
+                                        >
+                                            <span>"Try your pen here (hover or tap — does not draw)"</span>
+                                        </div>
+                                    </div>
+
+                                    <div class="wb-pen-section">
+                                        <div class="wb-pen-section-title">"Canvas & Gesture Behavior"</div>
+                                        <div class="wb-pen-toggles-list">
+                                            <label class="wb-pen-toggle-row">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || two_finger_tap_undo.get()
+                                                    on:change=move |ev| {
+                                                        let _ = two_finger_tap_undo.try_set(event_target_checked(&ev));
+                                                    }
+                                                />
+                                                <div class="wb-pen-toggle-text">
+                                                    <span class="wb-pen-row-label">"Two-finger tap to Undo"</span>
+                                                </div>
+                                            </label>
+                                            <label class="wb-pen-toggle-row">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || stylus_hover_dot.get()
+                                                    on:change=move |ev| {
+                                                        let next = event_target_checked(&ev);
+                                                        let _ = stylus_hover_dot.try_set(next);
+                                                        if !next {
+                                                            on_hide_hover_dot.run(());
+                                                        }
+                                                    }
+                                                />
+                                                <div class="wb-pen-toggle-text">
+                                                    <span class="wb-pen-row-label">"Stylus hover dot"</span>
+                                                </div>
+                                            </label>
+                                            <label class="wb-pen-toggle-row">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || hold_to_shape.get()
+                                                    on:change=move |ev| {
+                                                        let _ = hold_to_shape.try_set(event_target_checked(&ev));
+                                                    }
+                                                />
+                                                <div class="wb-pen-toggle-text">
+                                                    <span class="wb-pen-row-label">"Hold to create shapes & lines"</span>
+                                                </div>
+                                            </label>
+                                            <label class="wb-pen-toggle-row">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || scribble_to_erase.get()
+                                                    on:change=move |ev| {
+                                                        let _ = scribble_to_erase.try_set(event_target_checked(&ev));
+                                                    }
+                                                />
+                                                <div class="wb-pen-toggle-text">
+                                                    <span class="wb-pen-row-label">"Scribble to erase"</span>
+                                                </div>
+                                            </label>
+                                        </div>
+                                    </div>
+
                                     <div class="wb-pen-section">
                                         <div class="wb-pen-section-title">"Stylus Preset (Android & Tablet)"</div>
                                         <div class="wb-pen-presets">
@@ -549,29 +976,65 @@ pub fn PenSettingsModal(
                         PenSettingsTab::PenTablet => {
                             let t = telemetry.get();
                             let pass_through = settings.with(|s| s.tablet_pass_through);
-                            let status_title = if t.detected {
-                                if let Some(ref b) = t.brand {
-                                    format!("Pen Tablet Detected — {b}")
+                            let manual = manual_setup.get();
+                            let (badge_text, status_title, status_sub, is_confirmed) = if t.pen_tablet_connected {
+                                let title = if let Some(ref b) = t.pen_tablet_brand {
+                                    format!("Pen tablet detected — {b}")
                                 } else {
-                                    "Pen Tablet Detected".to_string()
-                                }
+                                    "Pen tablet detected".to_string()
+                                };
+                                (
+                                    "Connected HID",
+                                    title,
+                                    "Authorized digitizer reported by WebHID (does not guarantee it sent the last stroke). Express keys are configured in your tablet driver.".to_string(),
+                                    true,
+                                )
+                            } else if t.unknown_pen_seen {
+                                (
+                                    "Seen this session",
+                                    "Pen input detected — device type unknown".to_string(),
+                                    "Pen pointer events were received, but the browser cannot confirm whether the hardware is an external pen tablet or built-in pen.".to_string(),
+                                    false,
+                                )
+                            } else if t.mouse_only_hint {
+                                (
+                                    "Mouse input",
+                                    "Tablet driver may be sending mouse events".to_string(),
+                                    "Only mouse input was seen in the test pad. Enable Windows Ink / Pen API in your tablet driver for pressure and pen detection.".to_string(),
+                                    false,
+                                )
+                            } else if !t.webhid_supported {
+                                (
+                                    "Limited browser info",
+                                    "No pen tablet confirmed".to_string(),
+                                    "This browser does not expose WebHID tablet info. Hover or draw with your pen below to inspect pointer telemetry, or pick a manual setup profile.".to_string(),
+                                    false,
+                                )
                             } else {
-                                "Waiting for Pen Tablet input".to_string()
-                            };
-                            let status_sub = if t.detected {
-                                "Live pointer telemetry active. Express keys are configured in your tablet driver."
-                            } else {
-                                "Hover or draw on the canvas with your Wacom, XP-Pen, or Huion stylus to auto-detect."
+                                (
+                                    "Not connected",
+                                    "No authorized pen tablet found".to_string(),
+                                    "WebHID only lists previously authorized digitizers without prompting. Hover your pen on the test pad below to verify pressure & tilt.".to_string(),
+                                    false,
+                                )
                             };
 
                             view! {
-                                <div class="wb-pen-body">
-                                    <div class=if t.detected { "wb-pen-status-card detected" } else { "wb-pen-status-card" }>
+                                <div class="wb-pen-body" role="tabpanel" id="wb-pen-panel-tablet" aria-labelledby="wb-pen-tab-tablet">
+                                    <div class=if is_confirmed { "wb-pen-status-card detected" } else { "wb-pen-status-card" }>
                                         <div class="wb-pen-status-head">
-                                            <Icon kind=if t.detected { IconKind::CheckCircle2 } else { IconKind::Sliders } size=15 />
-                                            <span>{status_title}</span>
+                                            <Icon kind=if is_confirmed { IconKind::CheckCircle2 } else { IconKind::Sliders } size=15 />
+                                            <span class="wb-pen-status-title">{status_title}</span>
+                                            <span class="wb-pen-status-badge">{badge_text}</span>
                                         </div>
                                         <p class="wb-pen-status-sub">{status_sub}</p>
+                                        <div
+                                            class="wb-pen-test-pad"
+                                            on:pointerdown=move |ev| on_test_pad_pointer(ev, true)
+                                            on:pointermove=move |ev| on_test_pad_pointer(ev, false)
+                                        >
+                                            <span>"Try your pen here (hover or tap — does not draw)"</span>
+                                        </div>
                                         <div class="wb-pen-telemetry-grid">
                                             <div class="wb-pen-telemetry-item">
                                                 <span class="wb-pen-telemetry-label">"Pressure"</span>
@@ -587,6 +1050,38 @@ pub fn PenSettingsModal(
                                             </div>
                                         </div>
                                     </div>
+
+                                    {(!is_confirmed).then(|| view! {
+                                        <div class="wb-pen-section">
+                                            <div class="wb-pen-section-title">"Manual Setup Choice (Not Auto-Detected)"</div>
+                                            <div class="wb-pen-manual-row">
+                                                <button
+                                                    type="button"
+                                                    class=if manual == ManualPenSetup::Auto { "wb-pen-preset-btn active" } else { "wb-pen-preset-btn" }
+                                                    on:click=move |_| { let _ = manual_setup.try_set(ManualPenSetup::Auto); }
+                                                >
+                                                    "Default (Auto)"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class=if manual == ManualPenSetup::DesktopPenTablet { "wb-pen-preset-btn active" } else { "wb-pen-preset-btn" }
+                                                    on:click=move |_| { let _ = manual_setup.try_set(ManualPenSetup::DesktopPenTablet); }
+                                                >
+                                                    "Desktop Pen Tablet Reference"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class=if manual == ManualPenSetup::AndroidStylus { "wb-pen-preset-btn active" } else { "wb-pen-preset-btn" }
+                                                    on:click=move |_| {
+                                                        let _ = manual_setup.try_set(ManualPenSetup::AndroidStylus);
+                                                        let _ = active_tab.try_set(PenSettingsTab::Stylus);
+                                                    }
+                                                >
+                                                    "Switch to Android Stylus Tab"
+                                                </button>
+                                            </div>
+                                        </div>
+                                    })}
 
                                     <div class="wb-pen-section">
                                         <label class="wb-pen-toggle-row">
@@ -621,7 +1116,7 @@ pub fn PenSettingsModal(
                         }
                     }}
                 </div>
-            </div>
-        })}
+            })}
+        </dialog>
     }
 }
