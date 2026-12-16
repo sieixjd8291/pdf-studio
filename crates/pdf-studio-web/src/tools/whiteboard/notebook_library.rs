@@ -133,23 +133,27 @@ fn place_page_in_book(nb: &mut NotebookWorkspace, page_id: &str, book_id: &str, 
 }
 
 fn build_deleted_record(nb: &NotebookWorkspace, page: WhiteboardPage, ts: u64) -> DeletedPageRecord {
-    let original_notebook_name = page.notebook_id.as_ref().and_then(|bid| {
-        nb.notebooks
-            .iter()
-            .find(|b| &b.id == bid)
-            .map(|b| b.name.clone())
-    });
-    let original_folder_name = page.folder_id.as_ref().and_then(|fid| {
-        nb.folders
-            .iter()
-            .find(|f| &f.id == fid)
-            .map(|f| f.name.clone())
-    });
+    let orig_book = page
+        .notebook_id
+        .as_ref()
+        .and_then(|bid| nb.notebooks.iter().find(|b| &b.id == bid));
+    let orig_folder_id = orig_book
+        .and_then(|b| b.folder_id.clone())
+        .or_else(|| page.folder_id.clone());
+    let orig_folder_name = orig_folder_id
+        .as_ref()
+        .and_then(|fid| nb.folders.iter().find(|f| &f.id == fid))
+        .map(|f| f.name.clone());
+    let orig_book_name = orig_book
+        .map(|b| b.name.clone())
+        .or_else(|| page.is_quick_note.then(|| "Quick Notes".to_string()));
     DeletedPageRecord {
-        page,
+        original_notebook_id: page.notebook_id.clone(),
+        original_notebook_name: orig_book_name,
+        original_folder_id: orig_folder_id,
+        original_folder_name: orig_folder_name,
         deleted_at: ts,
-        original_notebook_name,
-        original_folder_name,
+        page,
     }
 }
 
@@ -205,7 +209,7 @@ pub fn NotebookLibrary(
     view_mode: RwSignal<WhiteboardViewMode>,
     page_tombstones: StoredValue<HashMap<String, u64>>,
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
-    cloud_status: RwSignal<String>,
+    cloud_status: RwSignal<&'static str>,
     on_sync_now: Arc<dyn Fn() + Send + Sync>,
     on_open_auth: Callback<AuthMode>,
 ) -> impl IntoView {
@@ -382,21 +386,23 @@ pub fn NotebookLibrary(
                     continue;
                 };
                 let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                let ts = now_ms();
                 let parsed = if lower.ends_with(".zip") {
-                    import_workspace_from_zip_bytes(&bytes, &name)
+                    let tombs = page_tombstones.get_value();
+                    import_workspace_from_zip_bytes(&bytes, ts, &tombs).await
                 } else {
                     match String::from_utf8(bytes) {
-                        Ok(txt) => import_whiteboard_json(&txt, &name),
+                        Ok(txt) => page_tombstones.with_value(|t| import_whiteboard_json(&txt, ts, t)),
                         Err(_) => Err("File is not valid UTF-8 JSON or ZIP.".to_string()),
                     }
                 };
                 match parsed {
                     Ok(ws) => {
-                        let added = ws.pages.len();
-                        let ts = now_ms();
+                        let mut added = 0usize;
                         notebook.update(|nb| {
-                            merge_imported_workspace(nb, ws, ts);
-                            page_tombstones.with_value(|t| nb.normalize_hierarchy(t));
+                            page_tombstones.with_value(|t| {
+                                added = merge_imported_workspace(nb, ws, ts, t);
+                            });
                         });
                         notebook.with_untracked(|nb| persist(nb));
                         total_pages += added;
@@ -663,7 +669,12 @@ pub fn NotebookLibrary(
                         let signed_in = auth.user.get().is_some();
                         let sync_now = Arc::clone(&sync_btn_cb);
                         if signed_in {
-                            let label = cloud_status.get();
+                            let label = match cloud_status.get() {
+                                "syncing" => "Syncing...",
+                                "error" => "Sync Error",
+                                "local" => "Local",
+                                _ => "Synced",
+                            };
                             view! {
                                 <button
                                     type="button"
@@ -672,7 +683,7 @@ pub fn NotebookLibrary(
                                     on:click=move |_| sync_now()
                                 >
                                     <Icon kind=IconKind::Cloud size=14 />
-                                    <span>{if label.is_empty() { "Synced".to_string() } else { label }}</span>
+                                    <span>{label}</span>
                                 </button>
                             }.into_any()
                         } else {
