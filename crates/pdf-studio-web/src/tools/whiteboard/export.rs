@@ -8,7 +8,7 @@ use super::renderer::{
 use pdf_studio_core::archive_import::list_zip_raw_entries;
 use pdf_studio_core::whiteboard::{
     import_notebook_or_excalidraw_json, ArrowRouting, Arrowhead, DeletedPageRecord, ElementKind,
-    NotebookFolder, NotebookWorkspace, QuickNote, StrokeStyle, TextAlign, WhiteboardElement,
+    NotebookFolder, NotebookWorkspace, QuickNoteRecord, StrokeStyle, TextAlign, WhiteboardElement,
     WhiteboardNotebook, WhiteboardPage,
 };
 use pdf_studio_core::whiteboard_codec::{
@@ -750,7 +750,7 @@ struct BackupManifestV2 {
     #[serde(default)]
     notebooks: Vec<WhiteboardNotebook>,
     #[serde(default)]
-    quick_notes: Vec<QuickNote>,
+    quick_notes: Vec<QuickNoteRecord>,
     #[serde(default)]
     deleted_pages: Vec<DeletedPageRecord>,
     #[serde(default)]

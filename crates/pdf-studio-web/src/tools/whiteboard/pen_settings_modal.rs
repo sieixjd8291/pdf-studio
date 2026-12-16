@@ -320,14 +320,19 @@ pub fn PenSettingsModal(
         let _ =
             win.add_event_listener_with_callback("pointerdown", on_ptr.as_ref().unchecked_ref());
 
+        let listeners = StoredValue::new_local((on_key, on_ptr));
         on_cleanup(move || {
             if let Some(w) = web_sys::window() {
-                let _ = w
-                    .remove_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
-                let _ = w.remove_event_listener_with_callback(
-                    "pointerdown",
-                    on_ptr.as_ref().unchecked_ref(),
-                );
+                listeners.with_value(|(on_key, on_ptr)| {
+                    let _ = w.remove_event_listener_with_callback(
+                        "keydown",
+                        on_key.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "pointerdown",
+                        on_ptr.as_ref().unchecked_ref(),
+                    );
+                });
             }
         });
     });

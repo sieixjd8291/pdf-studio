@@ -4016,7 +4016,6 @@ pub fn WhiteboardView() -> impl IntoView {
     let dispatch_stylus_action: Arc<dyn Fn(StylusButtonAction, bool) + Send + Sync> = {
         let undo_act = do_undo.clone();
         let redo_act = do_redo.clone();
-        let redraw_act = schedule_redraw.clone();
         Arc::new(move |action: StylusButtonAction, is_press: bool| match action {
             StylusButtonAction::None => {}
             StylusButtonAction::HoldToErase => {
@@ -4134,7 +4133,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if switched {
                     scene_cache_sig.set_value(None);
                     let _ = selected_ids.try_set(HashSet::new());
-                    redraw_act();
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                 }
             }
             StylusButtonAction::CyclePenColor => {
