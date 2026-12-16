@@ -11,8 +11,8 @@ use crate::storage::{next_uid, now_ms};
 use crate::supabase::use_auth;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{
-    export_page_to_excalidraw_json, DeletedPageRecord, NotebookFolder, NotebookWorkspace, PageMode,
-    WhiteboardNotebook, WhiteboardPage,
+    export_page_to_excalidraw_json, DeletedPageRecord, FolderMovePosition, NotebookFolder,
+    NotebookWorkspace, PageMode, WhiteboardNotebook, WhiteboardPage,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -92,22 +92,34 @@ fn safe_filename(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
+fn collect_folder_rows(
+    nb: &NotebookWorkspace,
+    parent_id: Option<&str>,
+    depth: usize,
+    query: &str,
+    ancestor_matched: bool,
+    visited: &mut HashSet<String>,
+) -> Vec<Row> {
     let mut rows = Vec::new();
-    let mut folders: Vec<_> = nb.folders.iter().collect();
-    folders.sort_by_key(|&f| (f.order, &f.name, &f.id));
-    for folder in folders.into_iter().map(Some).chain([None]) {
-        let parent = folder.map(|f| &f.id);
+    for f in nb.ordered_child_folders(parent_id) {
+        if !visited.insert(f.id.clone()) {
+            continue;
+        }
         let matches_folder =
-            query.is_empty() || folder.is_some_and(|f| f.name.to_lowercase().contains(query));
+            query.is_empty() || ancestor_matched || f.name.to_lowercase().contains(query);
+        let sub_folder_rows =
+            collect_folder_rows(nb, Some(&f.id), depth + 1, query, matches_folder, visited);
+
         let mut books: Vec<_> = nb
             .notebooks
             .iter()
-            .filter(|b| b.folder_id.as_ref() == parent)
+            .filter(|b| b.folder_id.as_deref() == Some(f.id.as_str()))
             .collect();
         books.sort_by_key(|&b| (b.order, &b.name, &b.id));
+
         let mut children = Vec::new();
-        let mut count = 0;
+        let direct_books = books.len();
+        let direct_subfolders = nb.ordered_child_folders(Some(&f.id)).len();
         for book in books {
             let matches_book = matches_folder || book.name.to_lowercase().contains(query);
             let mut pages: Vec<_> = nb
@@ -119,14 +131,13 @@ fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
             if !matches_book && pages.is_empty() {
                 continue;
             }
-            count += 1;
-            let depth = usize::from(folder.is_some());
+            let b_depth = depth + 1;
             let collapsed = book.collapsed && query.is_empty();
             children.push(Row {
                 kind: Kind::Book,
                 id: book.id.clone(),
                 name: book.name.clone(),
-                depth,
+                depth: b_depth,
                 collapsed,
                 count: pages.len(),
             });
@@ -136,30 +147,75 @@ fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
                     kind: Kind::Page,
                     id: p.id.clone(),
                     name: p.name.clone(),
-                    depth: depth + 1,
+                    depth: b_depth + 1,
                     collapsed: false,
                     count: p.elements.len(),
                 }));
             }
         }
-        if let Some(f) = folder {
-            if !matches_folder && children.is_empty() {
-                continue;
-            }
-            let collapsed = f.collapsed && query.is_empty();
-            rows.push(Row {
-                kind: Kind::Folder,
-                id: f.id.clone(),
-                name: f.name.clone(),
-                depth: 0,
-                collapsed,
-                count,
-            });
-            if collapsed {
-                continue;
-            }
+
+        if !matches_folder && sub_folder_rows.is_empty() && children.is_empty() {
+            continue;
         }
-        rows.extend(children);
+        let collapsed = f.collapsed && query.is_empty();
+        rows.push(Row {
+            kind: Kind::Folder,
+            id: f.id.clone(),
+            name: f.name.clone(),
+            depth,
+            collapsed,
+            count: direct_subfolders + direct_books,
+        });
+        if !collapsed {
+            rows.extend(sub_folder_rows);
+            rows.extend(children);
+        }
+    }
+    rows
+}
+
+fn visible_rows(nb: &NotebookWorkspace, query: &str) -> Vec<Row> {
+    let mut visited = HashSet::new();
+    let mut rows = collect_folder_rows(nb, None, 0, query, false, &mut visited);
+
+    // Root-level notebooks (no folder)
+    let mut root_books: Vec<_> = nb
+        .notebooks
+        .iter()
+        .filter(|b| b.folder_id.is_none())
+        .collect();
+    root_books.sort_by_key(|&b| (b.order, &b.name, &b.id));
+    for book in root_books {
+        let matches_book = query.is_empty() || book.name.to_lowercase().contains(query);
+        let mut pages: Vec<_> = nb
+            .pages
+            .iter()
+            .filter(|p| p.notebook_id.as_ref() == Some(&book.id))
+            .filter(|p| matches_book || p.name.to_lowercase().contains(query))
+            .collect();
+        if !matches_book && pages.is_empty() {
+            continue;
+        }
+        let collapsed = book.collapsed && query.is_empty();
+        rows.push(Row {
+            kind: Kind::Book,
+            id: book.id.clone(),
+            name: book.name.clone(),
+            depth: 0,
+            collapsed,
+            count: pages.len(),
+        });
+        if !collapsed {
+            pages.sort_by_key(|&p| (p.order, &p.name));
+            rows.extend(pages.into_iter().map(|p| Row {
+                kind: Kind::Page,
+                id: p.id.clone(),
+                name: p.name.clone(),
+                depth: 1,
+                collapsed: false,
+                count: p.elements.len(),
+            }));
+        }
     }
     rows
 }
@@ -591,6 +647,16 @@ pub fn NotebookSidebar(
                         return;
                     }
                     match (src_kind, dst_kind) {
+                        (Kind::Folder, Kind::Folder) => {
+                            let pos = match position {
+                                "before" => FolderMovePosition::Before,
+                                "after" => FolderMovePosition::After,
+                                _ => FolderMovePosition::Inside,
+                            };
+                            if !nb.move_folder(&src_id, Some(&dst_id), pos, ts) {
+                                return;
+                            }
+                        }
                         (Kind::Page, Kind::Book) => {
                             place_page(nb, src_id, dst_id, ts);
                         }
@@ -1310,7 +1376,7 @@ pub fn NotebookSidebar(
                                 Kind::Book => "Move notebook pages to Bin",
                                 Kind::Page => "Move page to Bin",
                             };
-                            let is_draggable = kind != Kind::Folder && !renaming;
+                            let is_draggable = !renaming && q.is_empty();
                             let commit_save = commit;
                             let commit_key = commit;
                             view! {
@@ -1355,13 +1421,18 @@ pub fn NotebookSidebar(
                                     on:dragover=move |ev: web_sys::DragEvent| {
                                         let Some((src_kind, src_id)) = drag_item.get_untracked() else { return };
                                         if src_id == over_id { return; }
-                                        let valid = matches!(
-                                            (src_kind, kind),
+                                        let valid = match (src_kind, kind) {
                                             (Kind::Page, Kind::Page)
-                                                | (Kind::Page, Kind::Book)
-                                                | (Kind::Book, Kind::Book)
-                                                | (Kind::Book, Kind::Folder)
-                                        );
+                                            | (Kind::Page, Kind::Book)
+                                            | (Kind::Book, Kind::Book)
+                                            | (Kind::Book, Kind::Folder) => true,
+                                            (Kind::Folder, Kind::Folder) => notebook
+                                                .try_with_untracked(|nb_now| {
+                                                    !nb_now.folder_is_descendant(&over_id, &src_id)
+                                                })
+                                                .unwrap_or(false),
+                                            _ => false,
+                                        };
                                         if !valid { return; }
                                         ev.prevent_default();
                                         let pos = if matches!(
@@ -1369,6 +1440,24 @@ pub fn NotebookSidebar(
                                             (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
                                         ) {
                                             "inside"
+                                        } else if src_kind == Kind::Folder && kind == Kind::Folder {
+                                            if let Some(el) = ev
+                                                .current_target()
+                                                .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                            {
+                                                let rect = el.get_bounding_client_rect();
+                                                let rel = (ev.client_y() as f64 - rect.top())
+                                                    / rect.height().max(1.0);
+                                                if rel < 0.28 {
+                                                    "before"
+                                                } else if rel > 0.72 {
+                                                    "after"
+                                                } else {
+                                                    "inside"
+                                                }
+                                            } else {
+                                                "inside"
+                                            }
                                         } else if let Some(el) = ev
                                             .current_target()
                                             .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
@@ -1394,18 +1483,20 @@ pub fn NotebookSidebar(
                                         }
                                     }
                                     on:drop=move |ev: web_sys::DragEvent| {
-                                        ev.prevent_default();
                                         let dragged = drag_item.get_untracked();
+                                        let Some((src_kind, src_id)) = dragged else { return };
+                                        ev.prevent_default();
                                         let target = drop_target.get_untracked();
                                         drag_item.set(None);
                                         drop_target.set(None);
-                                        let Some((src_kind, src_id)) = dragged else { return };
                                         let pos = target
                                             .filter(|(dk, did, _)| *dk == kind && *did == drop_id)
                                             .map(|(_, _, p)| p)
                                             .unwrap_or(if matches!(
                                                 (src_kind, kind),
-                                                (Kind::Page, Kind::Book) | (Kind::Book, Kind::Folder)
+                                                (Kind::Page, Kind::Book)
+                                                    | (Kind::Book, Kind::Folder)
+                                                    | (Kind::Folder, Kind::Folder)
                                             ) {
                                                 "inside"
                                             } else {

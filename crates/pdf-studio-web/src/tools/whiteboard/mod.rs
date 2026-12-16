@@ -4,10 +4,12 @@
 pub mod export;
 pub mod geometry;
 pub mod history;
+pub mod notebook_library;
 pub mod pen_settings_modal;
 pub mod renderer;
 pub mod sidebar;
 
+use notebook_library::{EditorPagesPopover, NotebookLibrary, WhiteboardViewMode};
 use pen_settings_modal::{PenSettingsModal, StylusButtonAction, StylusSettings, TabletTelemetry};
 
 use base64::Engine as _;
@@ -62,7 +64,6 @@ use renderer::{
     snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
     LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
-use sidebar::{NotebookSidebar, SidebarTab};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1121,7 +1122,8 @@ pub fn WhiteboardView() -> impl IntoView {
         None => load_local_notebook(),
     };
     let notebook = RwSignal::new(initial_nb);
-    let sidebar_open = RwSignal::new(true);
+    let view_mode = RwSignal::new(WhiteboardViewMode::Library);
+    let sidebar_open = RwSignal::new(false);
     let active_tool = RwSignal::new(WhiteboardTool::Select);
     let last_tool = RwSignal::new(WhiteboardTool::Select);
     let active_tool_tip = RwSignal::new(Option::<String>::None);
@@ -1316,7 +1318,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
     let stylus_hover_dot = RwSignal::new(saved_prefs.stylus_hover_dot);
     let stylus_settings = RwSignal::new(saved_prefs.stylus_settings);
-    let pen_submenu_open = RwSignal::new(false);
+    let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
     let pen_settings_open = RwSignal::new(false);
     let tablet_telemetry = RwSignal::new(TabletTelemetry::default());
     let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
@@ -4446,7 +4448,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let stylus_act_kb = Arc::clone(&dispatch_stylus_action);
             let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
                 move |ev: web_sys::KeyboardEvent| {
-                    if is_input_focused() || pen_settings_open.try_get_untracked().unwrap_or(false) {
+                    if view_mode.try_get_untracked() != Some(WhiteboardViewMode::Editor)
+                        || is_input_focused()
+                        || pen_settings_open.try_get_untracked().unwrap_or(false)
+                    {
                         return;
                     }
                     let key = ev.key();
@@ -5119,7 +5124,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 let _ = ctx_toast.try_set(None);
             }
             let _ = show_menu.try_set(false);
-            let _ = pen_submenu_open.try_set(false);
             let _ = show_more_tools.try_set(false);
             let _ = show_zoom_menu.try_set(false);
             let _ = open_color_popover.try_set(None);
@@ -5141,17 +5145,13 @@ pub fn WhiteboardView() -> impl IntoView {
             let is_stylus = is_stylus_pointer(&ev);
             let mut stylus_barrel_hold_erase = false;
             if is_stylus {
-                let p_pct = (ev.pressure().clamp(0.0, 1.0) * 100.0).round() as u8;
-                let tx = ev.tilt_x();
-                let ty = ev.tilt_y();
                 let mask = ev.buttons();
-                let _ = tablet_telemetry.try_update(|t| {
-                    t.detected = true;
-                    t.pressure_pct = p_pct;
-                    t.tilt_x = tx;
-                    t.tilt_y = ty;
-                    t.buttons_mask = mask;
-                });
+                TabletTelemetry::record_pen_pointer(
+                    tablet_telemetry,
+                    &ev,
+                    now_ms(),
+                    pen_settings_open.try_get_untracked().unwrap_or(false),
+                );
                 let btn = ev.button();
                 let is_secondary = btn == 5 || (mask & 32) != 0;
                 let is_primary = !is_secondary && (btn == 2 || (mask & 2) != 0);
@@ -7493,19 +7493,13 @@ pub fn WhiteboardView() -> impl IntoView {
         move |ev: web_sys::PointerEvent| {
             if is_stylus_pointer(&ev) {
                 let mask = ev.buttons();
-                if pen_settings_open.try_get_untracked().unwrap_or(false)
-                    || !tablet_telemetry.try_with_untracked(|t| t.detected).unwrap_or(false)
+                let modal_open = pen_settings_open.try_get_untracked().unwrap_or(false);
+                if modal_open
+                    || !tablet_telemetry
+                        .try_with_untracked(|t| t.any_pen_seen())
+                        .unwrap_or(false)
                 {
-                    let p_pct = (ev.pressure().clamp(0.0, 1.0) * 100.0).round() as u8;
-                    let tx = ev.tilt_x();
-                    let ty = ev.tilt_y();
-                    let _ = tablet_telemetry.try_update(|t| {
-                        t.detected = true;
-                        t.pressure_pct = p_pct;
-                        t.tilt_x = tx;
-                        t.tilt_y = ty;
-                        t.buttons_mask = mask;
-                    });
+                    TabletTelemetry::record_pen_pointer(tablet_telemetry, &ev, now_ms(), modal_open);
                 }
                 if stylus_temp_prev_tool.get_value().is_some() && (mask & 34) == 0 {
                     stylus_act_move(StylusButtonAction::HoldToErase, false);
@@ -8801,8 +8795,9 @@ pub fn WhiteboardView() -> impl IntoView {
             )
     });
 
+    let persist_for_library = persist_notebook.clone();
+    let sync_for_library = Arc::clone(&sync_cloud_now);
     let persist_for_sidebar = persist_notebook.clone();
-    let sync_for_sidebar = Arc::clone(&sync_cloud_now);
     let persist_for_mode_banners = persist_notebook.clone();
     let persist_for_quick_controls = Arc::clone(&persist_notebook);
     let persist_for_ctx = persist_notebook.clone();
@@ -8816,26 +8811,53 @@ pub fn WhiteboardView() -> impl IntoView {
     let lck_for_ctx = toggle_lock.clone();
     let z_for_ctx = adjust_z_order.clone();
 
-    let sidebar_tab = RwSignal::new(SidebarTab::Explorer);
-    let show_sidebar = Memo::new(move |_| sidebar_open.get() && !notebook.with(|nb| nb.zen_mode));
+    // Keep canvas sized & redrawn when entering Editor, and return to Library if sync removes all pages.
+    Effect::new(move |_| {
+        let mode = view_mode.get();
+        if mode == WhiteboardViewMode::Editor {
+            let has_pages = notebook.with(|nb| !nb.pages.is_empty());
+            if !has_pages {
+                let _ = sidebar_open.try_set(false);
+                let _ = view_mode.try_set(WhiteboardViewMode::Library);
+                return;
+            }
+            if let Some(win) = web_sys::window() {
+                let cb = Closure::once(move || {
+                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                });
+                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
+        }
+    });
+
+    let show_pages_drawer = Memo::new(move |_| {
+        view_mode.get() == WhiteboardViewMode::Editor
+            && sidebar_open.get()
+            && !notebook.with(|nb| nb.zen_mode)
+    });
 
     view! {
-        <div class="wb-shell">
-            // Notebook-first collapsible Explorer Sidebar
+        <div class=move || {
+            if view_mode.get() == WhiteboardViewMode::Library {
+                "wb-shell in-library"
+            } else {
+                "wb-shell"
+            }
+        }>
             {move || {
-                show_sidebar.get().then(|| {
-                    let p_sb = persist_for_sidebar.clone();
-                    let s_sb = Arc::clone(&sync_for_sidebar);
+                (view_mode.get() == WhiteboardViewMode::Library).then(|| {
+                    let p_lib = persist_for_library.clone();
+                    let s_lib = Arc::clone(&sync_for_library);
                     view! {
-                        <NotebookSidebar
+                        <NotebookLibrary
                             notebook=notebook
                             selected_ids=selected_ids
-                            sidebar_open=sidebar_open
-                            active_tab=sidebar_tab
+                            view_mode=view_mode
                             page_tombstones=page_tombstones
-                            persist_notebook=p_sb
+                            persist_notebook=p_lib
                             cloud_status=cloud_status
-                            on_sync_now=s_sb
+                            on_sync_now=s_lib
                             on_open_auth=Callback::new(move |mode: AuthMode| {
                                 auth_modal_mode.set(mode);
                                 auth_modal_open.set(true);
@@ -8845,7 +8867,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 })
             }}
 
-            // Infinite Whiteboard Canvas Stage
+            // Infinite Whiteboard Canvas Stage (hidden in Library mode to preserve canvas/ResizeObserver refs)
             <div
                 class="wb-stage"
                 node_ref=stage_ref
@@ -10681,20 +10703,51 @@ pub fn WhiteboardView() -> impl IntoView {
                             },
                         )
                     });
-                    (!zen_mode && !sidebar_open.get()).then(|| {
+                    (!zen_mode).then(|| {
+                        let p_drawer = persist_for_sidebar.clone();
                         view! {
                             <div class="wb-top-left">
                                 <button
                                     type="button"
                                     class="wb-pill-btn"
-                                    title="Open Notebook Sidebar (Ctrl+B)"
+                                    title="Back to Notebook Library"
+                                    aria-label="Back to Notebook Library"
                                     on:click=move |_| {
-                                        let _ = sidebar_open.try_set(true);
+                                        let _ = editing_text.try_set(None);
+                                        let _ = show_menu.try_set(false);
+                                        let _ = show_more_tools.try_set(false);
+                                        let _ = show_zoom_menu.try_set(false);
+                                        let _ = context_menu.try_set(None);
+                                        let _ = sidebar_open.try_set(false);
+                                        let _ = selected_ids.try_set(HashSet::new());
+                                        let _ = view_mode.try_set(WhiteboardViewMode::Library);
                                     }
                                 >
-                                    <Icon kind=IconKind::PanelLeft size=15 />
+                                    <Icon kind=IconKind::ArrowLeft size=15 />
+                                    <span class="wb-pill-label">"Library"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class=move || if sidebar_open.get() { "wb-pill-btn active" } else { "wb-pill-btn" }
+                                    title="Switch pages in this notebook (Ctrl+B)"
+                                    aria-label="Pages"
+                                    aria-expanded=move || sidebar_open.get().to_string()
+                                    on:click=move |_| {
+                                        let _ = sidebar_open.try_update(|v| *v = !*v);
+                                    }
+                                >
+                                    <Icon kind=IconKind::FileText size=14 />
                                     <span class="wb-pill-label">{active_name}</span>
                                 </button>
+                                {move || show_pages_drawer.get().then(|| view! {
+                                    <EditorPagesPopover
+                                        notebook=notebook
+                                        selected_ids=selected_ids
+                                        pages_open=sidebar_open
+                                        view_mode=view_mode
+                                        persist_notebook=p_drawer.clone()
+                                    />
+                                })}
                             </div>
                         }
                     })
@@ -10850,6 +10903,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         <div class="wb-top-right">
                             <div class="wb-menu-wrap">
                                 <button
+                                    node_ref=menu_btn_ref
                                     type="button"
                                     class="wb-pill-btn primary wb-menu-icon-btn"
                                     title="Menu"
@@ -10862,9 +10916,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             *v = !*v;
                                             opening = *v;
                                         });
-                                        if !opening {
-                                            let _ = pen_submenu_open.try_set(false);
-                                        }
                                         if opening {
                                             if let Some(win) = web_sys::window() {
                                                 let cb = Closure::once(move || {
@@ -10955,20 +11006,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                             </button>
                                             <button
                                                 type="button"
-                                                class=move || if pen_submenu_open.get() { "wb-menu-item wb-submenu-trigger active" } else { "wb-menu-item wb-submenu-trigger" }
-                                                aria-haspopup="menu"
-                                                aria-expanded=move || if pen_submenu_open.get() { "true" } else { "false" }
-                                                on:mouseenter=move |_| {
-                                                    let _ = pen_submenu_open.try_set(true);
-                                                }
-                                                on:click=move |ev: web_sys::MouseEvent| {
-                                                    ev.stop_propagation();
-                                                    let _ = pen_submenu_open.try_update(|v| *v = !*v);
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    let _ = show_menu.try_set(false);
+                                                    let _ = pen_settings_open.try_set(true);
                                                 }
                                             >
                                                 <Icon kind=IconKind::PenTool size=14 />
-                                                <span>"Pen & Stylus Settings"</span>
-                                                <span class="wb-submenu-chevron"><Icon kind=IconKind::ChevronRight size=13 /></span>
+                                                <span>"Pen & Stylus…"</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
@@ -11156,74 +11201,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                             })}
                                         </div>
                                     }
-                                })}
-
-                                {move || (show_menu.get() && pen_submenu_open.get()).then(|| view! {
-                                    <div
-                                        class="wb-submenu-flyout"
-                                        role="menu"
-                                        aria-label="Pen & Stylus Settings"
-                                        on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
-                                    >
-                                        <div class="wb-menu-section-label">"Pen & Stylus"</div>
-                                        <button
-                                            type="button"
-                                            class=move || if two_finger_tap_undo.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                            on:click=move |_| {
-                                                let _ = two_finger_tap_undo.try_update(|v| *v = !*v);
-                                            }
-                                        >
-                                            <Icon kind=IconKind::Undo2 size=14 />
-                                            <span>{move || if two_finger_tap_undo.get() { "Two-finger tap to Undo: On" } else { "Two-finger tap to Undo: Off" }}</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class=move || if stylus_hover_dot.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                            on:click=move |_| {
-                                                let next = !stylus_hover_dot.try_get_untracked().unwrap_or(false);
-                                                let _ = stylus_hover_dot.try_set(next);
-                                                if !next {
-                                                    hide_dom_cursor(&cursor_dom_ref);
-                                                }
-                                            }
-                                        >
-                                            <Icon kind=IconKind::Pencil size=14 />
-                                            <span>{move || if stylus_hover_dot.get() { "Stylus hover dot: On" } else { "Stylus hover dot: Off" }}</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class=move || if hold_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                            on:click=move |_| {
-                                                let _ = hold_to_shape.try_update(|v| *v = !*v);
-                                            }
-                                        >
-                                            <Icon kind=IconKind::Shapes size=14 />
-                                            <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class=move || if scribble_to_erase.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                            on:click=move |_| {
-                                                let _ = scribble_to_erase.try_update(|v| *v = !*v);
-                                            }
-                                        >
-                                            <Icon kind=IconKind::Eraser size=14 />
-                                            <span>{move || if scribble_to_erase.get() { "Scribble to erase: On" } else { "Scribble to erase: Off" }}</span>
-                                        </button>
-                                        <div class="wb-menu-sep" />
-                                        <button
-                                            type="button"
-                                            class="wb-menu-item"
-                                            on:click=move |_| {
-                                                let _ = show_menu.try_set(false);
-                                                let _ = pen_submenu_open.try_set(false);
-                                                let _ = pen_settings_open.try_set(true);
-                                            }
-                                        >
-                                            <Icon kind=IconKind::Settings2 size=14 />
-                                            <span>"Pen Settings…"</span>
-                                        </button>
-                                    </div>
                                 })}
                             </div>
                         </div>
@@ -13888,6 +13865,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 is_open=pen_settings_open
                 settings=stylus_settings
                 telemetry=tablet_telemetry
+                two_finger_tap_undo=two_finger_tap_undo
+                stylus_hover_dot=stylus_hover_dot
+                hold_to_shape=hold_to_shape
+                scribble_to_erase=scribble_to_erase
+                on_hide_hover_dot=Callback::new(move |_| hide_dom_cursor(&cursor_dom_ref))
+                return_focus_to=menu_btn_ref
             />
 
             <AuthModal
