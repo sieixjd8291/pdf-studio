@@ -1182,10 +1182,54 @@ pub struct CloudNotebookSaveOutcome {
 
 thread_local! {
     static LAST_NOTEBOOK_ETAG: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static LAST_PUSHED_UPDATED_AT: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    static SYNC_PUSH_ACTIVE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static CLIENT_SESSION_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     static WHITEBOARD_RT_STATE: RefCell<Option<(String, wasm_bindgen::JsValue, Option<i32>)>> =
         RefCell::new(None);
     static UPLOADED_WB_ASSETS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::new());
+}
+
+fn get_client_session_id() -> String {
+    CLIENT_SESSION_ID.with(|slot| {
+        if let Some(id) = slot.borrow().as_ref() {
+            return id.clone();
+        }
+        let r1 = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+        let r2 = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+        let id = format!("{:x}{:08x}{:08x}", now_ms(), r1, r2);
+        *slot.borrow_mut() = Some(id.clone());
+        id
+    })
+}
+
+pub fn get_last_notebook_etag(uid: &str) -> Option<String> {
+    LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(uid).cloned())
+}
+
+pub fn set_last_notebook_etag(uid: &str, etag: String) {
+    LAST_NOTEBOOK_ETAG.with(|m| {
+        m.borrow_mut().insert(uid.to_owned(), etag);
+    });
+}
+
+pub(crate) fn get_last_pushed_updated_at(uid: &str) -> Option<u64> {
+    LAST_PUSHED_UPDATED_AT.with(|m| m.borrow().get(uid).copied())
+}
+
+pub(crate) fn set_last_pushed_updated_at(uid: &str, updated_at: u64) {
+    LAST_PUSHED_UPDATED_AT.with(|m| {
+        let mut map = m.borrow_mut();
+        let entry = map.entry(uid.to_owned()).or_insert(0);
+        if updated_at > *entry {
+            *entry = updated_at;
+        }
+    });
+}
+
+pub fn is_cloud_push_active(uid: &str) -> bool {
+    SYNC_PUSH_ACTIVE.with(|s| s.borrow().contains(uid))
 }
 
 fn detect_wb_mime(asset_id: &str, header_ct: Option<&str>, bytes: &[u8]) -> String {
@@ -1776,7 +1820,7 @@ fn flush_cloud_notebook_keepalive(
     if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
         let _ = win.fetch_with_request(&req);
     }
-    notify_whiteboard_realtime(uid, notebook.updated_at);
+    notify_whiteboard_realtime(uid, notebook.updated_at, None);
 }
 
 pub fn enqueue_cloud_notebook_save_with_callback<F>(
@@ -1799,20 +1843,30 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
     crate::storage::offload_notebook_media_in_place(&mut notebook);
     let compact_notebook = notebook;
     type SaveCallback = Box<dyn Fn(Result<CloudNotebookSaveOutcome, String>)>;
-    // One writer per account. While an upload runs, coalesce into the latest snapshot + callback.
+    // One writer per account. While an upload runs, coalesce into the latest snapshot + callback,
+    // merging tombstones monotonically so rapid consecutive erases never drop earlier tombstones.
     thread_local! {
         static PENDING: RefCell<HashMap<String, Option<(CloudNotebookPayload, Option<String>, SaveCallback)>>> =
             RefCell::new(HashMap::new());
     }
     let running = PENDING.with(|queue| {
-        queue
-            .borrow_mut()
+        let mut pending = queue.borrow_mut();
+        let mut merged_tombs = tombstones;
+        if let Some(Some((prev_payload, _, _))) = pending.get(&uid) {
+            for (k, &v) in &prev_payload.tombstones {
+                let entry = merged_tombs.entry(k.clone()).or_insert(0);
+                if v > *entry {
+                    *entry = v;
+                }
+            }
+        }
+        pending
             .insert(
                 uid.clone(),
                 Some((
                     CloudNotebookPayload {
                         notebook: compact_notebook,
-                        tombstones,
+                        tombstones: merged_tombs,
                     },
                     known,
                     Box::new(on_complete),
@@ -1823,8 +1877,11 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
     if running {
         return;
     }
+    SYNC_PUSH_ACTIVE.with(|s| {
+        s.borrow_mut().insert(uid.clone());
+    });
     wasm_bindgen_futures::spawn_local(async move {
-        while let Some((payload, known, cb)) = PENDING.with(|queue| {
+        while let Some((payload, fallback_known, cb)) = PENDING.with(|queue| {
             let mut pending = queue.borrow_mut();
             let next = pending.get_mut(&uid).and_then(Option::take);
             if next.is_none() {
@@ -1839,8 +1896,20 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 cb(Err("Offline — saved locally.".into()));
                 break;
             }
-            cb(chunks::sync_whiteboard_chunks_to_cloud(&uid, payload, known.as_deref()).await);
+            let effective_known = get_last_notebook_etag(&uid).or(fallback_known);
+            let res =
+                chunks::sync_whiteboard_chunks_to_cloud(&uid, payload, effective_known.as_deref())
+                    .await;
+            if let Ok(ref outcome) = res {
+                if let Some(ref new_etag) = outcome.etag {
+                    set_last_notebook_etag(&uid, new_etag.clone());
+                }
+            }
+            cb(res);
         }
+        SYNC_PUSH_ACTIVE.with(|s| {
+            s.borrow_mut().remove(&uid);
+        });
     });
 }
 
@@ -1913,7 +1982,7 @@ async fn legacy_save(uid: String, payload: CloudNotebookPayload, cb: impl Fn(Res
                                     m.borrow_mut().insert(uid.clone(), e.clone());
                                 });
                             }
-                            notify_whiteboard_realtime(&uid, uploaded_ts);
+                            notify_whiteboard_realtime(&uid, uploaded_ts, etag.as_deref());
                             {
                                 let uid_gc = uid.clone();
                                 let nb_gc = to_upload.notebook.clone();
@@ -1979,7 +2048,8 @@ pub fn disconnect_whiteboard_realtime() {
     });
 }
 
-pub fn notify_whiteboard_realtime(uid: &str, updated_at: u64) {
+pub fn notify_whiteboard_realtime(uid: &str, updated_at: u64, etag: Option<&str>) {
+    let sender = get_client_session_id();
     WHITEBOARD_RT_STATE.with(|slot| {
         if let Some((active_uid, ws, _)) = slot.borrow().as_ref() {
             if active_uid == uid {
@@ -1989,7 +2059,11 @@ pub fn notify_whiteboard_realtime(uid: &str, updated_at: u64) {
                     "payload": {
                         "type": "broadcast",
                         "event": "notebook_updated",
-                        "payload": { "updated_at": updated_at }
+                        "payload": {
+                            "updated_at": updated_at,
+                            "sender": sender,
+                            "etag": etag.unwrap_or("")
+                        }
                     },
                     "ref": format!("b-{updated_at}")
                 })
@@ -2068,9 +2142,22 @@ fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<
     onopen.forget();
 
     let cb_msg = on_remote_update.clone();
+    let uid_msg = uid.clone();
+    let my_sender = get_client_session_id();
     let onmsg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
         if let Some(txt) = ev.data().as_string() {
             if txt.contains("\"notebook_updated\"") && txt.contains("\"broadcast\"") {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    let inner = &val["payload"]["payload"];
+                    if inner["sender"].as_str() == Some(my_sender.as_str()) {
+                        return;
+                    }
+                    if let Some(bc_etag) = inner["etag"].as_str().filter(|s| !s.is_empty()) {
+                        if get_last_notebook_etag(&uid_msg).as_deref() == Some(bc_etag) {
+                            return;
+                        }
+                    }
+                }
                 cb_msg();
             }
         }

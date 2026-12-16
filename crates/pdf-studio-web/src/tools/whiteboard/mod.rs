@@ -4,8 +4,11 @@
 pub mod export;
 pub mod geometry;
 pub mod history;
+pub mod pen_settings_modal;
 pub mod renderer;
 pub mod sidebar;
+
+use pen_settings_modal::{PenSettingsModal, StylusButtonAction, StylusSettings, TabletTelemetry};
 
 use base64::Engine as _;
 use crate::components::auth_modal::{AuthModal, AuthMode};
@@ -20,8 +23,8 @@ use crate::storage::{
 };
 use crate::supabase::{
     connect_whiteboard_realtime, disconnect_whiteboard_realtime, download_wb_asset_bytes,
-    enqueue_cloud_notebook_save_with_callback,
-    load_cloud_notebook_conditional, use_auth, CloudNotebookFetch,
+    enqueue_cloud_notebook_save_with_callback, is_cloud_push_active,
+    load_cloud_notebook_conditional, set_last_notebook_etag, use_auth, CloudNotebookFetch,
 };
 use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
 use export::{
@@ -1249,6 +1252,8 @@ pub fn WhiteboardView() -> impl IntoView {
         props_panel_pinned: bool,
         #[serde(default)]
         stylus_hover_dot: bool,
+        #[serde(default)]
+        stylus_settings: StylusSettings,
     }
     impl Default for WhiteboardPrefs {
         fn default() -> Self {
@@ -1268,6 +1273,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 snap_to_midpoints: true,
                 props_panel_pinned: false,
                 stylus_hover_dot: false,
+                stylus_settings: StylusSettings::default(),
             }
         }
     }
@@ -1309,6 +1315,11 @@ pub fn WhiteboardView() -> impl IntoView {
     let snap_to_midpoints = RwSignal::new(saved_prefs.snap_to_midpoints);
     let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
     let stylus_hover_dot = RwSignal::new(saved_prefs.stylus_hover_dot);
+    let stylus_settings = RwSignal::new(saved_prefs.stylus_settings);
+    let pen_submenu_open = RwSignal::new(false);
+    let pen_settings_open = RwSignal::new(false);
+    let tablet_telemetry = RwSignal::new(TabletTelemetry::default());
+    let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
 
     Effect::new(move |_| {
         let prefs = WhiteboardPrefs {
@@ -1327,6 +1338,7 @@ pub fn WhiteboardView() -> impl IntoView {
             snap_to_midpoints: snap_to_midpoints.get(),
             props_panel_pinned: props_panel_pinned.get(),
             stylus_hover_dot: stylus_hover_dot.get(),
+            stylus_settings: stylus_settings.get(),
         };
         if let Ok(json) = serde_json::to_string(&prefs) {
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
@@ -1438,11 +1450,11 @@ pub fn WhiteboardView() -> impl IntoView {
     let active_mode_uid = StoredValue::new(initial_uid);
     let cloud_hydrated_uid = StoredValue::new(Option::<String>::None);
     let last_known_element_ids = StoredValue::new({
-        let mut ids = HashSet::<String>::new();
+        let mut ids = HashMap::<String, u64>::new();
         let _ = notebook.try_with_untracked(|nb| {
             for p in &nb.pages {
                 for el in &p.elements {
-                    ids.insert(el.id.clone());
+                    ids.insert(el.id.clone(), el.updated_at);
                 }
             }
         });
@@ -1468,23 +1480,41 @@ pub fn WhiteboardView() -> impl IntoView {
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
     let profile_open = RwSignal::new(false);
 
+    let record_element_tombstone = move |id: &str, el_updated_at: u64| {
+        let tomb_ts = now_ms().max(el_updated_at.saturating_add(1));
+        page_tombstones.update_value(|tombs| {
+            let entry = tombs.entry(id.to_owned()).or_insert(0);
+            if tomb_ts > *entry {
+                *entry = tomb_ts;
+            }
+        });
+    };
+
     let sync_element_tombstones = move |nb: &NotebookWorkspace| {
-        let mut current_ids = HashSet::<String>::new();
+        let mut current_ids = HashMap::<String, u64>::new();
         for p in &nb.pages {
             for el in &p.elements {
-                current_ids.insert(el.id.clone());
+                current_ids.insert(el.id.clone(), el.updated_at);
             }
         }
         let ts = now_ms();
         let prev_ids = last_known_element_ids.get_value();
         page_tombstones.update_value(|tombs| {
-            for old_id in &prev_ids {
-                if !current_ids.contains(old_id) {
-                    tombs.insert(old_id.clone(), ts);
+            for (old_id, old_updated_at) in &prev_ids {
+                if !current_ids.contains_key(old_id) {
+                    let tomb_ts = ts.max(old_updated_at.saturating_add(1));
+                    let entry = tombs.entry(old_id.clone()).or_insert(0);
+                    if tomb_ts > *entry {
+                        *entry = tomb_ts;
+                    }
                 }
             }
-            for cur_id in &current_ids {
-                tombs.remove(cur_id);
+            for (cur_id, cur_updated_at) in &current_ids {
+                if let Some(&t) = tombs.get(cur_id) {
+                    if *cur_updated_at > t {
+                        tombs.remove(cur_id);
+                    }
+                }
             }
             if tombs.len() > 2000 {
                 let cutoff = ts.saturating_sub(7 * 24 * 60 * 60 * 1000);
@@ -1495,10 +1525,10 @@ pub fn WhiteboardView() -> impl IntoView {
     };
 
     let refresh_known_element_ids = move |nb: &NotebookWorkspace| {
-        let mut ids = HashSet::<String>::new();
+        let mut ids = HashMap::<String, u64>::new();
         for p in &nb.pages {
             for el in &p.elements {
-                ids.insert(el.id.clone());
+                ids.insert(el.id.clone(), el.updated_at);
             }
         }
         last_known_element_ids.set_value(ids);
@@ -1754,11 +1784,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         match res {
                             Ok(outcome) => {
+                                if outcome.etag.is_some() {
+                                    last_cloud_etag.set_value(outcome.etag.clone());
+                                }
                                 if local_dirty_rev.get_value() != expected_rev || is_drawing_freehand.get_value() || editing_text.try_get_untracked().flatten().is_some() {
                                     upload_in_flight.set_value(false);
                                     return;
                                 }
-                                last_cloud_etag.set_value(outcome.etag);
                                 if let Some((mut merged_nb, merged_tombs)) = outcome.merged_remote {
                                     if !is_drawing_freehand.get_value()
                                         && editing_text.try_get_untracked().flatten().is_none()
@@ -1874,7 +1906,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = 900;
+                let debounce_ms = 700;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -1939,7 +1971,10 @@ pub fn WhiteboardView() -> impl IntoView {
             let pull_started_ms = pull_started_ms.clone();
             let schedule_repush = schedule_persist.clone();
             Rc::new(move |show_syncing: bool| {
-                if restoring.get_value() || local_dirty.get_value() {
+                if restoring.get_value()
+                    || local_dirty.get_value()
+                    || upload_in_flight.get_value()
+                {
                     return;
                 }
                 if pull_in_flight.get() {
@@ -1956,6 +1991,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 let Some(u) = auth.user.try_get_untracked().flatten() else {
                     return;
                 };
+                if is_cloud_push_active(&u.uid) {
+                    return;
+                }
                 if let Some(win) = web_sys::window() {
                     if !win.navigator().on_line() {
                         return;
@@ -2037,6 +2075,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     && local_dirty_rev.get_value() == 0
                                     && !cloud_nb.pages.is_empty();
                                 let _ = notebook.try_update(|local| {
+                                    if let Some(ref e) = etag {
+                                        set_last_notebook_etag(&uid, e.clone());
+                                    }
                                     last_cloud_etag.set_value(etag);
                                     let local_is_blank_default = is_untouched_fresh_local
                                         && local.pages.len() == 1
@@ -2162,7 +2203,9 @@ pub fn WhiteboardView() -> impl IntoView {
             restore_epoch.set_value(epoch);
             pull_in_flight_auth.set(false);
             pull_started_auth.set(0);
-            page_tombstones.set_value(HashMap::new());
+            if !local_dirty.get_value() {
+                page_tombstones.set_value(HashMap::new());
+            }
             upload_in_flight.set_value(false);
             if let (Some(win),Some(timer))=(web_sys::window(),persist_timer.get_value()) {
                 win.clear_timeout_with_handle(timer);
@@ -3781,11 +3824,19 @@ pub fn WhiteboardView() -> impl IntoView {
                         .flatten();
                     if let Some(mut prev) = prev {
                         let ts = now_ms();
+                        let prev_ids: HashSet<&str> =
+                            prev.iter().map(|e| e.id.as_str()).collect();
+                        for cur_el in &page.elements {
+                            if !prev_ids.contains(cur_el.id.as_str()) {
+                                record_element_tombstone(&cur_el.id, cur_el.updated_at);
+                            }
+                        }
                         let cur_by_id: HashMap<&str, &WhiteboardElement> = page
                             .elements
                             .iter()
                             .map(|e| (e.id.as_str(), e))
                             .collect();
+                        let existing_tombs = page_tombstones.get_value();
                         let mut restored_ids: Vec<String> = Vec::new();
                         for el in &mut prev {
                             let changed = match cur_by_id.get(el.id.as_str()) {
@@ -3793,7 +3844,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 Some(cur) => **cur != *el,
                             };
                             if changed {
-                                el.updated_at = ts;
+                                let prev_tomb = existing_tombs.get(&el.id).copied().unwrap_or(0);
+                                el.updated_at = ts.max(prev_tomb.saturating_add(1));
                                 restored_ids.push(el.id.clone());
                             }
                             match &el.kind {
@@ -3875,11 +3927,19 @@ pub fn WhiteboardView() -> impl IntoView {
                         .flatten();
                     if let Some(mut next) = next {
                         let ts = now_ms();
+                        let next_ids: HashSet<&str> =
+                            next.iter().map(|e| e.id.as_str()).collect();
+                        for cur_el in &page.elements {
+                            if !next_ids.contains(cur_el.id.as_str()) {
+                                record_element_tombstone(&cur_el.id, cur_el.updated_at);
+                            }
+                        }
                         let cur_by_id: HashMap<&str, &WhiteboardElement> = page
                             .elements
                             .iter()
                             .map(|e| (e.id.as_str(), e))
                             .collect();
+                        let existing_tombs = page_tombstones.get_value();
                         let mut restored_ids: Vec<String> = Vec::new();
                         for el in &mut next {
                             let changed = match cur_by_id.get(el.id.as_str()) {
@@ -3887,7 +3947,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 Some(cur) => **cur != *el,
                             };
                             if changed {
-                                el.updated_at = ts;
+                                let prev_tomb = existing_tombs.get(&el.id).copied().unwrap_or(0);
+                                el.updated_at = ts.max(prev_tomb.saturating_add(1));
                                 restored_ids.push(el.id.clone());
                             }
                             match &el.kind {
@@ -3952,6 +4013,145 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    let dispatch_stylus_action: Arc<dyn Fn(StylusButtonAction, bool) + Send + Sync> = {
+        let undo_act = do_undo.clone();
+        let redo_act = do_redo.clone();
+        let redraw_act = schedule_redraw.clone();
+        Arc::new(move |action: StylusButtonAction, is_press: bool| match action {
+            StylusButtonAction::None => {}
+            StylusButtonAction::HoldToErase => {
+                if is_press {
+                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                    if cur != WhiteboardTool::Eraser {
+                        stylus_temp_prev_tool.set_value(Some(cur));
+                        let _ = active_tool.try_set(WhiteboardTool::Eraser);
+                    }
+                } else if let Some(prev) = stylus_temp_prev_tool.get_value() {
+                    stylus_temp_prev_tool.set_value(None);
+                    let _ = active_tool.try_set(prev);
+                }
+            }
+            StylusButtonAction::ToggleEraser => {
+                if !is_press {
+                    return;
+                }
+                let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                if cur == WhiteboardTool::Eraser {
+                    let back = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                    let _ = active_tool.try_set(if back == WhiteboardTool::Eraser {
+                        WhiteboardTool::Pencil
+                    } else {
+                        back
+                    });
+                } else {
+                    let _ = last_tool.try_set(cur);
+                    let _ = active_tool.try_set(WhiteboardTool::Eraser);
+                }
+            }
+            StylusButtonAction::SwitchLastTool => {
+                if !is_press {
+                    return;
+                }
+                let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                let _ = last_tool.try_set(cur);
+                let _ = active_tool.try_set(prev);
+            }
+            StylusButtonAction::Undo => {
+                if is_press {
+                    undo_act();
+                }
+            }
+            StylusButtonAction::Redo => {
+                if is_press {
+                    redo_act();
+                }
+            }
+            StylusButtonAction::LassoSelect => {
+                if is_press {
+                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                    if cur != WhiteboardTool::Lasso {
+                        let _ = last_tool.try_set(cur);
+                    }
+                    let _ = active_tool.try_set(WhiteboardTool::Lasso);
+                }
+            }
+            StylusButtonAction::HandPan => {
+                if is_press {
+                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                    if cur != WhiteboardTool::Hand {
+                        let _ = last_tool.try_set(cur);
+                    }
+                    let _ = active_tool.try_set(WhiteboardTool::Hand);
+                }
+            }
+            StylusButtonAction::LaserPointer => {
+                if is_press {
+                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                    if cur != WhiteboardTool::Laser {
+                        let _ = last_tool.try_set(cur);
+                    }
+                    let _ = active_tool.try_set(WhiteboardTool::Laser);
+                }
+            }
+            StylusButtonAction::NextPage | StylusButtonAction::PrevPage => {
+                if !is_press {
+                    return;
+                }
+                let forward = action == StylusButtonAction::NextPage;
+                let mut switched = false;
+                let _ = notebook.try_update(|nb| {
+                    let active_id = nb.active_page_id.clone();
+                    let active_book = active_id
+                        .as_deref()
+                        .and_then(|id| nb.pages.iter().find(|p| p.id == id))
+                        .and_then(|p| p.notebook_id.clone());
+                    let mut ids: Vec<String> = nb
+                        .pages
+                        .iter()
+                        .filter(|p| active_book.is_none() || p.notebook_id == active_book)
+                        .map(|p| p.id.clone())
+                        .collect();
+                    if ids.len() <= 1 {
+                        ids = nb.pages.iter().map(|p| p.id.clone()).collect();
+                    }
+                    if ids.len() > 1 {
+                        let cur_idx = active_id
+                            .as_deref()
+                            .and_then(|id| ids.iter().position(|x| x == id))
+                            .unwrap_or(0);
+                        let next_idx = if forward {
+                            (cur_idx + 1) % ids.len()
+                        } else if cur_idx == 0 {
+                            ids.len() - 1
+                        } else {
+                            cur_idx - 1
+                        };
+                        nb.active_page_id = Some(ids[next_idx].clone());
+                        switched = true;
+                    }
+                });
+                if switched {
+                    scene_cache_sig.set_value(None);
+                    let _ = selected_ids.try_set(HashSet::new());
+                    redraw_act();
+                }
+            }
+            StylusButtonAction::CyclePenColor => {
+                if is_press {
+                    let _ = default_style.try_update(|st| {
+                        let idx = STROKE_SWATCHES
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
+                            .unwrap_or(0);
+                        st.stroke_color =
+                            STROKE_SWATCHES[(idx + 1) % STROKE_SWATCHES.len()].to_string();
+                    });
+                }
+            }
+        })
+    };
+
     let delete_selected = {
         let push = push_history;
         let persist = persist_notebook.clone();
@@ -3964,7 +4164,13 @@ pub fn WhiteboardView() -> impl IntoView {
             let mut updated_nb = None;
             let _ = notebook.try_update(|nb| {
                 if let Some(page) = nb.active_page_mut() {
-                    page.elements.retain(|el| el.locked || !sel.contains(&el.id));
+                    page.elements.retain(|el| {
+                        let keep = el.locked || !sel.contains(&el.id);
+                        if !keep {
+                            record_element_tombstone(&el.id, el.updated_at);
+                        }
+                        keep
+                    });
                     page.updated_at = now_ms();
                     nb.updated_at = page.updated_at;
                     updated_nb = Some(nb.clone());
@@ -4240,12 +4446,31 @@ pub fn WhiteboardView() -> impl IntoView {
                 );
             }
 
+            let stylus_act_kb = Arc::clone(&dispatch_stylus_action);
             let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
                 move |ev: web_sys::KeyboardEvent| {
-                    if is_input_focused() {
+                    if is_input_focused() || pen_settings_open.try_get_untracked().unwrap_or(false) {
                         return;
                     }
                     let key = ev.key();
+                    if let Some(st) = stylus_settings.try_get_untracked() {
+                        if !st.tablet_pass_through {
+                            if st.primary_key.as_deref() == Some(key.as_str())
+                                && st.primary_action != StylusButtonAction::None
+                            {
+                                ev.prevent_default();
+                                stylus_act_kb(st.primary_action, true);
+                                return;
+                            }
+                            if st.secondary_key.as_deref() == Some(key.as_str())
+                                && st.secondary_action != StylusButtonAction::None
+                            {
+                                ev.prevent_default();
+                                stylus_act_kb(st.secondary_action, true);
+                                return;
+                            }
+                        }
+                    }
                     let lower = key.to_ascii_lowercase();
                     let ctrl = ev.ctrl_key() || ev.meta_key();
                     let shift = ev.shift_key();
@@ -4888,6 +5113,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let push = push_history;
         let commit_txt = commit_text_edit.clone();
         let req_pdf_render = request_pdf_page_render.clone();
+        let stylus_act_down = Arc::clone(&dispatch_stylus_action);
         move |ev: web_sys::PointerEvent| {
             if ev.button() == 2 {
                 *suppress_ctx_rc.borrow_mut() = false;
@@ -4896,6 +5122,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let _ = ctx_toast.try_set(None);
             }
             let _ = show_menu.try_set(false);
+            let _ = pen_submenu_open.try_set(false);
             let _ = show_more_tools.try_set(false);
             let _ = show_zoom_menu.try_set(false);
             let _ = open_color_popover.try_set(None);
@@ -4915,6 +5142,51 @@ pub fn WhiteboardView() -> impl IntoView {
             let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
             let is_stylus = is_stylus_pointer(&ev);
+            let mut stylus_barrel_hold_erase = false;
+            if is_stylus {
+                let p_pct = (ev.pressure().clamp(0.0, 1.0) * 100.0).round() as u8;
+                let tx = ev.tilt_x();
+                let ty = ev.tilt_y();
+                let mask = ev.buttons();
+                let _ = tablet_telemetry.try_update(|t| {
+                    t.detected = true;
+                    t.pressure_pct = p_pct;
+                    t.tilt_x = tx;
+                    t.tilt_y = ty;
+                    t.buttons_mask = mask;
+                });
+                let btn = ev.button();
+                let is_secondary = btn == 5 || (mask & 32) != 0;
+                let is_primary = !is_secondary && (btn == 2 || (mask & 2) != 0);
+                if (is_primary || is_secondary)
+                    && !pen_settings_open.try_get_untracked().unwrap_or(false)
+                {
+                    if let Some(st) = stylus_settings.try_get_untracked() {
+                        if !st.tablet_pass_through {
+                            let mapped = if is_secondary {
+                                if st.primary_key.as_deref() == Some("PointerButton:5") {
+                                    st.primary_action
+                                } else {
+                                    st.secondary_action
+                                }
+                            } else if st.secondary_key.as_deref() == Some("PointerButton:2") {
+                                st.secondary_action
+                            } else {
+                                st.primary_action
+                            };
+                            if mapped != StylusButtonAction::None {
+                                *suppress_ctx_rc.borrow_mut() = true;
+                                stylus_act_down(mapped, true);
+                                if mapped == StylusButtonAction::HoldToErase {
+                                    stylus_barrel_hold_erase = true;
+                                } else {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let eff_ptype: String = if is_stylus {
                 "pen".to_string()
             } else {
@@ -5278,7 +5550,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 || tool == WhiteboardTool::Hand
                 || (pen_active && eff_ptype == "touch")
                 || ev.button() == 1
-                || ev.button() == 2
+                || (ev.button() == 2 && !stylus_barrel_hold_erase)
                 || is_space;
             if is_pan {
                 let pan_info = notebook
@@ -5467,7 +5739,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             match emode {
                                 EraserMode::Stroke => {
                                     if let Some(hid) = stroke_hit_id.take() {
-                                        p.elements.retain(|e| e.id != hid);
+                                        p.elements.retain(|e| {
+                                            if e.id == hid {
+                                                record_element_tombstone(&e.id, e.updated_at);
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
                                         did_erase = true;
                                     }
                                 }
@@ -5481,6 +5760,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                         for (idx, el) in p.elements.drain(..).enumerate() {
                                             if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
                                                 let (_, pieces) = rep_iter.next().unwrap();
+                                                if !pieces.iter().any(|pc| pc.id == el.id) {
+                                                    record_element_tombstone(&el.id, el.updated_at);
+                                                }
                                                 next_els.extend(pieces);
                                             } else {
                                                 next_els.push(el);
@@ -7140,7 +7422,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let Some(p) = nb.active_page_mut() {
                                 match emode {
                                     EraserMode::Stroke => {
-                                        p.elements.retain(|e| !stroke_hit_ids.contains(&e.id));
+                                        p.elements.retain(|e| {
+                                            if stroke_hit_ids.contains(&e.id) {
+                                                record_element_tombstone(&e.id, e.updated_at);
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
                                     }
                                     EraserMode::Point => {
                                         let mut next_els = Vec::with_capacity(
@@ -7151,6 +7440,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                         for (idx, el) in p.elements.drain(..).enumerate() {
                                             if rep_iter.peek().is_some_and(|(ri, _)| *ri == idx) {
                                                 let (_, pieces) = rep_iter.next().unwrap();
+                                                if !pieces.iter().any(|pc| pc.id == el.id) {
+                                                    record_element_tombstone(&el.id, el.updated_at);
+                                                }
                                                 next_els.extend(pieces);
                                             } else {
                                                 next_els.push(el);
@@ -7200,7 +7492,28 @@ pub fn WhiteboardView() -> impl IntoView {
         let stroke_id = eraser_stroke_id.clone();
         let pending = erase_pending.clone();
         let flush = flush_erase.clone();
+        let stylus_act_move = Arc::clone(&dispatch_stylus_action);
         move |ev: web_sys::PointerEvent| {
+            if is_stylus_pointer(&ev) {
+                let mask = ev.buttons();
+                if pen_settings_open.try_get_untracked().unwrap_or(false)
+                    || !tablet_telemetry.try_with_untracked(|t| t.detected).unwrap_or(false)
+                {
+                    let p_pct = (ev.pressure().clamp(0.0, 1.0) * 100.0).round() as u8;
+                    let tx = ev.tilt_x();
+                    let ty = ev.tilt_y();
+                    let _ = tablet_telemetry.try_update(|t| {
+                        t.detected = true;
+                        t.pressure_pct = p_pct;
+                        t.tilt_x = tx;
+                        t.tilt_y = ty;
+                        t.buttons_mask = mask;
+                    });
+                }
+                if stylus_temp_prev_tool.get_value().is_some() && (mask & 34) == 0 {
+                    stylus_act_move(StylusButtonAction::HoldToErase, false);
+                }
+            }
             let erase_pointer = match &*drag.borrow() {
                 DragAction::Erase { pointer_id, .. } => Some(*pointer_id),
                 _ => None,
@@ -7436,7 +7749,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
                                     p.elements.retain(|e| {
-                                        e.id != scribble_id && !scribble_targets.contains(&e.id)
+                                        let keep = e.id != scribble_id
+                                            && !scribble_targets.contains(&e.id);
+                                        if !keep {
+                                            record_element_tombstone(&e.id, e.updated_at);
+                                        }
+                                        keep
                                     });
                                     p.updated_at = ts;
                                     nb.updated_at = ts;
@@ -7874,14 +8192,24 @@ pub fn WhiteboardView() -> impl IntoView {
     let on_pointer_up = {
         let f = finish_pointer.clone();
         let take = take_erase_batch.clone();
+        let stylus_act_up = Arc::clone(&dispatch_stylus_action);
         move |ev: web_sys::PointerEvent| {
             if let Some(batch) = take(ev.pointer_id()) { flush_erase(batch); }
             f(ev, false);
+            if stylus_temp_prev_tool.get_value().is_some() {
+                stylus_act_up(StylusButtonAction::HoldToErase, false);
+            }
         }
     };
-    let on_pointer_cancel = move |ev: web_sys::PointerEvent| {
-        take_erase_batch(ev.pointer_id());
-        finish_pointer(ev, true);
+    let on_pointer_cancel = {
+        let stylus_act_cancel = Arc::clone(&dispatch_stylus_action);
+        move |ev: web_sys::PointerEvent| {
+            take_erase_batch(ev.pointer_id());
+            finish_pointer(ev, true);
+            if stylus_temp_prev_tool.get_value().is_some() {
+                stylus_act_cancel(StylusButtonAction::HoldToErase, false);
+            }
+        }
     };
     let on_lost_pointer_capture = {
         let cancel = on_pointer_cancel.clone();
@@ -10537,6 +10865,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                             *v = !*v;
                                             opening = *v;
                                         });
+                                        if !opening {
+                                            let _ = pen_submenu_open.try_set(false);
+                                        }
                                         if opening {
                                             if let Some(win) = web_sys::window() {
                                                 let cb = Closure::once(move || {
@@ -10627,47 +10958,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                             </button>
                                             <button
                                                 type="button"
-                                                class=move || if two_finger_tap_undo.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    let _ = two_finger_tap_undo.try_update(|v| *v = !*v);
+                                                class=move || if pen_submenu_open.get() { "wb-menu-item wb-submenu-trigger active" } else { "wb-menu-item wb-submenu-trigger" }
+                                                aria-haspopup="menu"
+                                                aria-expanded=move || if pen_submenu_open.get() { "true" } else { "false" }
+                                                on:mouseenter=move |_| {
+                                                    let _ = pen_submenu_open.try_set(true);
+                                                }
+                                                on:click=move |ev: web_sys::MouseEvent| {
+                                                    ev.stop_propagation();
+                                                    let _ = pen_submenu_open.try_update(|v| *v = !*v);
                                                 }
                                             >
-                                                <Icon kind=IconKind::Undo2 size=14 />
-                                                <span>{move || if two_finger_tap_undo.get() { "Two-finger tap to Undo: On" } else { "Two-finger tap to Undo: Off" }}</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if hold_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    let _ = hold_to_shape.try_update(|v| *v = !*v);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Shapes size=14 />
-                                                <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if scribble_to_erase.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    let _ = scribble_to_erase.try_update(|v| *v = !*v);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Eraser size=14 />
-                                                <span>{move || if scribble_to_erase.get() { "Scribble to erase: On" } else { "Scribble to erase: Off" }}</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if stylus_hover_dot.get() { "wb-menu-item active" } else { "wb-menu-item" }
-                                                on:click=move |_| {
-                                                    let next = !stylus_hover_dot.try_get_untracked().unwrap_or(false);
-                                                    let _ = stylus_hover_dot.try_set(next);
-                                                    if !next {
-                                                        hide_dom_cursor(&cursor_dom_ref);
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Pencil size=14 />
-                                                <span>{move || if stylus_hover_dot.get() { "Stylus hover dot: On" } else { "Stylus hover dot: Off" }}</span>
+                                                <Icon kind=IconKind::PenTool size=14 />
+                                                <span>"Pen & Stylus Settings"</span>
+                                                <span class="wb-submenu-chevron"><Icon kind=IconKind::ChevronRight size=13 /></span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
@@ -10855,6 +11159,74 @@ pub fn WhiteboardView() -> impl IntoView {
                                             })}
                                         </div>
                                     }
+                                })}
+
+                                {move || (show_menu.get() && pen_submenu_open.get()).then(|| view! {
+                                    <div
+                                        class="wb-submenu-flyout"
+                                        role="menu"
+                                        aria-label="Pen & Stylus Settings"
+                                        on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                    >
+                                        <div class="wb-menu-section-label">"Pen & Stylus"</div>
+                                        <button
+                                            type="button"
+                                            class=move || if two_finger_tap_undo.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                            on:click=move |_| {
+                                                let _ = two_finger_tap_undo.try_update(|v| *v = !*v);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Undo2 size=14 />
+                                            <span>{move || if two_finger_tap_undo.get() { "Two-finger tap to Undo: On" } else { "Two-finger tap to Undo: Off" }}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class=move || if stylus_hover_dot.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                            on:click=move |_| {
+                                                let next = !stylus_hover_dot.try_get_untracked().unwrap_or(false);
+                                                let _ = stylus_hover_dot.try_set(next);
+                                                if !next {
+                                                    hide_dom_cursor(&cursor_dom_ref);
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Pencil size=14 />
+                                            <span>{move || if stylus_hover_dot.get() { "Stylus hover dot: On" } else { "Stylus hover dot: Off" }}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class=move || if hold_to_shape.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                            on:click=move |_| {
+                                                let _ = hold_to_shape.try_update(|v| *v = !*v);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Shapes size=14 />
+                                            <span>{move || if hold_to_shape.get() { "Hold to create shapes & lines: On" } else { "Hold to create shapes & lines: Off" }}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class=move || if scribble_to_erase.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                            on:click=move |_| {
+                                                let _ = scribble_to_erase.try_update(|v| *v = !*v);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Eraser size=14 />
+                                            <span>{move || if scribble_to_erase.get() { "Scribble to erase: On" } else { "Scribble to erase: Off" }}</span>
+                                        </button>
+                                        <div class="wb-menu-sep" />
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                let _ = show_menu.try_set(false);
+                                                let _ = pen_submenu_open.try_set(false);
+                                                let _ = pen_settings_open.try_set(true);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Settings2 size=14 />
+                                            <span>"Pen Settings…"</span>
+                                        </button>
+                                    </div>
                                 })}
                             </div>
                         </div>
@@ -13514,6 +13886,12 @@ pub fn WhiteboardView() -> impl IntoView {
                     }}
                 </div>
             </div>
+
+            <PenSettingsModal
+                is_open=pen_settings_open
+                settings=stylus_settings
+                telemetry=tablet_telemetry
+            />
 
             <AuthModal
                 is_open=auth_modal_open

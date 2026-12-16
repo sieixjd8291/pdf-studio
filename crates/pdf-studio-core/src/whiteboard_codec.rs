@@ -1,4 +1,4 @@
-use crate::whiteboard::{ElementKind, NotebookWorkspace, WhiteboardPage};
+use crate::whiteboard::{ElementKind, ElementStyle, NotebookWorkspace, WhiteboardElement, WhiteboardPage};
 use base64::Engine;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
@@ -105,7 +105,236 @@ pub fn encode_page_chunk(page: &WhiteboardPage) -> Vec<u8> {
     out
 }
 
+pub fn encode_page_chunk_v3(page: &WhiteboardPage) -> Vec<u8> {
+    let mut envelope = page.clone();
+    let mut styles: Vec<ElementStyle> = Vec::new();
+    let mut freehands: Vec<WhiteboardElement> = Vec::new();
+    envelope.elements.retain(|el| {
+        if matches!(el.kind, ElementKind::Freehand { .. }) {
+            freehands.push(el.clone());
+            false
+        } else {
+            true
+        }
+    });
+
+    let mut ink = Vec::new();
+    put(freehands.len() as u64, &mut ink);
+    let mut last_updated_at: i64 = 0;
+    for el in &freehands {
+        let style_idx = styles
+            .iter()
+            .position(|s| s == &el.style)
+            .unwrap_or_else(|| {
+                let idx = styles.len();
+                styles.push(el.style.clone());
+                idx
+            });
+        let (points, pressures) = match &el.kind {
+            ElementKind::Freehand { points, pressures } => (points, pressures),
+            _ => continue,
+        };
+        let has_pressures = !pressures.is_empty()
+            && !pressures.iter().all(|&v| (v - 0.5).abs() < 1e-4);
+        let has_angle = el.angle.abs() > 1e-6;
+        let has_groups = !el.group_ids.is_empty();
+        let flags: u8 = (u8::from(has_angle))
+            | (u8::from(has_groups) << 1)
+            | (u8::from(el.locked) << 2)
+            | (u8::from(has_pressures) << 3);
+        ink.push(flags);
+
+        let id_bytes = el.id.as_bytes();
+        put(id_bytes.len() as u64, &mut ink);
+        ink.extend_from_slice(id_bytes);
+        put(style_idx as u64, &mut ink);
+
+        let mut zero = 0i64;
+        delta((el.x * 16.0).round() as i64, &mut zero, &mut ink);
+        zero = 0;
+        delta((el.y * 16.0).round() as i64, &mut zero, &mut ink);
+        zero = 0;
+        delta((el.width * 16.0).round() as i64, &mut zero, &mut ink);
+        zero = 0;
+        delta((el.height * 16.0).round() as i64, &mut zero, &mut ink);
+        if has_angle {
+            ink.extend_from_slice(&el.angle.to_le_bytes());
+        }
+        put(u64::from(el.seed), &mut ink);
+        zero = 0;
+        delta(el.z_index, &mut zero, &mut ink);
+        delta(el.updated_at as i64, &mut last_updated_at, &mut ink);
+        if has_groups {
+            put(el.group_ids.len() as u64, &mut ink);
+            for gid in &el.group_ids {
+                let gb = gid.as_bytes();
+                put(gb.len() as u64, &mut ink);
+                ink.extend_from_slice(gb);
+            }
+        }
+
+        put(points.len() as u64, &mut ink);
+        let (mut lx, mut ly) = (0i64, 0i64);
+        for [px, py] in points {
+            delta((px * 16.0).round() as i64, &mut lx, &mut ink);
+            delta((py * 16.0).round() as i64, &mut ly, &mut ink);
+        }
+        if has_pressures {
+            put(pressures.len() as u64, &mut ink);
+            let mut lp = 0i64;
+            for &pv in pressures {
+                delta((pv.clamp(0.0, 1.0) * 1024.0).round() as i64, &mut lp, &mut ink);
+            }
+        }
+    }
+
+    let mut out = b"WBPG\x03".to_vec();
+    let json = serde_json::to_vec(&envelope).expect("serializable page");
+    put(json.len() as u64, &mut out);
+    out.extend(json);
+    let styles_json = serde_json::to_vec(&styles).expect("serializable styles");
+    put(styles_json.len() as u64, &mut out);
+    out.extend(styles_json);
+    out.extend(ink);
+    out
+}
+
+fn decode_page_chunk_v3(mut input: &[u8]) -> Result<WhiteboardPage, String> {
+    let env_len = usize::try_from(get(&mut input)?).map_err(|_| "Invalid length")?;
+    let (json, rest) = input.split_at_checked(env_len).ok_or("Truncated page")?;
+    input = rest;
+    let mut page: WhiteboardPage = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+
+    let styles_len = usize::try_from(get(&mut input)?).map_err(|_| "Invalid styles length")?;
+    let (styles_json, rest) = input.split_at_checked(styles_len).ok_or("Truncated styles")?;
+    let mut ink = rest;
+    let styles: Vec<ElementStyle> =
+        serde_json::from_slice(styles_json).map_err(|e| e.to_string())?;
+
+    let count = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid stroke count")?;
+    if count > ink.len() {
+        return Err("Invalid stroke count".into());
+    }
+    page.elements.reserve(count);
+    let mut last_updated_at: i64 = 0;
+
+    for _ in 0..count {
+        let (&flags, rest) = ink.split_first().ok_or("Truncated stroke flags")?;
+        ink = rest;
+        let has_angle = (flags & 1) != 0;
+        let has_groups = (flags & 2) != 0;
+        let locked = (flags & 4) != 0;
+        let has_pressures = (flags & 8) != 0;
+
+        let id_len = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid id length")?;
+        let (id_bytes, rest) = ink.split_at_checked(id_len).ok_or("Truncated stroke id")?;
+        ink = rest;
+        let id = std::str::from_utf8(id_bytes)
+            .map_err(|_| "Invalid UTF-8 stroke id")?
+            .to_owned();
+
+        let style_idx = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid style index")?;
+        let style = styles
+            .get(style_idx)
+            .ok_or("Style index out of range")?
+            .clone();
+
+        let mut zero = 0i64;
+        let x = next(&mut ink, &mut zero)? as f64 / 16.0;
+        zero = 0;
+        let y = next(&mut ink, &mut zero)? as f64 / 16.0;
+        zero = 0;
+        let width = next(&mut ink, &mut zero)? as f64 / 16.0;
+        zero = 0;
+        let height = next(&mut ink, &mut zero)? as f64 / 16.0;
+        let angle = if has_angle {
+            let (ab, rest) = ink.split_at_checked(8).ok_or("Truncated angle")?;
+            ink = rest;
+            f64::from_le_bytes(ab.try_into().map_err(|_| "Invalid angle")?)
+        } else {
+            0.0
+        };
+        let seed = u32::try_from(get(&mut ink)?).map_err(|_| "Invalid seed")?;
+        zero = 0;
+        let z_index = next(&mut ink, &mut zero)?;
+        let updated_at = u64::try_from(next(&mut ink, &mut last_updated_at)?)
+            .map_err(|_| "Invalid updated_at")?;
+
+        let mut group_ids = Vec::new();
+        if has_groups {
+            let glen = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid group count")?;
+            if glen > ink.len() {
+                return Err("Invalid group count".into());
+            }
+            group_ids.reserve(glen);
+            for _ in 0..glen {
+                let gl = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid group id len")?;
+                let (gb, rest) = ink.split_at_checked(gl).ok_or("Truncated group id")?;
+                ink = rest;
+                group_ids.push(
+                    std::str::from_utf8(gb)
+                        .map_err(|_| "Invalid UTF-8 group id")?
+                        .to_owned(),
+                );
+            }
+        }
+
+        let n = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid points length")?;
+        if n.saturating_mul(2) > ink.len() {
+            return Err("Invalid points length".into());
+        }
+        let mut points = Vec::with_capacity(n);
+        let (mut lx, mut ly) = (0i64, 0i64);
+        for _ in 0..n {
+            let px = next(&mut ink, &mut lx)? as f64 / 16.0;
+            let py = next(&mut ink, &mut ly)? as f64 / 16.0;
+            points.push([px, py]);
+        }
+
+        let mut pressures = Vec::new();
+        if has_pressures {
+            let m = usize::try_from(get(&mut ink)?).map_err(|_| "Invalid pressures length")?;
+            if m > ink.len() {
+                return Err("Invalid pressures length".into());
+            }
+            pressures.reserve(m);
+            let mut lp = 0i64;
+            for _ in 0..m {
+                let v = next(&mut ink, &mut lp)?;
+                if !(0..=1024).contains(&v) {
+                    return Err("Invalid pressure".into());
+                }
+                pressures.push(v as f64 / 1024.0);
+            }
+        }
+
+        page.elements.push(WhiteboardElement {
+            id,
+            x,
+            y,
+            width,
+            height,
+            angle,
+            seed,
+            style,
+            kind: ElementKind::Freehand { points, pressures },
+            group_ids,
+            locked,
+            z_index,
+            updated_at,
+        });
+    }
+
+    if !ink.is_empty() {
+        return Err("Extra page bytes".into());
+    }
+    Ok(page)
+}
+
 pub fn decode_page_chunk(bytes: &[u8]) -> Result<WhiteboardPage, String> {
+    if let Some(rest) = bytes.strip_prefix(b"WBPG\x03") {
+        return decode_page_chunk_v3(rest);
+    }
     let mut input = bytes.strip_prefix(b"WBPG\x02").ok_or("Unsupported page format")?;
     let len = usize::try_from(get(&mut input)?).map_err(|_| "Invalid length")?;
     let (json, mut ink) = input.split_at_checked(len).ok_or("Truncated page")?;
@@ -227,6 +456,40 @@ mod tests {
         assert_eq!(decoded.elements[1], page.elements[1]);
         assert!(decode_page_chunk(b"BAD!").is_err());
         assert!(decode_page_chunk(&encoded[..encoded.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn wbpg_v3_round_trip_deduplicates_styles_and_packs_strokes() {
+        let mut page = WhiteboardPage::new("p3".into(), "Page 3".into(), 3000);
+        let pts = vec![[0.0, 0.0], [12.375, -4.5], [100.0625, 88.875]];
+        let prs = vec![0.15, 0.65, 0.95];
+        for i in 0..10 {
+            page.elements.push(sample_element(
+                &format!("s{i}"),
+                ElementKind::Freehand {
+                    points: pts.clone(),
+                    pressures: if i % 2 == 0 { prs.clone() } else { vec![0.5; 3] },
+                },
+            ));
+        }
+        let encoded_v3 = encode_page_chunk_v3(&page);
+        let encoded_v2 = encode_page_chunk(&page);
+        assert!(encoded_v3.starts_with(b"WBPG\x03"));
+        assert!(encoded_v3.len() < encoded_v2.len());
+        let decoded = decode_page_chunk(&encoded_v3).expect("decode v3");
+        assert_eq!(decoded.elements.len(), 10);
+        match &decoded.elements[0].kind {
+            ElementKind::Freehand { points, pressures } => {
+                assert_eq!(points.len(), pts.len());
+                assert_eq!(pressures.len(), prs.len());
+                for (a, b) in points.iter().zip(&pts) {
+                    assert!((a[0] - b[0]).abs() <= 1.0 / 16.0 + 1e-6);
+                    assert!((a[1] - b[1]).abs() <= 1.0 / 16.0 + 1e-6);
+                }
+            }
+            _ => panic!("expected freehand"),
+        }
+        assert!(decode_page_chunk(&encoded_v3[..encoded_v3.len() - 1]).is_err());
     }
 
     #[test]

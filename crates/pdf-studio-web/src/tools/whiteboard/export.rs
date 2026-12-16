@@ -5,13 +5,18 @@ use super::renderer::{
     compute_page_export_bounds, freehand_to_svg_element, render_elements_for_export,
     render_page_for_export, render_world_region_for_export, resolve_theme_stroke,
 };
+use pdf_studio_core::archive_import::list_zip_raw_entries;
 use pdf_studio_core::whiteboard::{
-    import_notebook_or_excalidraw_json, ArrowRouting, Arrowhead, ElementKind, NotebookFolder,
-    NotebookWorkspace, StrokeStyle, TextAlign, WhiteboardElement, WhiteboardNotebook,
-    WhiteboardPage,
+    import_notebook_or_excalidraw_json, ArrowRouting, Arrowhead, DeletedPageRecord, ElementKind,
+    NotebookFolder, NotebookWorkspace, QuickNote, StrokeStyle, TextAlign, WhiteboardElement,
+    WhiteboardNotebook, WhiteboardPage,
+};
+use pdf_studio_core::whiteboard_codec::{
+    compute_content_hash, decode_page_chunk, encode_page_chunk_v3, extract_inline_assets,
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
-use pdf_studio_export::zip_writer::ZipBuilder;
+use pdf_studio_export::zip_writer::StoredZipWriter;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -697,47 +702,21 @@ pub fn export_notebook_to_pdf_bytes(
     Ok(build_pdf_from_pages(&pdf_pages, &bookmarks))
 }
 
-fn sanitize_zip_segment(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            _ => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.chars().take(80).collect()
-    }
-}
-
-fn unique_zip_stem(used: &mut HashSet<String>, base: &str) -> String {
-    let key = base.to_lowercase();
-    if used.insert(key) {
-        return base.to_string();
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{base}-{n}");
-        if used.insert(candidate.to_lowercase()) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
 fn zip_mime_to_ext(mime: &str) -> &'static str {
     match mime.to_ascii_lowercase().as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
         "image/svg+xml" => "svg",
+        "image/png" => "png",
         "application/pdf" => "pdf",
-        _ => "png",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "application/zip" => "zip",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => "bin",
     }
 }
 
@@ -747,138 +726,187 @@ fn zip_ext_to_mime(ext: &str) -> &'static str {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
+        "png" => "image/png",
         "pdf" => "application/pdf",
-        _ => "image/png",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
     }
 }
 
-/// Package a Whiteboard workspace (or subset) into a compact `.zip` archive organized into
-/// `assets/<asset_id>.<ext>` (deduplicated raw original binaries, zero base64 bloat),
-/// compact root `workspace.json`, and `<Folder>/<Notebook>/<Page>.json`.
-pub fn export_workspace_to_zip_bytes(
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupManifestV2 {
+    schema_version: u8,
+    updated_at: u64,
+    #[serde(default)]
+    active_page_id: Option<String>,
+    #[serde(default)]
+    folders: Vec<NotebookFolder>,
+    #[serde(default)]
+    notebooks: Vec<WhiteboardNotebook>,
+    #[serde(default)]
+    quick_notes: Vec<QuickNote>,
+    #[serde(default)]
+    deleted_pages: Vec<DeletedPageRecord>,
+    #[serde(default)]
+    page_ids: Vec<String>,
+    #[serde(default)]
+    assets: HashMap<String, String>,
+}
+
+async fn yield_to_ui() {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
+        } else {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+/// Package a Whiteboard workspace (or subset) into a compact, zero-duplication `.zip` backup (`WBBackup v2`):
+/// - `manifest.json` (DEFLATE fast): hierarchy, metadata, page list & asset index
+/// - `pages/<page_id>.wbpg` (DEFLATE fast): binary `WBPG\x03` style-dedup delta-varint strokes
+/// - `assets/<sha256>.<ext>` (STORE method 0): 100% untouched original PNG/JPEG/WebP/PDF/file binaries
+pub async fn export_workspace_to_zip_bytes(
     workspace: &NotebookWorkspace,
     _is_dark: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut zip = ZipBuilder::new();
     let mut export_ws = workspace.clone();
-    let mut written_assets: HashSet<String> = HashSet::new();
+    let mut zip = StoredZipWriter::with_capacity(64 * 1024, export_ws.pages.len() + 16);
+    let mut written_assets: HashMap<String, String> = HashMap::new();
+    let mut id_remap: HashMap<String, String> = HashMap::new();
 
-    // Extract & deduplicate original image binaries once into `assets/<id>.<ext>`,
-    // stripping duplicated inline base64 data URLs from JSON while preserving 100% original quality.
-    for page in &mut export_ws.pages {
-        for el in &mut page.elements {
-            if let ElementKind::Image {
-                data_url,
-                asset_id,
-                ..
-            } = &mut el.kind
-            {
-                let eff_url = if !data_url.is_empty() {
-                    Some(data_url.clone())
-                } else {
-                    asset_id
-                        .as_deref()
-                        .and_then(crate::storage::get_wb_asset_data_url_sync)
-                };
-                if let Some(url) = eff_url {
-                    if let Some((mime, raw_bytes)) = crate::storage::decode_base64_data_url(&url) {
-                        let aid = match asset_id.as_deref().filter(|s| !s.is_empty()) {
-                            Some(existing) => existing.to_string(),
-                            None => {
-                                let computed =
-                                    crate::storage::compute_wb_asset_id("img", &raw_bytes);
-                                *asset_id = Some(computed.clone());
-                                computed
-                            }
-                        };
-                        if written_assets.insert(aid.clone()) {
-                            let ext = zip_mime_to_ext(&mime);
-                            zip.add_file(format!("assets/{aid}.{ext}"), raw_bytes);
-                        }
-                        data_url.clear();
+    for (idx, page) in export_ws.pages.iter_mut().enumerate() {
+        // 1. Extract any remaining inline `data:` URLs (Image / PdfDocument cover & pages) by SHA-256.
+        for (hash, raw_bytes, mime) in extract_inline_assets(page) {
+            if !written_assets.contains_key(&hash) {
+                let ext = zip_mime_to_ext(&mime).to_string();
+                zip.add_file(&format!("assets/{hash}.{ext}"), &raw_bytes);
+                written_assets.insert(hash, ext);
+            }
+        }
+
+        // 2. Collect all asset IDs referenced by Image, PdfDocument, and FileCard on this page.
+        let mut referenced_ids: Vec<String> = Vec::new();
+        for el in &page.elements {
+            match &el.kind {
+                ElementKind::Image { asset_id, .. } | ElementKind::FileCard { asset_id, .. } => {
+                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        referenced_ids.push(aid.to_string());
                     }
+                }
+                ElementKind::PdfDocument {
+                    asset_id,
+                    cover_asset_id,
+                    pages,
+                    ..
+                } => {
+                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        referenced_ids.push(aid.to_string());
+                    }
+                    if let Some(cid) = cover_asset_id.as_deref().filter(|s| !s.is_empty()) {
+                        referenced_ids.push(cid.to_string());
+                    }
+                    for url in pages {
+                        if let Some(pid) = url.strip_prefix("wb:").filter(|s| !s.is_empty()) {
+                            referenced_ids.push(pid.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Fetch raw binary bytes directly from RAM/IndexedDB (zero base64 round-trip)
+        //    and globally deduplicate by SHA-256 content hash.
+        for aid in referenced_ids {
+            if written_assets.contains_key(&aid) || id_remap.contains_key(&aid) {
+                continue;
+            }
+            if let Some((mime, raw_bytes)) = crate::storage::get_wb_asset_bytes(&aid).await {
+                if raw_bytes.is_empty() {
+                    continue;
+                }
+                let hash = compute_content_hash(&raw_bytes);
+                if !written_assets.contains_key(&hash) {
+                    let ext = zip_mime_to_ext(&mime).to_string();
+                    zip.add_file(&format!("assets/{hash}.{ext}"), &raw_bytes);
+                    written_assets.insert(hash.clone(), ext);
+                }
+                if hash != aid {
+                    id_remap.insert(aid, hash);
                 }
             }
         }
-    }
 
-    let manifest_bytes = serde_json::to_vec(&export_ws)
-        .map_err(|e| format!("Failed to serialize workspace: {e}"))?;
-    zip.add_file_deflated("workspace.json", manifest_bytes);
-
-    let folder_map: HashMap<&str, (i64, String)> = export_ws
-        .folders
-        .iter()
-        .map(|f| {
-            (
-                f.id.as_str(),
-                (f.order, sanitize_zip_segment(&f.name, "Folder")),
-            )
-        })
-        .collect();
-    let book_map: HashMap<&str, (Option<&str>, i64, String)> = export_ws
-        .notebooks
-        .iter()
-        .map(|b| {
-            (
-                b.id.as_str(),
-                (
-                    b.folder_id.as_deref(),
-                    b.order,
-                    sanitize_zip_segment(&b.name, "Notebook"),
-                ),
-            )
-        })
-        .collect();
-
-    let mut pages: Vec<&WhiteboardPage> = export_ws.pages.iter().collect();
-    pages.sort_by(|a, b| {
-        let key = |p: &WhiteboardPage| {
-            let book = p.notebook_id.as_deref().and_then(|id| book_map.get(id));
-            let folder = book
-                .and_then(|(fid, _, _)| *fid)
-                .or(p.folder_id.as_deref())
-                .and_then(|id| folder_map.get(id));
-            let group = if folder.is_some() { 0u8 } else { 1u8 };
-            (
-                group,
-                folder.map(|(o, _)| *o).unwrap_or(i64::MAX),
-                folder.map(|(_, n)| n.clone()).unwrap_or_default(),
-                book.map(|(_, o, _)| *o).unwrap_or(i64::MAX),
-                book.map(|(_, _, n)| n.clone()).unwrap_or_default(),
-                p.order,
-                p.name.clone(),
-            )
-        };
-        key(a).cmp(&key(b))
-    });
-
-    let mut used_stems: HashSet<String> = HashSet::new();
-    for page in pages {
-        let page_name = sanitize_zip_segment(&page.name, "Page");
-        let dir = if let Some((fid, _, book_name)) =
-            page.notebook_id.as_deref().and_then(|id| book_map.get(id))
-        {
-            if let Some((_, folder_name)) = fid.and_then(|id| folder_map.get(id)) {
-                format!("{folder_name}/{book_name}")
-            } else {
-                book_name.clone()
+        // 4. Rewrite remapped legacy asset IDs to their deduplicated SHA-256 hash.
+        if !id_remap.is_empty() {
+            let remap_opt = |slot: &mut Option<String>| {
+                if let Some(new_id) = slot.as_deref().and_then(|id| id_remap.get(id)) {
+                    *slot = Some(new_id.clone());
+                }
+            };
+            for el in &mut page.elements {
+                match &mut el.kind {
+                    ElementKind::Image { asset_id, .. }
+                    | ElementKind::FileCard { asset_id, .. } => remap_opt(asset_id),
+                    ElementKind::PdfDocument {
+                        asset_id,
+                        cover_asset_id,
+                        pages,
+                        ..
+                    } => {
+                        remap_opt(asset_id);
+                        remap_opt(cover_asset_id);
+                        for url in pages {
+                            if let Some(new_id) =
+                                url.strip_prefix("wb:").and_then(|id| id_remap.get(id))
+                            {
+                                *url = format!("wb:{new_id}");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-        } else {
-            "Unfiled".to_string()
-        };
+        }
 
-        let stem = unique_zip_stem(&mut used_stems, &format!("{dir}/{page_name}"));
-        if let Ok(json_bytes) = serde_json::to_vec(page) {
-            zip.add_file_deflated(format!("{stem}.json"), json_bytes);
+        // 5. Encode page ONCE as binary WBPG v3 and write with fast DEFLATE.
+        let encoded_page = encode_page_chunk_v3(page);
+        zip.add_file_deflated_fast(&format!("pages/{}.wbpg", page.id), &encoded_page);
+
+        if idx % 4 == 3 {
+            yield_to_ui().await;
         }
     }
 
-    Ok(zip.into_bytes())
+    let manifest = BackupManifestV2 {
+        schema_version: 2,
+        updated_at: export_ws.updated_at,
+        active_page_id: export_ws.active_page_id.clone(),
+        folders: export_ws.folders,
+        notebooks: export_ws.notebooks,
+        quick_notes: export_ws.quick_notes,
+        deleted_pages: export_ws.deleted_pages,
+        page_ids: export_ws.pages.iter().map(|p| p.id.clone()).collect(),
+        assets: written_assets,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| format!("Failed to serialize backup manifest: {e}"))?;
+    zip.add_file_deflated_fast("manifest.json", &manifest_bytes);
+
+    Ok(zip.finish())
 }
 
-/// Export a single folder (its notebooks and pages) as a `.zip` archive preserving `<Folder>/<Notebook>/<Page>`.
-pub fn export_folder_to_zip_bytes(
+/// Export a single folder (its notebooks and pages) as a compact `.zip` backup.
+pub async fn export_folder_to_zip_bytes(
     workspace: &NotebookWorkspace,
     folder_id: &str,
     is_dark: bool,
@@ -910,11 +938,11 @@ pub fn export_folder_to_zip_bytes(
     sub.notebooks = notebooks;
     sub.active_page_id = pages.first().map(|p| p.id.clone());
     sub.pages = pages;
-    export_workspace_to_zip_bytes(&sub, is_dark)
+    export_workspace_to_zip_bytes(&sub, is_dark).await
 }
 
-/// Export a single notebook (and its pages) as a `.zip` archive preserving `<Folder>/<Notebook>/<Page>`.
-pub fn export_notebook_to_zip_bytes(
+/// Export a single notebook (and its pages) as a compact `.zip` backup.
+pub async fn export_notebook_to_zip_bytes(
     workspace: &NotebookWorkspace,
     notebook_id: &str,
     is_dark: bool,
@@ -939,7 +967,7 @@ pub fn export_notebook_to_zip_bytes(
     sub.notebooks = vec![book];
     sub.active_page_id = pages.first().map(|p| p.id.clone());
     sub.pages = pages;
-    export_workspace_to_zip_bytes(&sub, is_dark)
+    export_workspace_to_zip_bytes(&sub, is_dark).await
 }
 
 /// Export a single notebook (and its pages) as a portable JSON backup.
@@ -995,118 +1023,100 @@ pub fn import_whiteboard_json(
     Err("Unrecognized whiteboard or Excalidraw JSON file".to_string())
 }
 
-fn read_le_u16(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice = bytes.get(off..off + 2)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice = bytes.get(off..off + 4)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-/// Pure-Rust PKZIP (`STORE` method 0) entry reader matching `pdf_studio_export::zip_writer`.
-fn read_stored_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    if bytes.len() < 22 {
-        return Err("Invalid ZIP archive (file too small)".to_string());
-    }
-    let min_eocd = bytes.len().saturating_sub(22 + 65535);
-    let mut eocd_pos = None;
-    let mut i = bytes.len() - 22;
-    loop {
-        if bytes.get(i..i + 4) == Some(b"PK\x05\x06") {
-            eocd_pos = Some(i);
-            break;
-        }
-        if i == min_eocd {
-            break;
-        }
-        i -= 1;
-    }
-    let eocd = eocd_pos.ok_or_else(|| "Invalid ZIP archive (missing EOCD)".to_string())?;
-    let total_entries = read_le_u16(bytes, eocd + 10).unwrap_or(0) as usize;
-    let cd_size = read_le_u32(bytes, eocd + 12).unwrap_or(0) as usize;
-    let cd_offset = read_le_u32(bytes, eocd + 16).unwrap_or(0) as usize;
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
-
-    let mut out = Vec::with_capacity(total_entries);
-    let mut cursor = cd_offset;
-    for _ in 0..total_entries {
-        if cursor + 46 > cd_end || bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
-            return Err("Corrupt ZIP central directory entry".to_string());
-        }
-        let method = read_le_u16(bytes, cursor + 10).unwrap_or(0);
-        let comp_size = read_le_u32(bytes, cursor + 20).unwrap_or(0) as usize;
-        let name_len = read_le_u16(bytes, cursor + 28).unwrap_or(0) as usize;
-        let extra_len = read_le_u16(bytes, cursor + 30).unwrap_or(0) as usize;
-        let comment_len = read_le_u16(bytes, cursor + 32).unwrap_or(0) as usize;
-        let local_off = read_le_u32(bytes, cursor + 42).unwrap_or(0) as usize;
-
-        let name_start = cursor + 46;
-        let name_end = name_start + name_len;
-        let name_bytes = bytes
-            .get(name_start..name_end)
-            .ok_or_else(|| "Truncated ZIP filename".to_string())?;
-        let name = String::from_utf8_lossy(name_bytes)
-            .trim_start_matches('/')
-            .replace('\\', "/");
-        cursor = name_end + extra_len + comment_len;
-
-        if name.is_empty() || name.ends_with('/') {
-            continue;
-        }
-        if method != 0 && method != 8 {
-            return Err(format!(
-                "ZIP entry '{name}' uses compression method {method}; only STORE (0) and DEFLATE (8) ZIP exports are supported"
-            ));
-        }
-        if bytes.get(local_off..local_off + 4) != Some(b"PK\x03\x04") {
-            return Err("Corrupt ZIP local file header".to_string());
-        }
-        let local_name_len = read_le_u16(bytes, local_off + 26).unwrap_or(0) as usize;
-        let local_extra_len = read_le_u16(bytes, local_off + 28).unwrap_or(0) as usize;
-        let data_start = local_off + 30 + local_name_len + local_extra_len;
-        let data_end = data_start
-            .checked_add(comp_size)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| "Truncated ZIP entry payload".to_string())?;
-        let raw_payload = &bytes[data_start..data_end];
-        let entry_bytes = if method == 8 {
-            pdf_studio_export::zip_writer::inflate_raw_deflate(raw_payload)?
-        } else {
-            raw_payload.to_vec()
-        };
-        out.push((name, entry_bytes));
-    }
-    Ok(out)
-}
-
-/// Import a Whiteboard workspace or `<Folder>/<Notebook>/<Page>.{json,excalidraw}` tree from `.zip` bytes.
-pub fn import_workspace_from_zip_bytes(
-    bytes: &[u8],
-    now: u64,
-    tombstones: &HashMap<String, u64>,
-) -> Result<NotebookWorkspace, String> {
-    let entries = read_stored_zip_entries(bytes)?;
-    // Rehydrate deduplicated raw binary assets (`assets/<asset_id>.<ext>`) into the local asset cache
-    // so imported pages render immediately at 100% original lossless quality.
-    for (path, data) in &entries {
-        if let Some(rest) = path.strip_prefix("assets/") {
+async fn rehydrate_zip_assets(
+    entries: &[pdf_studio_core::archive_import::RawZipEntry<'_>],
+) {
+    let mut count = 0usize;
+    for entry in entries {
+        if let Some(rest) = entry.name.strip_prefix("assets/") {
             if let Some((aid, ext)) = rest.rsplit_once('.') {
-                if !aid.is_empty() && !data.is_empty() {
-                    crate::storage::cache_wb_asset_bytes(aid, zip_ext_to_mime(ext), data.clone());
+                if !aid.is_empty() {
+                    if let Some(data) = entry.read() {
+                        if !data.is_empty() {
+                            let mime = zip_ext_to_mime(ext);
+                            let _ = crate::storage::chunks::idb_save_asset(aid, mime, &data).await;
+                            crate::storage::cache_wb_asset_bytes(aid, mime, data);
+                            count += 1;
+                            if count % 8 == 0 {
+                                yield_to_ui().await;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    if let Some((_, manifest)) = entries
+}
+
+/// Import a Whiteboard workspace from a `.zip` backup:
+/// - Fast path (v2): reads `manifest.json` + `pages/<id>.wbpg` + `assets/<sha256>.<ext>` lazily
+/// - Legacy v1 fallback: reads only `workspace.json` + `assets/*` (skips duplicate page JSONs)
+/// - Generic fallback: scans `.json` / `.excalidraw` entries lazily
+pub async fn import_workspace_from_zip_bytes(
+    bytes: &[u8],
+    now: u64,
+    tombstones: &HashMap<String, u64>,
+) -> Result<NotebookWorkspace, String> {
+    let entries = list_zip_raw_entries(bytes)?;
+    rehydrate_zip_assets(&entries).await;
+
+    // Fast path: WBBackup v2 (`manifest.json` + `pages/<id>.wbpg`)
+    if let Some(manifest_entry) = entries
         .iter()
-        .find(|(path, _)| path.eq_ignore_ascii_case("workspace.json"))
+        .find(|e| e.name.eq_ignore_ascii_case("manifest.json"))
     {
-        let raw = std::str::from_utf8(manifest)
+        let manifest_bytes = manifest_entry
+            .read()
+            .ok_or_else(|| "Failed to decompress manifest.json".to_string())?;
+        if let Ok(manifest) = serde_json::from_slice::<BackupManifestV2>(&manifest_bytes) {
+            if manifest.schema_version == 2 {
+                let mut page_entries: HashMap<&str, &pdf_studio_core::archive_import::RawZipEntry<'_>> =
+                    HashMap::new();
+                for entry in &entries {
+                    if let Some(rest) = entry.name.strip_prefix("pages/") {
+                        if let Some(pid) = rest.strip_suffix(".wbpg") {
+                            page_entries.insert(pid, entry);
+                        }
+                    }
+                }
+                let mut pages = Vec::with_capacity(manifest.page_ids.len());
+                for (idx, pid) in manifest.page_ids.iter().enumerate() {
+                    if let Some(pe) = page_entries.get(pid.as_str()) {
+                        let raw_chunk = pe
+                            .read()
+                            .ok_or_else(|| format!("Failed to decompress page '{pid}'"))?;
+                        let page = decode_page_chunk(&raw_chunk)?;
+                        pages.push(page);
+                        if idx % 4 == 3 {
+                            yield_to_ui().await;
+                        }
+                    }
+                }
+                let mut ws = NotebookWorkspace::fresh(manifest.updated_at.max(now));
+                ws.active_page_id = manifest.active_page_id;
+                ws.folders = manifest.folders;
+                ws.notebooks = manifest.notebooks;
+                ws.quick_notes = manifest.quick_notes;
+                ws.deleted_pages = manifest.deleted_pages;
+                ws.pages = pages;
+                if ws.pages.is_empty() {
+                    return Err("No whiteboard pages found inside v2 ZIP backup".to_string());
+                }
+                ws.normalize_hierarchy(tombstones);
+                return Ok(ws);
+            }
+        }
+    }
+
+    // Legacy v1 fallback: inflate ONLY `workspace.json` (skipping redundant `<Folder>/<Notebook>/<Page>.json`)
+    if let Some(ws_entry) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("workspace.json"))
+    {
+        let manifest = ws_entry
+            .read()
+            .ok_or_else(|| "Failed to decompress workspace.json".to_string())?;
+        let raw = std::str::from_utf8(&manifest)
             .map_err(|_| "workspace.json is not valid UTF-8".to_string())?;
         return import_whiteboard_json(raw, now, tombstones);
     }
@@ -1116,11 +1126,15 @@ pub fn import_workspace_from_zip_bytes(
     let mut book_by_key: HashMap<(Option<String>, String), String> = HashMap::new();
     let mut seq = 0u64;
 
-    for (path, data) in entries {
+    for entry in &entries {
+        let path = &entry.name;
         let lower = path.to_lowercase();
         if !lower.ends_with(".json") && !lower.ends_with(".excalidraw") {
             continue;
         }
+        let Some(data) = entry.read() else {
+            continue;
+        };
         let Ok(raw) = std::str::from_utf8(&data) else {
             continue;
         };

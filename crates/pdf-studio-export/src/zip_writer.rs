@@ -169,15 +169,31 @@ impl StoredZipWriter {
         }
     }
 
+    pub fn add_file_deflated_fast(&mut self, path: &str, data: &[u8]) {
+        if path.starts_with('/') || path.contains('\\') {
+            self.write_entry_deflated_level(
+                &path.trim_start_matches('/').replace('\\', "/"),
+                data,
+                Compression::fast(),
+            );
+        } else {
+            self.write_entry_deflated_level(path, data, Compression::fast());
+        }
+    }
+
     fn write_entry(&mut self, name: &str, data: &[u8]) {
         self.write_entry_with_method(name, 0, data, data.len() as u32, crc32_ieee(data));
     }
 
     fn write_entry_deflated(&mut self, name: &str, data: &[u8]) {
+        self.write_entry_deflated_level(name, data, Compression::default());
+    }
+
+    fn write_entry_deflated_level(&mut self, name: &str, data: &[u8], level: Compression) {
         let crc = crc32_ieee(data);
         let uncomp_size = data.len() as u32;
         if data.len() >= 64 {
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            let mut encoder = DeflateEncoder::new(Vec::new(), level);
             if encoder.write_all(data).is_ok() {
                 if let Ok(compressed) = encoder.finish() {
                     if compressed.len() < data.len() {

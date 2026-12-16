@@ -926,8 +926,8 @@ pub fn NotebookSidebar(
                     match JsFuture::from(file.array_buffer()).await {
                         Ok(buf) => {
                             let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                            page_tombstones
-                                .with_value(|t| import_workspace_from_zip_bytes(&bytes, ts, t))
+                            let tombs = page_tombstones.get_value();
+                            import_workspace_from_zip_bytes(&bytes, ts, &tombs).await
                         }
                         Err(_) => Err("Failed to read ZIP file".to_string()),
                     }
@@ -1054,8 +1054,10 @@ pub fn NotebookSidebar(
                                     on:click=move |_| {
                                         io_menu_open.set(false);
                                         let dark = is_dark_theme();
-                                        notebook.with_untracked(|nb| {
-                                            match export_workspace_to_zip_bytes(nb, dark) {
+                                        let nb_clone = notebook.get_untracked();
+                                        show_status("Packing workspace ZIP…".to_string());
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            match export_workspace_to_zip_bytes(&nb_clone, dark).await {
                                                 Ok(bytes) => {
                                                     trigger_download_bytes(
                                                         &bytes,
@@ -1530,28 +1532,46 @@ pub fn NotebookSidebar(
                                                     on:click=move |_| {
                                                         let dark = is_dark_theme();
                                                         let stem = safe_filename(&export_name, "export");
-                                                        notebook.with_untracked(|nb| match kind {
+                                                        match kind {
                                                             Kind::Folder => {
-                                                                if let Ok(bytes) = export_folder_to_zip_bytes(nb, &export_id, dark) {
-                                                                    trigger_download_bytes(&bytes, "application/zip", &format!("{stem}.zip"));
-                                                                    show_status(format!("Exported {stem}.zip"));
-                                                                }
+                                                                let nb_clone = notebook.get_untracked();
+                                                                let id = export_id.clone();
+                                                                show_status(format!("Packing {stem}.zip…"));
+                                                                wasm_bindgen_futures::spawn_local(async move {
+                                                                    match export_folder_to_zip_bytes(&nb_clone, &id, dark).await {
+                                                                        Ok(bytes) => {
+                                                                            trigger_download_bytes(&bytes, "application/zip", &format!("{stem}.zip"));
+                                                                            show_status(format!("Exported {stem}.zip"));
+                                                                        }
+                                                                        Err(e) => show_status(format!("Export error: {e}")),
+                                                                    }
+                                                                });
                                                             }
                                                             Kind::Book => {
-                                                                if let Ok(bytes) = export_notebook_to_zip_bytes(nb, &export_id, dark) {
-                                                                    trigger_download_bytes(&bytes, "application/zip", &format!("{stem}.zip"));
-                                                                    show_status(format!("Exported {stem}.zip"));
-                                                                }
+                                                                let nb_clone = notebook.get_untracked();
+                                                                let id = export_id.clone();
+                                                                show_status(format!("Packing {stem}.zip…"));
+                                                                wasm_bindgen_futures::spawn_local(async move {
+                                                                    match export_notebook_to_zip_bytes(&nb_clone, &id, dark).await {
+                                                                        Ok(bytes) => {
+                                                                            trigger_download_bytes(&bytes, "application/zip", &format!("{stem}.zip"));
+                                                                            show_status(format!("Exported {stem}.zip"));
+                                                                        }
+                                                                        Err(e) => show_status(format!("Export error: {e}")),
+                                                                    }
+                                                                });
                                                             }
                                                             Kind::Page => {
-                                                                if let Some(p) = nb.pages.iter().find(|p| p.id == export_id) {
-                                                                    let hydrated = hydrate_page_for_excalidraw(p);
-                                                                    let json = export_page_to_excalidraw_json(&hydrated);
-                                                                    trigger_download_bytes(json.as_bytes(), "application/json", &format!("{stem}.excalidraw"));
-                                                                    show_status(format!("Exported {stem}.excalidraw"));
-                                                                }
+                                                                notebook.with_untracked(|nb| {
+                                                                    if let Some(p) = nb.pages.iter().find(|p| p.id == export_id) {
+                                                                        let hydrated = hydrate_page_for_excalidraw(p);
+                                                                        let json = export_page_to_excalidraw_json(&hydrated);
+                                                                        trigger_download_bytes(json.as_bytes(), "application/json", &format!("{stem}.excalidraw"));
+                                                                        show_status(format!("Exported {stem}.excalidraw"));
+                                                                    }
+                                                                });
                                                             }
-                                                        });
+                                                        }
                                                     }
                                                 >
                                                     <Icon kind=if kind == Kind::Page { IconKind::FileJson } else { IconKind::Download } size=11 />

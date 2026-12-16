@@ -6225,6 +6225,298 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-weight: 600;
   color: var(--secondary);
 }
+.wb-submenu-trigger {
+  justify-content: flex-start;
+}
+.wb-submenu-trigger .wb-submenu-chevron {
+  margin-left: auto;
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+}
+.wb-submenu-flyout {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: calc(100% + 8px);
+  width: 246px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 75;
+  font-size: 12px;
+}
+@media (max-width: 720px) {
+  .wb-submenu-flyout {
+    right: 0;
+    top: calc(100% + 6px);
+    width: 244px;
+    z-index: 78;
+  }
+}
+.wb-pen-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 220;
+}
+.wb-pen-modal {
+  width: min(520px, 100%);
+  max-height: min(86vh, 680px);
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+}
+.wb-pen-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.wb-pen-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.wb-pen-modal-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.wb-pen-modal-close:hover {
+  background: var(--muted);
+  color: var(--ink);
+}
+.wb-pen-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 10px 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.wb-pen-tab {
+  padding: 7px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-pen-tab.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent, #2563eb);
+}
+.wb-pen-body {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wb-pen-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-pen-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.wb-pen-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-pen-preset-btn {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.wb-pen-preset-btn:hover {
+  background: var(--muted);
+}
+.wb-pen-preset-btn.active {
+  border-color: var(--accent, #2563eb);
+  background: var(--muted);
+  font-weight: 600;
+}
+.wb-pen-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+}
+.wb-pen-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.wb-pen-row-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.wb-pen-capture-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wb-pen-capture-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--muted);
+  color: var(--ink);
+  font-size: 11px;
+  cursor: pointer;
+}
+.wb-pen-capture-pill.listening {
+  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
+  font-weight: 600;
+}
+.wb-pen-clear-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.wb-pen-clear-btn:hover {
+  color: var(--danger);
+}
+.wb-pen-select {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  min-width: 148px;
+}
+.wb-pen-status-card {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-pen-status-card.detected {
+  border-color: var(--accent, #2563eb);
+}
+.wb-pen-status-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.wb-pen-status-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--secondary);
+  line-height: 1.4;
+}
+.wb-pen-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.wb-pen-telemetry-item {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wb-pen-telemetry-label {
+  font-size: 10.5px;
+  color: var(--secondary);
+}
+.wb-pen-telemetry-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.wb-pen-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+.wb-pen-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wb-pen-shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.wb-pen-shortcut-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.wb-pen-kbd {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--muted);
+  border: 1px solid var(--line);
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
 .wb-ctx-menu {
   position: absolute;
   width: 244px;
