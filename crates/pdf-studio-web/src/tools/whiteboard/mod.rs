@@ -4102,17 +4102,17 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                 let is_pen_tool =
-                    |t: WhiteboardTool| matches!(t, WhiteboardTool::Pencil | WhiteboardTool::Custom(_));
+                    |t: &WhiteboardTool| matches!(t, WhiteboardTool::Pencil | WhiteboardTool::Custom(_));
                 if cur == WhiteboardTool::Eraser {
                     // Strictly Eraser ⇄ Pen: return to the remembered pen-family tool.
                     let back = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
-                    let _ = active_tool.try_set(if is_pen_tool(back) {
+                    let _ = active_tool.try_set(if is_pen_tool(&back) {
                         back
                     } else {
                         WhiteboardTool::Pencil
                     });
                 } else {
-                    let _ = last_tool.try_set(if is_pen_tool(cur) {
+                    let _ = last_tool.try_set(if is_pen_tool(&cur) {
                         cur
                     } else {
                         WhiteboardTool::Pencil
@@ -6754,12 +6754,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                 // nearest Line/Arrow endpoint — until the pointer lifts.
                                 if let Some(&(lsx, lsy, ..)) = samples.last() {
                                     let (wx, wy) = screen_to_world(&cam, lsx, lsy);
-                                    let orig = hold_adjust_orig.borrow().clone();
-                                    let anchor_snapshot = *hold_adjust_anchor.borrow();
+                                    let orig = hold_adjust_orig_inner.borrow().clone();
+                                    let anchor_snapshot = *hold_adjust_anchor_inner.borrow();
                                     if let Some(orig) = orig {
                                         match anchor_snapshot {
                                             None => {
-                                                *hold_adjust_anchor.borrow_mut() = Some((wx, wy));
+                                                *hold_adjust_anchor_inner.borrow_mut() = Some((wx, wy));
                                             }
                                             Some((ax, ay)) => {
                                                 let dx = wx - ax;
