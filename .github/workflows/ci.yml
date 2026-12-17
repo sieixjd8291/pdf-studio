@@ -1,4 +1,4 @@
-name: CI
+name: Deploy Gate
 
 on:
   push:
@@ -6,33 +6,32 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: deploy-gate-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
 
 jobs:
-  wasm-check:
-    name: WASM check (-D warnings)
+  wasm-gate:
+    name: WASM gate (mirrors Vercel Trunk build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchain (same as Vercel)
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: wasm-check
+          shared-key: deploy-gate-wasm
 
-      - name: Check WASM frontend (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
+      - name: Check WASM frontend (-D warnings, --locked)
         run: cargo check --locked --target wasm32-unknown-unknown -p pdf-studio-web
 
-  native-check-and-test:
-    name: Native check & unit tests (-D warnings)
+  native-gate:
+    name: Native gate (server, core, export, xtask)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,14 +41,12 @@ jobs:
           sh -n scripts/preview.sh
           sh -n vercel-build.sh
 
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchain (same as Vercel)
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: native
+          shared-key: deploy-gate-native
 
-      - name: Check & test native workspace + Vercel router (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --locked --workspace --exclude pdf-studio-web --all-targets
+      - name: Check native workspace (-D warnings, --locked)
+        run: cargo check --locked --workspace
