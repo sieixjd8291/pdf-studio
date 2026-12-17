@@ -1222,15 +1222,12 @@ impl Default for NotebookSyncSnapshot {
 /// Shared reactive signal tracking real-time Whiteboard/Notebook cloud sync state
 /// so `UserProfile` reflects live syncing / synced / error / offline status from any screen.
 pub fn use_notebook_sync_status() -> RwSignal<NotebookSyncSnapshot> {
-    NOTEBOOK_SYNC_SIG.with(|slot| {
-        if let Some(sig) = *slot.borrow() {
-            sig
-        } else {
-            let sig = RwSignal::new(NotebookSyncSnapshot::default());
-            *slot.borrow_mut() = Some(sig);
-            sig
-        }
-    })
+    if let Some(sig) = NOTEBOOK_SYNC_SIG.with(|slot| *slot.borrow()) {
+        return sig;
+    }
+    let sig = RwSignal::new(NotebookSyncSnapshot::default());
+    NOTEBOOK_SYNC_SIG.with(|slot| *slot.borrow_mut() = Some(sig));
+    sig
 }
 
 pub fn set_notebook_sync_status(state: NotebookSyncState, detail: Option<String>) {
