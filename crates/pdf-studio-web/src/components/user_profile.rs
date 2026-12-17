@@ -2,15 +2,45 @@
 
 use crate::components::modal::ConfirmDialog;
 use crate::icons::{Icon, IconKind};
-use crate::supabase::use_auth;
+use crate::supabase::{
+    format_sync_ago, use_auth, use_notebook_sync_status, NotebookSyncState,
+};
 use leptos::prelude::*;
 use pdf_studio_core::email_validation::validate_official_email;
+use wasm_bindgen::{closure::Closure, JsCast};
 
 #[component]
 pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl IntoView {
     let auth = use_auth();
+    let sync_status = use_notebook_sync_status();
+    let now_tick = RwSignal::new(0u64);
     let show_delete_confirm = RwSignal::new(false);
     let is_deleting = RwSignal::new(false);
+
+    // Refresh the relative "Synced X ago" timestamp every 5s while the modal is open.
+    Effect::new(move |_| {
+        if !is_open.get() {
+            return;
+        }
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let tick = Closure::<dyn FnMut()>::new(move || {
+            let ms = js_sys::Date::now().max(0.0) as u64;
+            let _ = now_tick.try_set(ms);
+        });
+        if let Ok(id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.as_ref().unchecked_ref(),
+            5_000,
+        ) {
+            tick.forget();
+            on_cleanup(move || {
+                if let Some(w) = web_sys::window() {
+                    w.clear_interval_with_handle(id);
+                }
+            });
+        }
+    });
 
     let on_sign_out = move |_| {
         wasm_bindgen_futures::spawn_local(async move {
@@ -109,12 +139,63 @@ pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl Into
                             </div>
 
                             <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--secondary);margin-bottom:20px;">
-                                <div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line);">
-                                    <span style="display:flex;align-items:center;gap:6px;">
-                                        <Icon kind=IconKind::CheckCircle2 size=13 />
-                                        "Cloud Synchronization"
+                                <div class="wb-profile-sync-row">
+                                    <div class="wb-profile-sync-left">
+                                        <span class=move || {
+                                            let st = sync_status.get().state;
+                                            match st {
+                                                NotebookSyncState::Syncing => "wb-profile-sync-dot is-syncing",
+                                                NotebookSyncState::Synced => "wb-profile-sync-dot is-synced",
+                                                NotebookSyncState::Error => "wb-profile-sync-dot is-error",
+                                                NotebookSyncState::Offline => "wb-profile-sync-dot is-offline",
+                                                NotebookSyncState::Idle => "wb-profile-sync-dot is-idle",
+                                            }
+                                        } />
+                                        <div class="wb-profile-sync-text">
+                                            <span class="wb-profile-sync-title">"Notebook Cloud Sync"</span>
+                                            <span class="wb-profile-sync-sub">
+                                                {move || {
+                                                    let snap = sync_status.get();
+                                                    let now_ms = now_tick.get().max(js_sys::Date::now().max(0.0) as u64);
+                                                    match snap.state {
+                                                        NotebookSyncState::Syncing => "Syncing changes in real time…".to_string(),
+                                                        NotebookSyncState::Synced => {
+                                                            if snap.last_synced_ms > 0 {
+                                                                format!("Synced {}", format_sync_ago(snap.last_synced_ms, now_ms))
+                                                            } else {
+                                                                "All notebook changes synced".to_string()
+                                                            }
+                                                        }
+                                                        NotebookSyncState::Error => snap
+                                                            .detail
+                                                            .unwrap_or_else(|| "Sync error — will retry automatically".to_string()),
+                                                        NotebookSyncState::Offline => "Offline — saved locally on device".to_string(),
+                                                        NotebookSyncState::Idle => "Connected — real-time sync ready".to_string(),
+                                                    }
+                                                }}
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <span class=move || {
+                                        let st = sync_status.get().state;
+                                        match st {
+                                            NotebookSyncState::Syncing => "wb-profile-sync-badge is-syncing",
+                                            NotebookSyncState::Synced => "wb-profile-sync-badge is-synced",
+                                            NotebookSyncState::Error => "wb-profile-sync-badge is-error",
+                                            NotebookSyncState::Offline => "wb-profile-sync-badge is-offline",
+                                            NotebookSyncState::Idle => "wb-profile-sync-badge is-idle",
+                                        }
+                                    }>
+                                        {move || {
+                                            match sync_status.get().state {
+                                                NotebookSyncState::Syncing => "Syncing…",
+                                                NotebookSyncState::Synced => "Synced",
+                                                NotebookSyncState::Error => "Error",
+                                                NotebookSyncState::Offline => "Offline",
+                                                NotebookSyncState::Idle => "Active",
+                                            }
+                                        }}
                                     </span>
-                                    <span style="font-weight:600;color:var(--positive, #10b981);">"Active"</span>
                                 </div>
                                 <div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line);">
                                     <span style="display:flex;align-items:center;gap:6px;">

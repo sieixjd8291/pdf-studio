@@ -142,7 +142,7 @@ pub fn Header(
                                         class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-primary text-primary-foreground text-[11px] font-semibold"
                                         aria-hidden="true"
                                     >{initial}</span>
-                                    <Icon kind=IconKind::Cloud size=13 />
+                                    <Icon kind=IconKind::Cloud size=13 class="header-sync-cloud-icon" />
                                     <span class="hide-sm">"Synced"</span>
                                 </button>
                             }.into_any());

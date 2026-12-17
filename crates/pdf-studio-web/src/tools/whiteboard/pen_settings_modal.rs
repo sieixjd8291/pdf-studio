@@ -78,7 +78,7 @@ impl StylusButtonAction {
         match self {
             Self::None => "None",
             Self::HoldToErase => "Hold to Erase",
-            Self::ToggleEraser => "Toggle Eraser",
+            Self::ToggleEraser => "Eraser / Pen (toggle)",
             Self::SwitchLastTool => "Switch to Last Tool",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
@@ -438,11 +438,6 @@ pub fn PenSettingsModal(
     is_open: RwSignal<bool>,
     settings: RwSignal<StylusSettings>,
     telemetry: RwSignal<TabletTelemetry>,
-    two_finger_tap_undo: RwSignal<bool>,
-    stylus_hover_dot: RwSignal<bool>,
-    hold_to_shape: RwSignal<bool>,
-    scribble_to_erase: RwSignal<bool>,
-    on_hide_hover_dot: Callback<()>,
     return_focus_to: NodeRef<leptos::html::Button>,
 ) -> impl IntoView {
     let active_tab = RwSignal::new(PenSettingsTab::Stylus);
@@ -773,64 +768,6 @@ pub fn PenSettingsModal(
                                             on:pointermove=move |ev| on_test_pad_pointer(ev, false)
                                         >
                                             <span>"Try your pen here (hover or tap — does not draw)"</span>
-                                        </div>
-                                    </div>
-
-                                    <div class="wb-pen-section">
-                                        <div class="wb-pen-section-title">"Canvas & Gesture Behavior"</div>
-                                        <div class="wb-pen-toggles-list">
-                                            <label class="wb-pen-toggle-row">
-                                                <input
-                                                    type="checkbox"
-                                                    prop:checked=move || two_finger_tap_undo.get()
-                                                    on:change=move |ev| {
-                                                        let _ = two_finger_tap_undo.try_set(event_target_checked(&ev));
-                                                    }
-                                                />
-                                                <div class="wb-pen-toggle-text">
-                                                    <span class="wb-pen-row-label">"Two-finger tap to Undo"</span>
-                                                </div>
-                                            </label>
-                                            <label class="wb-pen-toggle-row">
-                                                <input
-                                                    type="checkbox"
-                                                    prop:checked=move || stylus_hover_dot.get()
-                                                    on:change=move |ev| {
-                                                        let next = event_target_checked(&ev);
-                                                        let _ = stylus_hover_dot.try_set(next);
-                                                        if !next {
-                                                            on_hide_hover_dot.run(());
-                                                        }
-                                                    }
-                                                />
-                                                <div class="wb-pen-toggle-text">
-                                                    <span class="wb-pen-row-label">"Stylus hover dot"</span>
-                                                </div>
-                                            </label>
-                                            <label class="wb-pen-toggle-row">
-                                                <input
-                                                    type="checkbox"
-                                                    prop:checked=move || hold_to_shape.get()
-                                                    on:change=move |ev| {
-                                                        let _ = hold_to_shape.try_set(event_target_checked(&ev));
-                                                    }
-                                                />
-                                                <div class="wb-pen-toggle-text">
-                                                    <span class="wb-pen-row-label">"Hold to create shapes & lines"</span>
-                                                </div>
-                                            </label>
-                                            <label class="wb-pen-toggle-row">
-                                                <input
-                                                    type="checkbox"
-                                                    prop:checked=move || scribble_to_erase.get()
-                                                    on:change=move |ev| {
-                                                        let _ = scribble_to_erase.try_set(event_target_checked(&ev));
-                                                    }
-                                                />
-                                                <div class="wb-pen-toggle-text">
-                                                    <span class="wb-pen-row-label">"Scribble to erase"</span>
-                                                </div>
-                                            </label>
                                         </div>
                                     </div>
 

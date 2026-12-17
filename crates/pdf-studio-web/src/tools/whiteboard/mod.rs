@@ -26,7 +26,8 @@ use crate::storage::{
 use crate::supabase::{
     connect_whiteboard_realtime, disconnect_whiteboard_realtime, download_wb_asset_bytes,
     enqueue_cloud_notebook_save_with_callback, is_cloud_push_active,
-    load_cloud_notebook_conditional, set_last_notebook_etag, use_auth, CloudNotebookFetch,
+    load_cloud_notebook_conditional, set_last_notebook_etag, set_notebook_sync_status, use_auth,
+    CloudNotebookFetch, NotebookSyncState,
 };
 use crate::theme::{get_stored_theme, resolve_theme, THEME_EVENT};
 use export::{
@@ -494,6 +495,10 @@ struct TouchTracker {
     two_finger_start_ms: u64,
     two_finger_start_pts: [(i32, f64, f64); 2],
     two_finger_moved: bool,
+    /// Camera (x, y, zoom) captured when a candidate two-finger tap begins so a
+    /// tap-undo can restore the exact pre-gesture viewport (finger jitter arms a
+    /// pinch that nudges the camera a few pixels before lift).
+    two_finger_start_camera: Option<(f64, f64, f64)>,
 }
 
 const STROKE_SWATCHES: [&str; 5] = [
@@ -1208,6 +1213,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let show_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
+    let pen_menu_open = RwSignal::new(false);
     let context_menu = RwSignal::new(Option::<ContextMenuState>::None);
     let copied_style = RwSignal::new(Option::<ElementStyle>::None);
     let ctx_toast = RwSignal::new(Option::<String>::None);
@@ -1320,6 +1326,12 @@ pub fn WhiteboardView() -> impl IntoView {
     let stylus_settings = RwSignal::new(saved_prefs.stylus_settings);
     let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
     let pen_settings_open = RwSignal::new(false);
+    // Collapse the Pen & Stylus flyout whenever the hamburger menu closes (outside click, Esc, item click).
+    Effect::new(move |_| {
+        if !show_menu.get() {
+            pen_menu_open.try_set(false);
+        }
+    });
     let tablet_telemetry = RwSignal::new(TabletTelemetry::default());
     let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
 
@@ -1429,7 +1441,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let cursor_idle_timer = StoredValue::new(Option::<i32>::None);
     let cursor_idle_last_sched = StoredValue::new(0u64);
     let last_stroke_end = StoredValue::new_local(Option::<(f64, f64, u64)>::None);
-    let pending_camera: Rc<RefCell<Option<(f64, f64, f64)>>> = Rc::new(RefCell::new(None));
+    let pending_camera: Arc<Mutex<Option<(f64, f64, f64)>>> = Arc::new(Mutex::new(None));
     let cached_canvas_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_tf)
@@ -1477,6 +1489,32 @@ pub fn WhiteboardView() -> impl IntoView {
         "synced"
     } else {
         "local"
+    });
+    // Mirror real-time whiteboard-notebook sync state into the shared UserProfile indicator.
+    Effect::new(move |_| {
+        let status = cloud_status.get();
+        let online = web_sys::window()
+            .map(|w| w.navigator().on_line())
+            .unwrap_or(true);
+        let mapped = match status {
+            "syncing" => NotebookSyncState::Syncing,
+            "synced" => {
+                if online {
+                    NotebookSyncState::Synced
+                } else {
+                    NotebookSyncState::Offline
+                }
+            }
+            "error" => NotebookSyncState::Error,
+            _ => {
+                if online {
+                    NotebookSyncState::Idle
+                } else {
+                    NotebookSyncState::Offline
+                }
+            }
+        };
+        set_notebook_sync_status(mapped, None);
     });
     let auth_modal_open = RwSignal::new(false);
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
@@ -2293,21 +2331,41 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
             let pull_rt = pull_on_auth.clone();
             let pull_flag_rt = pull_in_flight_auth.clone();
+            let rt_coalesce_timer: StoredValue<Option<i32>> = StoredValue::new(None);
             connect_whiteboard_realtime(u.uid, move || {
                 if pull_flag_rt.get() {
-                    // Coalesce concurrent realtime notifications so a second remote stroke
-                    // arriving mid-pull is never dropped until the fallback poll timer.
-                    if let Some(win) = web_sys::window() {
-                        let pull_retry = pull_rt.clone();
-                        let cb = Closure::once(move || {
-                            pull_retry(false);
-                        });
-                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            cb.as_ref().unchecked_ref(),
-                            280,
-                        );
-                        cb.forget();
+                    // Coalesce concurrent realtime notifications so a burst of remote
+                    // strokes arriving mid-pull is never dropped: keep a helper timer
+                    // alive until the in-flight pull finishes, then pull once more.
+                    if rt_coalesce_timer.with_value(|v| v.is_some()) {
+                        return;
                     }
+                    let Some(win) = web_sys::window() else {
+                        return;
+                    };
+                    let pull_retry = pull_rt.clone();
+                    let flag_rt = pull_flag_rt.clone();
+                    let timer_slot = rt_coalesce_timer.clone();
+                    let cb = Closure::<dyn FnMut()>::new(move || {
+                        if flag_rt.get() {
+                            return;
+                        }
+                        let mut taken: Option<i32> = None;
+                        timer_slot.update_value(|v| taken = v.take());
+                        if let Some(id) = taken {
+                            if let Some(w) = web_sys::window() {
+                                w.clear_interval_with_handle(id);
+                            }
+                        }
+                        pull_retry(false);
+                    });
+                    if let Ok(h) = win.set_interval_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        280,
+                    ) {
+                        timer_slot.set_value(Some(h));
+                    }
+                    cb.forget();
                 } else {
                     pull_rt(false);
                 }
@@ -2375,7 +2433,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let interval_id = win
                 .set_interval_with_callback_and_timeout_and_arguments_0(
                     interval_cb.as_ref().unchecked_ref(),
-                    15_000,
+                    8_000,
                 )
                 .ok();
 
@@ -3025,7 +3083,7 @@ pub fn WhiteboardView() -> impl IntoView {
             if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
             }
-            if let Some((cx, cy, cz)) = pending_cam_inner.borrow_mut().take() {
+            if let Some((cx, cy, cz)) = pending_cam_inner.lock().unwrap().take() {
                 notebook.update_untracked(|nb| {
                     if let Some(p) = nb.active_page_mut() {
                         p.camera.x = cx;
@@ -3811,6 +3869,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let do_undo = {
         let persist = persist_notebook.clone();
+        let pending_cam_undo = pending_camera.clone();
         move || {
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
@@ -3896,6 +3955,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
+                // Undo must never relocate the viewport: drop any in-flight pan frame
+                // so a stale pending camera can't be applied over the undone state.
+                pending_cam_undo.lock().unwrap().take();
                 scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -3913,6 +3975,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let do_redo = {
         let persist = persist_notebook.clone();
+        let pending_cam_redo = pending_camera.clone();
         move || {
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
@@ -3998,6 +4061,9 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
+                // Redo must never relocate the viewport either: drop any in-flight pan
+                // frame so a stale pending camera can't be applied over the redone state.
+                pending_cam_redo.lock().unwrap().take();
                 scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -4035,15 +4101,22 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 }
                 let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                let is_pen_tool =
+                    |t: WhiteboardTool| matches!(t, WhiteboardTool::Pencil | WhiteboardTool::Custom(_));
                 if cur == WhiteboardTool::Eraser {
+                    // Strictly Eraser ⇄ Pen: return to the remembered pen-family tool.
                     let back = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
-                    let _ = active_tool.try_set(if back == WhiteboardTool::Eraser {
-                        WhiteboardTool::Pencil
-                    } else {
+                    let _ = active_tool.try_set(if is_pen_tool(back) {
                         back
+                    } else {
+                        WhiteboardTool::Pencil
                     });
                 } else {
-                    let _ = last_tool.try_set(cur);
+                    let _ = last_tool.try_set(if is_pen_tool(cur) {
+                        cur
+                    } else {
+                        WhiteboardTool::Pencil
+                    });
                     let _ = active_tool.try_set(WhiteboardTool::Eraser);
                 }
             }
@@ -4500,6 +4573,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = show_more_tools.try_set(false);
                         let _ = show_zoom_menu.try_set(false);
                         let _ = context_menu.try_set(None);
+                        let _ = open_color_popover.try_set(None);
                         return;
                     }
 
@@ -5332,10 +5406,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         tr.two_finger_start_pts = [touch_entries[0], touch_entries[1]];
                         tr.two_finger_moved = false;
                         tr.first_finger_up_ms = 0;
+                        tr.two_finger_start_camera = notebook
+                            .try_with_untracked(|nb| {
+                                nb.active_page().map(|p| (p.camera.x, p.camera.y, p.camera.zoom))
+                            })
+                            .flatten();
                         let _ = is_panning_ui.try_set(false);
                     } else {
                         tr.two_finger_tap_active = false;
                         tr.two_finger_moved = true;
+                        tr.two_finger_start_camera = None;
                     }
                     // Cancel accidental <220ms 1-finger tap dot (without polluting HistoryStack),
                     // or commit an already-in-progress stroke cleanly
@@ -6312,6 +6392,11 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Canvas pointer move (coalesced high-frequency strokes + pinch-zoom + pan)
     type PointerSample = (f64, f64, f64, f64);
+    // Hold-to-shape adjust state: the as-converted element plus the anchor the
+    // user keeps dragging from, enabling move/stretch while still holding.
+    // Shared between handle_pointer_move (drives it) and finish_pointer (clears it).
+    let hold_adjust_orig: Rc<RefCell<Option<WhiteboardElement>>> = Rc::new(RefCell::new(None));
+    let hold_adjust_anchor: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
     let handle_pointer_move = {
         let drag_rc = drag_state.clone();
         let active_fh_rc = active_freehand.clone();
@@ -6328,11 +6413,17 @@ pub fn WhiteboardView() -> impl IntoView {
         let push = push_history;
         let redraw = schedule_redraw.clone();
         let hold_stroke_id = Rc::new(RefCell::new(None::<String>));
+        let hold_adjust_orig_inner = hold_adjust_orig.clone();
+        let hold_adjust_anchor_inner = hold_adjust_anchor.clone();
+        // Hold-to-shape adjust state: the as-converted element plus the anchor the
+        // user keeps dragging from, enabling move/stretch while still holding.
         let hold_callback: Closure<dyn FnMut()> = {
             let target = hold_stroke_id.clone();
             let active_fh = active_freehand.clone();
             let draw = draw_active_stroke_now.clone();
             let unmounted = Arc::clone(&is_unmounted);
+            let adj_orig = hold_adjust_orig_inner.clone();
+            let adj_anchor = hold_adjust_anchor_inner.clone();
             Closure::new(move || {
                 if unmounted.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -6361,6 +6452,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     active.element.height = height;
                     normalize_element_bounds(&mut active.element);
                     active.hold_converted = true;
+                    // Snapshot the as-converted geometry so continued holding can drag
+                    // (move) the shape or stretch Line/Arrow endpoints until release.
+                    *adj_orig.borrow_mut() = Some(active.element.clone());
+                    *adj_anchor.borrow_mut() = None;
                 }
                 draw();
             })
@@ -6588,7 +6683,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let ratio = new_z / orig_zoom;
                             let new_cx = mid_x - (start_mid_x - orig_cx) * ratio;
                             let new_cy = mid_y - (start_mid_y - orig_cy) * ratio;
-                            *pending_cam_mv.borrow_mut() = Some((new_cx, new_cy, new_z));
+                            *pending_cam_mv.lock().unwrap() = Some((new_cx, new_cy, new_z));
                             pan_cache_origin.set_value(None);
                             redraw();
                         }
@@ -6618,7 +6713,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let new_cx = orig_cx + dx;
                     let new_cy = orig_cy + dy;
                     let cur_z = pending_cam_mv
-                        .borrow()
+                        .lock()
+                        .unwrap()
                         .map(|(_, _, z)| z)
                         .or_else(|| {
                             notebook
@@ -6626,7 +6722,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 .flatten()
                         })
                         .unwrap_or(1.0);
-                    *pending_cam_mv.borrow_mut() = Some((new_cx, new_cy, cur_z));
+                    *pending_cam_mv.lock().unwrap() = Some((new_cx, new_cy, cur_z));
                     redraw();
                 }
                 DragAction::Freehand { .. } => {
@@ -6653,6 +6749,58 @@ pub fn WhiteboardView() -> impl IntoView {
                                 return;
                             }
                             if active.hold_converted {
+                                // Hold-adjust mode: the shape was already recognized, so
+                                // dragging now moves the whole shape — or stretches the
+                                // nearest Line/Arrow endpoint — until the pointer lifts.
+                                if let Some(&(lsx, lsy, ..)) = samples.last() {
+                                    let (wx, wy) = screen_to_world(&cam, lsx, lsy);
+                                    let orig = hold_adjust_orig.borrow().clone();
+                                    let anchor_snapshot = *hold_adjust_anchor.borrow();
+                                    if let Some(orig) = orig {
+                                        match anchor_snapshot {
+                                            None => {
+                                                *hold_adjust_anchor.borrow_mut() = Some((wx, wy));
+                                            }
+                                            Some((ax, ay)) => {
+                                                let dx = wx - ax;
+                                                let dy = wy - ay;
+                                                let mut el = orig.clone();
+                                                match &mut el.kind {
+                                                    ElementKind::Line { points }
+                                                    | ElementKind::Arrow { points, .. } => {
+                                                        if let (Some(&first), Some(&last)) =
+                                                            (points.first(), points.last())
+                                                        {
+                                                            let fx = el.x + first[0];
+                                                            let fy = el.y + first[1];
+                                                            let lx = el.x + last[0];
+                                                            let ly = el.y + last[1];
+                                                            if (wx - fx).hypot(wy - fy)
+                                                                <= (wx - lx).hypot(wy - ly)
+                                                            {
+                                                                points[0] =
+                                                                    [first[0] + dx, first[1] + dy];
+                                                            } else {
+                                                                let n = points.len();
+                                                                points[n - 1] =
+                                                                    [last[0] + dx, last[1] + dy];
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        el.x = orig.x + dx;
+                                                        el.y = orig.y + dy;
+                                                    }
+                                                }
+                                                normalize_element_bounds(&mut el);
+                                                active.element = el;
+                                                // RAF fires after this closure returns, so the
+                                                // overlay redraws with the adjusted geometry.
+                                                draw_active_raf();
+                                            }
+                                        }
+                                    }
+                                }
                                 return;
                             }
                             let is_pen = active.is_pen;
@@ -7563,6 +7711,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let paint_commit = redraw_now.clone();
         let pending_paint = raf_pending.clone();
         let undo_on_two_finger = do_undo.clone();
+        let hold_adj_orig_up = hold_adjust_orig.clone();
+        let hold_adj_anchor_up = hold_adjust_anchor.clone();
         move |ev: web_sys::PointerEvent, is_cancel: bool| {
             let ev_pid = ev.pointer_id();
             if matches!(&*drag_rc.borrow(), DragAction::Erase { pointer_id, .. } if *pointer_id != ev_pid) {
@@ -7615,6 +7765,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     if moved_up {
                         tr.two_finger_moved = true;
                         tr.two_finger_tap_active = false;
+                        tr.two_finger_start_camera = None;
                     }
                 }
                 tr.pointers.remove(&ev_pid);
@@ -7624,6 +7775,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if is_cancel || recent_pen {
                     tr.two_finger_tap_active = false;
                     tr.two_finger_moved = false;
+                    tr.two_finger_start_camera = None;
                     tr.first_finger_up_ms = 0;
                     false
                 } else if ev_is_touch && remaining_touch == 1 {
@@ -7654,7 +7806,23 @@ pub fn WhiteboardView() -> impl IntoView {
                 let _ = canvas.release_pointer_capture(ev_pid);
             }
             if trigger_two_finger_undo {
+                // A two-finger "tap" still arms a pinch, so finger jitter can pan/zoom
+                // the camera a few pixels before lift. Restore the exact pre-gesture
+                // viewport so undo never relocates the canvas view.
+                if let Some((cx, cy, cz)) = tracker_rc.borrow().two_finger_start_camera {
+                    pending_cam_up.lock().unwrap().take();
+                    notebook.update_untracked(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            p.camera.x = cx;
+                            p.camera.y = cy;
+                            p.camera.zoom = cz;
+                        }
+                    });
+                    scene_cache_sig.set_value(None);
+                }
+                tracker_rc.borrow_mut().two_finger_start_camera = None;
                 undo_on_two_finger();
+                redraw();
                 return;
             }
             match action {
@@ -7667,6 +7835,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         hold_shape_timer.set_value(None);
                     }
                     let taken_active = active_fh_rc.borrow_mut().take();
+                    // Hold-adjust session over: drop the adjust snapshots so the next
+                    // stroke starts from a clean state.
+                    *hold_adj_orig_up.borrow_mut() = None;
+                    *hold_adj_anchor_up.borrow_mut() = None;
                     if let Some(active) = taken_active {
                         let convert_shape =
                             !is_cancel && draw_to_shape.try_get_untracked().unwrap_or(false);
@@ -7868,7 +8040,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     moved,
                     ..
                 } => {
-                    if let Some((cx, cy, cz)) = pending_cam_up.borrow_mut().take() {
+                    if let Some((cx, cy, cz)) = pending_cam_up.lock().unwrap().take() {
                         notebook.update_untracked(|nb| {
                             if let Some(p) = nb.active_page_mut() {
                                 p.camera.x = cx;
@@ -7891,7 +8063,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Pinch { .. } => {
-                    if let Some((cx, cy, cz)) = pending_cam_up.borrow_mut().take() {
+                    if let Some((cx, cy, cz)) = pending_cam_up.lock().unwrap().take() {
                         notebook.update_untracked(|nb| {
                             if let Some(p) = nb.active_page_mut() {
                                 p.camera.x = cx;
@@ -8378,7 +8550,8 @@ pub fn WhiteboardView() -> impl IntoView {
                 .flatten();
             if let Some((base_x, base_y, base_z, is_nb, nb_total_h)) = page_info {
                 let (mut cx, mut cy, mut cz) = pending_cam_w
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .unwrap_or((base_x, base_y, base_z));
                 let zoom_gesture = if is_nb {
                     ev.ctrl_key() || ev.meta_key()
@@ -8402,7 +8575,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         cy = cy.clamp(min_y, 64.0);
                     }
                 }
-                *pending_cam_w.borrow_mut() = Some((cx, cy, cz));
+                *pending_cam_w.lock().unwrap() = Some((cx, cy, cz));
             }
             pan_cache_origin.set_value(None);
             scene_cache_sig.set_value(None);
@@ -8856,12 +9029,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             view_mode=view_mode
                             page_tombstones=page_tombstones
                             persist_notebook=p_lib
-                            cloud_status=cloud_status
                             on_sync_now=s_lib
-                            on_open_auth=Callback::new(move |mode: AuthMode| {
-                                auth_modal_mode.set(mode);
-                                auth_modal_open.set(true);
-                            })
                         />
                     }
                 })
@@ -10901,7 +11069,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
                     (!zen_mode).then(|| view! {
                         <div class="wb-top-right">
-                            <div class="wb-menu-wrap">
+                            <div class=move || if pen_menu_open.get() { "wb-menu-wrap flyout-open" } else { "wb-menu-wrap" }>
                                 <button
                                     node_ref=menu_btn_ref
                                     type="button"
@@ -11006,14 +11174,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                             </button>
                                             <button
                                                 type="button"
-                                                class="wb-menu-item"
+                                                class=move || if pen_menu_open.get() { "wb-menu-item active" } else { "wb-menu-item" }
+                                                aria-haspopup="menu"
+                                                aria-expanded=move || if pen_menu_open.get() { "true" } else { "false" }
                                                 on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    let _ = pen_settings_open.try_set(true);
+                                                    let _ = pen_menu_open.try_update(|v| *v = !*v);
                                                 }
                                             >
                                                 <Icon kind=IconKind::PenTool size=14 />
-                                                <span>"Pen & Stylus…"</span>
+                                                <span>"Pen & Stylus"</span>
+                                                <span class="wb-menu-kbd">"›"</span>
                                             </button>
 
                                             <div class="wb-menu-sep" />
@@ -11201,6 +11371,109 @@ pub fn WhiteboardView() -> impl IntoView {
                                             })}
                                         </div>
                                     }
+                                })}
+
+                                {move || (show_menu.get() && pen_menu_open.get()).then(|| view! {
+                                    <div class="wb-menu-flyout" role="menu" aria-label="Pen & Stylus gestures">
+                                        <button
+                                            type="button"
+                                            class="wb-menu-flyout-back"
+                                            on:click=move |_| {
+                                                let _ = pen_menu_open.try_set(false);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::ArrowLeft size=14 />
+                                            <span>"Canvas & Gestures"</span>
+                                        </button>
+                                        <div class="wb-menu-section-label">"Canvas & Gestures"</div>
+                                        <label
+                                            class=move || if two_finger_tap_undo.get() { "wb-menu-toggle-row is-on" } else { "wb-menu-toggle-row" }
+                                        >
+                                            <span class="wb-menu-toggle-label">"Two-finger tap to Undo"</span>
+                                            <span class="wb-menu-switch">
+                                                <input
+                                                    type="checkbox"
+                                                    class="wb-menu-switch-input"
+                                                    prop:checked=move || two_finger_tap_undo.get()
+                                                    on:change=move |ev| {
+                                                        let _ = two_finger_tap_undo.try_set(event_target_checked(&ev));
+                                                    }
+                                                />
+                                                <span class="wb-menu-switch-track">
+                                                    <span class="wb-menu-switch-thumb" />
+                                                </span>
+                                            </span>
+                                        </label>
+                                        <label
+                                            class=move || if stylus_hover_dot.get() { "wb-menu-toggle-row is-on" } else { "wb-menu-toggle-row" }
+                                        >
+                                            <span class="wb-menu-toggle-label">"Stylus hover dot"</span>
+                                            <span class="wb-menu-switch">
+                                                <input
+                                                    type="checkbox"
+                                                    class="wb-menu-switch-input"
+                                                    prop:checked=move || stylus_hover_dot.get()
+                                                    on:change=move |ev| {
+                                                        let next = event_target_checked(&ev);
+                                                        let _ = stylus_hover_dot.try_set(next);
+                                                        if !next {
+                                                            hide_dom_cursor(&cursor_dom_ref);
+                                                        }
+                                                    }
+                                                />
+                                                <span class="wb-menu-switch-track">
+                                                    <span class="wb-menu-switch-thumb" />
+                                                </span>
+                                            </span>
+                                        </label>
+                                        <label
+                                            class=move || if hold_to_shape.get() { "wb-menu-toggle-row is-on" } else { "wb-menu-toggle-row" }
+                                        >
+                                            <span class="wb-menu-toggle-label">"Hold to create shapes & lines"</span>
+                                            <span class="wb-menu-switch">
+                                                <input
+                                                    type="checkbox"
+                                                    class="wb-menu-switch-input"
+                                                    prop:checked=move || hold_to_shape.get()
+                                                    on:change=move |ev| {
+                                                        let _ = hold_to_shape.try_set(event_target_checked(&ev));
+                                                    }
+                                                />
+                                                <span class="wb-menu-switch-track">
+                                                    <span class="wb-menu-switch-thumb" />
+                                                </span>
+                                            </span>
+                                        </label>
+                                        <label
+                                            class=move || if scribble_to_erase.get() { "wb-menu-toggle-row is-on" } else { "wb-menu-toggle-row" }
+                                        >
+                                            <span class="wb-menu-toggle-label">"Scribble to erase"</span>
+                                            <span class="wb-menu-switch">
+                                                <input
+                                                    type="checkbox"
+                                                    class="wb-menu-switch-input"
+                                                    prop:checked=move || scribble_to_erase.get()
+                                                    on:change=move |ev| {
+                                                        let _ = scribble_to_erase.try_set(event_target_checked(&ev));
+                                                    }
+                                                />
+                                                <span class="wb-menu-switch-track">
+                                                    <span class="wb-menu-switch-thumb" />
+                                                </span>
+                                            </span>
+                                        </label>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item wb-menu-flyout-more"
+                                            on:click=move |_| {
+                                                let _ = show_menu.try_set(false);
+                                                let _ = pen_settings_open.try_set(true);
+                                            }
+                                        >
+                                            <span>"More options…"</span>
+                                            <span class="wb-menu-kbd">"›"</span>
+                                        </button>
+                                    </div>
                                 })}
                             </div>
                         </div>
@@ -13865,11 +14138,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 is_open=pen_settings_open
                 settings=stylus_settings
                 telemetry=tablet_telemetry
-                two_finger_tap_undo=two_finger_tap_undo
-                stylus_hover_dot=stylus_hover_dot
-                hold_to_shape=hold_to_shape
-                scribble_to_erase=scribble_to_erase
-                on_hide_hover_dot=Callback::new(move |_| hide_dom_cursor(&cursor_dom_ref))
                 return_focus_to=menu_btn_ref
             />
 

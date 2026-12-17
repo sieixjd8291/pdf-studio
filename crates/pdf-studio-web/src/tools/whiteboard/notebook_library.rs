@@ -6,10 +6,8 @@ use super::export::{
     merge_imported_workspace, trigger_download_bytes,
 };
 use super::sidebar::SidebarTab;
-use crate::components::auth_modal::AuthMode;
 use crate::icons::{Icon, IconKind};
 use crate::storage::{next_uid, now_ms};
-use crate::supabase::use_auth;
 use leptos::prelude::*;
 use pdf_studio_core::whiteboard::{
     DeletedPageRecord, FolderMovePosition, NotebookFolder, NotebookWorkspace, PageMode,
@@ -208,11 +206,8 @@ pub fn NotebookLibrary(
     view_mode: RwSignal<WhiteboardViewMode>,
     page_tombstones: StoredValue<HashMap<String, u64>>,
     persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync>,
-    cloud_status: RwSignal<&'static str>,
     on_sync_now: Arc<dyn Fn() + Send + Sync>,
-    on_open_auth: Callback<AuthMode>,
 ) -> impl IntoView {
-    let auth = use_auth();
     let active_tab = RwSignal::new(SidebarTab::Explorer);
     let current_folder_id = RwSignal::new(Option::<String>::None);
     let search = RwSignal::new(String::new());
@@ -220,6 +215,7 @@ pub fn NotebookLibrary(
     let draft = RwSignal::new(String::new());
     let empty_book_prompt = RwSignal::new(Option::<String>::None);
     let io_menu_open = RwSignal::new(false);
+    let create_menu_open = RwSignal::new(false);
     let status_msg = RwSignal::new(Option::<String>::None);
     let status_seq = StoredValue::new(0u64);
     let undo_banner = RwSignal::new(Option::<LibUndoBanner>::None);
@@ -227,6 +223,7 @@ pub fn NotebookLibrary(
     let drag_item = RwSignal::new(Option::<(LibDragKind, String)>::None);
     let drop_target = RwSignal::new(Option::<(LibDragKind, String, &'static str)>::None);
     let import_input_ref = NodeRef::<leptos::html::Input>::new();
+    let create_wrap_ref = NodeRef::<leptos::html::Div>::new();
 
     // If background sync removes the currently viewed folder, bounce back to root cleanly.
     Effect::new(move |_| {
@@ -237,6 +234,37 @@ pub fn NotebookLibrary(
                 current_folder_id.set(None);
             }
         }
+    });
+
+    // Close the Create-new dropdown on any click outside it.
+    Effect::new(move |_| {
+        if !create_menu_open.get() {
+            return;
+        }
+        let Some(win) = web_sys::window() else { return };
+        let wrap = create_wrap_ref.get_untracked();
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
+            move |ev: web_sys::Event| {
+                let inside = wrap
+                    .as_ref()
+                    .and_then(|w| {
+                        ev.target()
+                            .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                            .map(|n| w.contains(Some(&n)))
+                    })
+                    .unwrap_or(false);
+                if !inside {
+                    create_menu_open.set(false);
+                }
+            },
+        );
+        let _ = win.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        let cb = StoredValue::new_local(cb);
+        on_cleanup(move || {
+            cb.with_value(|cb| {
+                let _ = win.remove_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+            });
+        });
     });
 
     let show_status = move |msg: String| {
@@ -333,6 +361,13 @@ pub fn NotebookLibrary(
     let open_page_in_editor = {
         let persist = Arc::clone(&persist_notebook);
         move |page_id: String| {
+            // Enter the editor FIRST and clear transient library UI state so the
+            // navigation can never be swallowed by downstream notebook updates.
+            selected_ids.set(HashSet::new());
+            empty_book_prompt.set(None);
+            editing.set(None);
+            search.set(String::new());
+            view_mode.set(WhiteboardViewMode::Editor);
             let mut changed = false;
             notebook.update(|nb| {
                 if nb.pages.iter().any(|p| p.id == page_id) {
@@ -343,12 +378,9 @@ pub fn NotebookLibrary(
                     }
                 }
             });
-            selected_ids.set(HashSet::new());
-            empty_book_prompt.set(None);
             if changed {
                 notebook.with_untracked(|nb| persist(nb));
             }
-            view_mode.set(WhiteboardViewMode::Editor);
         }
     };
 
@@ -417,7 +449,7 @@ pub fn NotebookLibrary(
     };
 
     let persist_new_folder = Arc::clone(&persist_notebook);
-    let create_folder = move |_| {
+    let create_folder = Arc::new(move || {
         let ts = now_ms();
         let parent = current_folder_id.get_untracked();
         let id = next_uid("fld");
@@ -441,10 +473,10 @@ pub fn NotebookLibrary(
         search.set(String::new());
         editing.set(Some((LibDragKind::Folder, id)));
         draft.set(created_name);
-    };
+    });
 
     let persist_new_book = Arc::clone(&persist_notebook);
-    let create_notebook = move |_| {
+    let create_notebook = Arc::new(move || {
         let ts = now_ms();
         let parent = current_folder_id.get_untracked();
         let book_id = next_uid("book");
@@ -479,11 +511,11 @@ pub fn NotebookLibrary(
         search.set(String::new());
         editing.set(Some((LibDragKind::Book, book_id)));
         draft.set(created_name);
-    };
+    });
 
     let persist_new_qnote = Arc::clone(&persist_notebook);
     let open_new_qnote = open_page_in_editor.clone();
-    let create_quick_note = move |_| {
+    let create_quick_note = Arc::new(move || {
         let ts = now_ms();
         let id = next_uid("qpage");
         notebook.update(|nb| {
@@ -500,9 +532,10 @@ pub fn NotebookLibrary(
         });
         notebook.with_untracked(|nb| persist_new_qnote(nb));
         open_new_qnote(id);
-    };
+    });
 
     let persist_for_body = Arc::clone(&persist_notebook);
+    let persist_for_sub = Arc::clone(&persist_notebook);
     let sync_btn_cb = Arc::clone(&on_sync_now);
 
     view! {
@@ -517,12 +550,11 @@ pub fn NotebookLibrary(
             />
 
             <header class="wb-lib-header">
-                <div class="wb-lib-header-left">
-                    <div class="wb-lib-brand">
-                        <Icon kind=IconKind::BookOpen size=18 />
-                        <h1>"Notebook Library"</h1>
-                    </div>
-                    <div class="wb-lib-tabs" role="tablist" aria-label="Library views">
+                <div class="wb-lib-brand">
+                    <Icon kind=IconKind::BookOpen size=18 />
+                    <h1>"Notebook Library"</h1>
+                </div>
+                <div class="wb-lib-tabs" role="tablist" aria-label="Library views">
                         <button
                             type="button"
                             role="tab"
@@ -558,45 +590,40 @@ pub fn NotebookLibrary(
                                 (n > 0).then(|| view! { <span class="wb-lib-badge">{n}</span> })
                             }}
                         </button>
-                    </div>
                 </div>
 
-                <div class="wb-lib-header-actions">
-                    <div class="wb-lib-search">
-                        <Icon kind=IconKind::Search size=14 />
-                        <input
-                            type="text"
-                            placeholder="Search folders, notebooks, pages…"
-                            aria-label="Search library"
-                            prop:value=move || search.get()
-                            on:input=move |ev| search.set(event_target_value(&ev))
-                        />
-                        {move || (!search.get().is_empty()).then(|| view! {
-                            <button
-                                type="button"
-                                class="wb-tree-mini-btn"
-                                aria-label="Clear search"
-                                on:click=move |_| search.set(String::new())
-                            >
-                                <Icon kind=IconKind::X size=12 />
-                            </button>
-                        })}
-                    </div>
+                <div class="wb-lib-search">
+                    <Icon kind=IconKind::Search size=14 />
+                    <input
+                        type="text"
+                        placeholder="Search folders, notebooks, pages…"
+                        aria-label="Search library"
+                        prop:value=move || search.get()
+                        on:input=move |ev| search.set(event_target_value(&ev))
+                    />
+                    {move || (!search.get().is_empty()).then(|| view! {
+                        <button
+                            type="button"
+                            class="wb-tree-mini-btn"
+                            aria-label="Clear search"
+                            on:click=move |_| search.set(String::new())
+                        >
+                            <Icon kind=IconKind::X size=12 />
+                        </button>
+                    })}
+                </div>
 
-                    <button type="button" class="wb-lib-btn" on:click=create_folder>
-                        <Icon kind=IconKind::FolderPlus size=14 />
-                        <span>"New Folder"</span>
-                    </button>
-                    <button type="button" class="wb-lib-btn primary" on:click=create_notebook>
-                        <Icon kind=IconKind::Plus size=14 />
-                        <span>"New Notebook"</span>
-                    </button>
-                    <button type="button" class="wb-lib-btn" on:click=create_quick_note>
-                        <Icon kind=IconKind::FileText size=14 />
-                        <span>"Quick Note"</span>
-                    </button>
+                <button
+                    type="button"
+                    class="wb-lib-btn"
+                    title="Sync with cloud now"
+                    aria-label="Sync with cloud now"
+                    on:click=move |_| sync_btn_cb()
+                >
+                    <Icon kind=IconKind::Cloud size=14 />
+                </button>
 
-                    <div class="wb-sidebar-io-wrap">
+                <div class="wb-sidebar-io-wrap">
                         <button
                             type="button"
                             class="wb-lib-btn"
@@ -663,40 +690,204 @@ pub fn NotebookLibrary(
                         })}
                     </div>
 
-                    {move || {
-                        let signed_in = auth.user.get().is_some();
-                        let sync_now = Arc::clone(&sync_btn_cb);
-                        if signed_in {
-                            let label = match cloud_status.get() {
-                                "syncing" => "Syncing...",
-                                "error" => "Sync Error",
-                                "local" => "Local",
-                                _ => "Synced",
-                            };
+                {move || {
+                    let persist_sub = Arc::clone(&persist_for_sub);
+                    match active_tab.get() {
+                        SidebarTab::Explorer if search.get().trim().is_empty() => {
+                            let cur_fid = current_folder_id.get();
+                            let breadcrumbs: Vec<(String, String)> = notebook.with(|nb| {
+                                cur_fid
+                                    .as_deref()
+                                    .map(|fid| {
+                                        nb.folder_breadcrumbs(fid)
+                                            .into_iter()
+                                            .map(|f| (f.id.clone(), f.name.clone()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            });
+                            let p_root = Arc::clone(&persist_sub);
                             view! {
-                                <button
-                                    type="button"
-                                    class="wb-lib-btn"
-                                    title="Sync with cloud"
-                                    on:click=move |_| sync_now()
-                                >
-                                    <Icon kind=IconKind::Cloud size=14 />
-                                    <span>{label}</span>
-                                </button>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="wb-lib-btn"
-                                    on:click=move |_| on_open_auth.run(AuthMode::SignIn)
-                                >
-                                    <Icon kind=IconKind::User size=14 />
-                                    <span>"Sign in"</span>
-                                </button>
+                                <nav class="wb-lib-breadcrumbs" aria-label="Folder path">
+                                    <button
+                                        type="button"
+                                        class=if cur_fid.is_none() { "wb-lib-crumb current" } else { "wb-lib-crumb" }
+                                        on:click=move |_| current_folder_id.set(None)
+                                        on:dragover=move |ev: web_sys::DragEvent| {
+                                            if drag_item.get_untracked().is_some() {
+                                                ev.prevent_default();
+                                            }
+                                        }
+                                        on:drop=move |ev: web_sys::DragEvent| {
+                                            let Some((sk, sid)) = drag_item.get_untracked() else { return };
+                                            ev.prevent_default();
+                                            drag_item.set(None);
+                                            drop_target.set(None);
+                                            let ts = now_ms();
+                                            let mut changed = false;
+                                            notebook.update(|nb_m| {
+                                                match sk {
+                                                    LibDragKind::Folder => {
+                                                        changed = nb_m.move_folder(&sid, None, FolderMovePosition::Inside, ts);
+                                                    }
+                                                    LibDragKind::Book => {
+                                                        if let Some(b) = nb_m.notebooks.iter_mut().find(|b| b.id == sid) {
+                                                            if b.folder_id.is_some() {
+                                                                b.folder_id = None;
+                                                                b.updated_at = ts;
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                        if changed {
+                                                            for p in nb_m.pages.iter_mut().filter(|p| p.notebook_id.as_deref() == Some(sid.as_str())) {
+                                                                p.folder_id = None;
+                                                            }
+                                                            nb_m.updated_at = ts;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            if changed {
+                                                notebook.with_untracked(|nb_m| p_root(nb_m));
+                                            }
+                                        }
+                                    >
+                                        <Icon kind=IconKind::BookOpen size=13 />
+                                        <span>"Library"</span>
+                                    </button>
+                                    {breadcrumbs.into_iter().map(|(fid, fname)| {
+                                        let is_last = cur_fid.as_deref() == Some(fid.as_str());
+                                        let fid_click = fid.clone();
+                                        let fid_over = fid.clone();
+                                        let fid_drop = fid.clone();
+                                        let p_crumb = Arc::clone(&persist_sub);
+                                        view! {
+                                            <span class="wb-lib-crumb-sep">"/"</span>
+                                            <button
+                                                type="button"
+                                                class=if is_last { "wb-lib-crumb current" } else { "wb-lib-crumb" }
+                                                on:click=move |_| current_folder_id.set(Some(fid_click.clone()))
+                                                on:dragover=move |ev: web_sys::DragEvent| {
+                                                    if let Some((sk, sid)) = drag_item.get_untracked() {
+                                                        if sk == LibDragKind::Folder && sid == fid_over { return; }
+                                                        ev.prevent_default();
+                                                    }
+                                                }
+                                                on:drop=move |ev: web_sys::DragEvent| {
+                                                    let Some((sk, sid)) = drag_item.get_untracked() else { return };
+                                                    ev.prevent_default();
+                                                    drag_item.set(None);
+                                                    drop_target.set(None);
+                                                    let ts = now_ms();
+                                                    let mut changed = false;
+                                                    notebook.update(|nb_m| match sk {
+                                                        LibDragKind::Folder => {
+                                                            changed = nb_m.move_folder(&sid, Some(&fid_drop), FolderMovePosition::Inside, ts);
+                                                        }
+                                                        LibDragKind::Book => {
+                                                            if let Some(b) = nb_m.notebooks.iter_mut().find(|b| b.id == sid) {
+                                                                if b.folder_id.as_deref() != Some(fid_drop.as_str()) {
+                                                                    b.folder_id = Some(fid_drop.clone());
+                                                                    b.updated_at = ts;
+                                                                    changed = true;
+                                                                }
+                                                            }
+                                                            if changed {
+                                                                for p in nb_m.pages.iter_mut().filter(|p| p.notebook_id.as_deref() == Some(sid.as_str())) {
+                                                                    p.folder_id = Some(fid_drop.clone());
+                                                                }
+                                                                nb_m.updated_at = ts;
+                                                            }
+                                                        }
+                                                    });
+                                                    if changed {
+                                                        notebook.with_untracked(|nb_m| p_crumb(nb_m));
+                                                    }
+                                                }
+                                            >
+                                                <span>{fname}</span>
+                                            </button>
+                                        }
+                                    }).collect_view()}
+                                </nav>
                             }.into_any()
                         }
-                    }}
+                        SidebarTab::Explorer => {
+                            view! { <span class="wb-lib-subbar-note">"Search results"</span> }.into_any()
+                        }
+                        SidebarTab::Notes => {
+                            let n = notebook.with(|nb| {
+                                nb.pages
+                                    .iter()
+                                    .filter(|p| p.is_quick_note && p.notebook_id.is_none())
+                                    .count()
+                            });
+                            view! { <span class="wb-lib-subbar-note">{format!("{n} quick note(s)")}</span> }.into_any()
+                        }
+                        SidebarTab::Bin => {
+                            let n = notebook.with(|nb| nb.deleted_pages.len());
+                            view! { <span class="wb-lib-subbar-note">{format!("{n} deleted item(s)")}</span> }.into_any()
+                        }
+                    }
+                }}
+                <div class="wb-lib-header-actions">
+                    <div class="wb-lib-create-wrap" node_ref=create_wrap_ref>
+                        <button
+                            type="button"
+                            class="wb-lib-btn primary"
+                            title="Create new folder, notebook, or quick note"
+                            aria-label="Create new"
+                            aria-haspopup="menu"
+                            aria-expanded=move || create_menu_open.get().to_string()
+                            on:click=move |_| create_menu_open.update(|v| *v = !*v)
+                        >
+                            <Icon kind=IconKind::Plus size=14 />
+                            <span>"Create New"</span>
+                            <Icon kind=IconKind::ChevronDown size=12 />
+                        </button>
+                        {move || create_menu_open.get().then(|| {
+                            let create_folder = Arc::clone(&create_folder);
+                            let create_notebook = Arc::clone(&create_notebook);
+                            let create_quick_note = Arc::clone(&create_quick_note);
+                            view! {
+                            <div class="wb-menu wb-lib-create-menu" role="menu" aria-label="Create new">
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        create_menu_open.set(false);
+                                        create_folder();
+                                    }
+                                >
+                                    <Icon kind=IconKind::FolderPlus size=13 />
+                                    <span>"New Folder"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        create_menu_open.set(false);
+                                        create_notebook();
+                                    }
+                                >
+                                    <Icon kind=IconKind::BookOpen size=13 />
+                                    <span>"New Notebook"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        create_menu_open.set(false);
+                                        create_quick_note();
+                                    }
+                                >
+                                    <Icon kind=IconKind::FileText size=13 />
+                                    <span>"Quick Note"</span>
+                                </button>
+                            </div>
+                            }
+                        })}
+                    </div>
                 </div>
             </header>
 
@@ -711,7 +902,7 @@ pub fn NotebookLibrary(
                 </div>
             })}
 
-            <main class="wb-lib-main">
+            <div class="wb-lib-main">
                 {move || {
                     let tab = active_tab.get();
                     let q = search.get().trim().to_lowercase();
@@ -796,7 +987,10 @@ pub fn NotebookLibrary(
                                                                     if let Some(pid) = first_pid.clone() {
                                                                         open_fn(pid);
                                                                     } else {
+                                                                        // Empty notebook: jump to its folder and
+                                                                        // surface the create-first-page prompt there.
                                                                         search.set(String::new());
+                                                                        current_folder_id.set(b.folder_id.clone());
                                                                         empty_book_prompt.set(Some(bid.clone()));
                                                                     }
                                                                 }
@@ -842,10 +1036,6 @@ pub fn NotebookLibrary(
                             }
 
                             let cur_fid = current_folder_id.get();
-                            let breadcrumbs: Vec<(String, String)> = cur_fid
-                                .as_deref()
-                                .map(|fid| nb.folder_breadcrumbs(fid).into_iter().map(|f| (f.id.clone(), f.name.clone())).collect())
-                                .unwrap_or_default();
 
                             let folders: Vec<NotebookFolder> = nb
                                 .ordered_child_folders(cur_fid.as_deref())
@@ -870,112 +1060,8 @@ pub fn NotebookLibrary(
                                 Vec::new()
                             };
 
-                            let p_bc_root = Arc::clone(&persist_body);
                             view! {
                                 <div class="wb-lib-browser">
-                                    <nav class="wb-lib-breadcrumbs" aria-label="Folder path">
-                                        <button
-                                            type="button"
-                                            class=if cur_fid.is_none() { "wb-lib-crumb current" } else { "wb-lib-crumb" }
-                                            on:click=move |_| current_folder_id.set(None)
-                                            on:dragover=move |ev: web_sys::DragEvent| {
-                                                if drag_item.get_untracked().is_some() {
-                                                    ev.prevent_default();
-                                                }
-                                            }
-                                            on:drop=move |ev: web_sys::DragEvent| {
-                                                let Some((sk, sid)) = drag_item.get_untracked() else { return };
-                                                ev.prevent_default();
-                                                drag_item.set(None);
-                                                drop_target.set(None);
-                                                let ts = now_ms();
-                                                let mut changed = false;
-                                                notebook.update(|nb_m| {
-                                                    match sk {
-                                                        LibDragKind::Folder => {
-                                                            changed = nb_m.move_folder(&sid, None, FolderMovePosition::Inside, ts);
-                                                        }
-                                                        LibDragKind::Book => {
-                                                            if let Some(b) = nb_m.notebooks.iter_mut().find(|b| b.id == sid) {
-                                                                if b.folder_id.is_some() {
-                                                                    b.folder_id = None;
-                                                                    b.updated_at = ts;
-                                                                    changed = true;
-                                                                }
-                                                            }
-                                                            if changed {
-                                                                for p in nb_m.pages.iter_mut().filter(|p| p.notebook_id.as_deref() == Some(sid.as_str())) {
-                                                                    p.folder_id = None;
-                                                                }
-                                                                nb_m.updated_at = ts;
-                                                            }
-                                                        }
-                                                    }
-                                                });
-                                                if changed {
-                                                    notebook.with_untracked(|nb_m| p_bc_root(nb_m));
-                                                }
-                                            }
-                                        >
-                                            <Icon kind=IconKind::BookOpen size=13 />
-                                            <span>"Library"</span>
-                                        </button>
-                                        {breadcrumbs.into_iter().map(|(fid, fname)| {
-                                            let is_last = cur_fid.as_deref() == Some(fid.as_str());
-                                            let fid_click = fid.clone();
-                                            let fid_over = fid.clone();
-                                            let fid_drop = fid.clone();
-                                            let p_crumb = Arc::clone(&persist_body);
-                                            view! {
-                                                <span class="wb-lib-crumb-sep">"/"</span>
-                                                <button
-                                                    type="button"
-                                                    class=if is_last { "wb-lib-crumb current" } else { "wb-lib-crumb" }
-                                                    on:click=move |_| current_folder_id.set(Some(fid_click.clone()))
-                                                    on:dragover=move |ev: web_sys::DragEvent| {
-                                                        if let Some((sk, sid)) = drag_item.get_untracked() {
-                                                            if sk == LibDragKind::Folder && sid == fid_over { return; }
-                                                            ev.prevent_default();
-                                                        }
-                                                    }
-                                                    on:drop=move |ev: web_sys::DragEvent| {
-                                                        let Some((sk, sid)) = drag_item.get_untracked() else { return };
-                                                        ev.prevent_default();
-                                                        drag_item.set(None);
-                                                        drop_target.set(None);
-                                                        let ts = now_ms();
-                                                        let mut changed = false;
-                                                        notebook.update(|nb_m| match sk {
-                                                            LibDragKind::Folder => {
-                                                                changed = nb_m.move_folder(&sid, Some(&fid_drop), FolderMovePosition::Inside, ts);
-                                                            }
-                                                            LibDragKind::Book => {
-                                                                if let Some(b) = nb_m.notebooks.iter_mut().find(|b| b.id == sid) {
-                                                                    if b.folder_id.as_deref() != Some(fid_drop.as_str()) {
-                                                                        b.folder_id = Some(fid_drop.clone());
-                                                                        b.updated_at = ts;
-                                                                        changed = true;
-                                                                    }
-                                                                }
-                                                                if changed {
-                                                                    for p in nb_m.pages.iter_mut().filter(|p| p.notebook_id.as_deref() == Some(sid.as_str())) {
-                                                                        p.folder_id = Some(fid_drop.clone());
-                                                                    }
-                                                                    nb_m.updated_at = ts;
-                                                                }
-                                                            }
-                                                        });
-                                                        if changed {
-                                                            notebook.with_untracked(|nb_m| p_crumb(nb_m));
-                                                        }
-                                                    }
-                                                >
-                                                    <span>{fname}</span>
-                                                </button>
-                                            }
-                                        }).collect_view()}
-                                    </nav>
-
                                     {if folders.is_empty() && books.is_empty() && loose_pages.is_empty() {
                                         view! {
                                             <div class="wb-lib-empty">
@@ -1453,6 +1539,7 @@ pub fn NotebookLibrary(
                                 }.into_any();
                             }
                             view! {
+                                <div class="wb-lib-sections">
                                 <div class="wb-lib-grid">
                                     {notes.into_iter().map(|p| {
                                         let pid = p.id.clone();
@@ -1493,6 +1580,7 @@ pub fn NotebookLibrary(
                                             </div>
                                         }
                                     }).collect_view()}
+                                    </div>
                                 </div>
                             }.into_any()
                         }),
@@ -1578,7 +1666,7 @@ pub fn NotebookLibrary(
                         }),
                     }
                 }}
-            </main>
+            </div>
         </div>
     }
 }

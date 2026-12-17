@@ -1441,14 +1441,20 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .header-inner {
     min-height: 46px;
     padding: 2px max(6px, env(safe-area-inset-left), env(safe-area-inset-right));
-    gap: 4px;
+    gap: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    grid-template-columns: none;
   }
+  .header-inner .brand { flex: 0 1 auto; min-width: 0; }
   .brand { gap: 5px; }
   .brand-copy { font-size: 13px; }
   .brand-icon { width: 24px; height: 24px; }
   .brand-icon svg { width: 14px; height: 14px; }
-  .header-inner .segmented.mode-nav { justify-self: center; }
+  .header-inner .segmented.mode-nav { flex: 0 0 auto; }
   .header-inner .mode-nav button { min-height: 36px; padding-inline: 7px; }
+  .header-inner .header-actions { flex: 0 0 auto; }
   .header-actions { min-width: 0; flex-wrap: nowrap; gap: 3px; }
   .header-inner .header-actions .icon-button {
     width: 32px;
@@ -1505,6 +1511,13 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   /* The account popover is measured and fixed-positioned from the account
      chip in JSX (centered on it, clamped to the viewport) — no per-breakpoint
      placement needed here. */
+}
+
+@media (max-width: 480px) {
+  /* Portrait phones: icon-only Dashboard nav and avatar-only account pill so
+     the brand, nav, and right-side header controls never crowd or clip. */
+  .header-nav-label { display: none; }
+  .header-sync-cloud-icon { display: none; }
 }
 
 /* Touch keyboards: iOS Safari zooms the page when a focused control's font
@@ -5850,6 +5863,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   color: var(--ink);
   font-size: 12px;
   outline: none;
+  user-select: text;
 }
 .wb-tree-select {
   max-width: 82px;
@@ -5985,6 +5999,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  position: relative;
   pointer-events: auto;
 }
 
@@ -6224,6 +6239,130 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-size: 10.5px;
   font-weight: 600;
   color: var(--secondary);
+}
+.wb-menu-item:focus:not(:focus-visible) {
+  outline: none;
+}
+.wb-menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.wb-menu-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.wb-menu-flyout {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: calc(244px + 10px);
+  width: 268px;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 96;
+  font-size: 12px;
+}
+.wb-menu-flyout-back {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-menu-flyout-back:hover {
+  background: var(--muted);
+}
+.wb-menu-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.wb-menu-toggle-row:hover {
+  background: var(--muted);
+}
+.wb-menu-toggle-row.is-on .wb-menu-toggle-label {
+  font-weight: 500;
+}
+.wb-menu-toggle-label {
+  line-height: 1.3;
+  user-select: none;
+}
+.wb-menu-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 17px;
+}
+.wb-menu-switch-input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.wb-menu-switch-track {
+  position: relative;
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: background 150ms ease;
+}
+.wb-menu-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 20, 29, 0.22);
+  transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.wb-menu-switch-input:checked + .wb-menu-switch-track {
+  background: var(--accent);
+}
+.wb-menu-switch-input:checked + .wb-menu-switch-track .wb-menu-switch-thumb {
+  transform: translateX(13px);
+}
+.wb-menu-switch-input:focus-visible + .wb-menu-switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.wb-menu-flyout .wb-menu-flyout-more {
+  margin-top: 3px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 6px 6px;
+  font-size: 11.5px;
+  color: var(--secondary);
+}
+.wb-menu-flyout .wb-menu-flyout-more:hover {
+  color: var(--ink);
+  background: var(--muted);
 }
 .wb-pen-dialog {
   padding: 0;
@@ -6617,59 +6756,80 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-lib-shell {
   width: 100%;
   height: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg, var(--surface));
+  background: var(--canvas);
   color: var(--ink);
   overflow: hidden;
 }
 .wb-lib-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
-  padding: 14px 20px;
+  gap: 6px 8px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
   flex-shrink: 0;
+  min-width: 0;
 }
-.wb-lib-header-left {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 16px;
+/* Single-line toolbar flow: brand + tabs + path on the left, search + sync + io + create actions on the right */
+.wb-lib-brand { order: 1; }
+.wb-lib-tabs { order: 2; }
+.wb-lib-header > .wb-lib-breadcrumbs {
+  order: 3;
+  min-width: 0;
+  max-width: 240px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.wb-lib-header > .wb-lib-breadcrumbs::-webkit-scrollbar { display: none; }
+.wb-lib-header > .wb-lib-subbar-note { order: 3; }
+.wb-lib-search { order: 4; }
+.wb-lib-header > .wb-lib-btn { order: 5; width: 30px; padding: 0; justify-content: center; }
+.wb-lib-header > .wb-sidebar-io-wrap { order: 6; }
+.wb-lib-header > .wb-sidebar-io-wrap > .wb-lib-btn { width: 30px; padding: 0; justify-content: center; }
+.wb-lib-header > .wb-lib-header-actions { order: 7; }
 .wb-lib-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.wb-lib-brand > svg {
+  color: var(--accent);
 }
 .wb-lib-brand h1 {
   margin: 0;
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 700;
+  white-space: nowrap;
 }
 .wb-lib-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 9px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
   background: var(--muted);
   border: 1px solid var(--line);
+  flex-shrink: 0;
 }
 .wb-lib-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--secondary);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 .wb-lib-tab.active {
@@ -6688,40 +6848,81 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-lib-header-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.wb-lib-subbar-note {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--secondary);
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .wb-lib-search {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 8px;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--muted);
-  min-width: 210px;
+  flex: 1 1 210px;
+  max-width: 340px;
+  min-width: 170px;
+  margin-left: auto;
+  transition: border-color var(--t), background var(--t), box-shadow var(--t);
+}
+.wb-lib-search:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .wb-lib-search input {
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--ink);
-  font-size: 12.5px;
+  flex: 1 1 auto;
   width: 100%;
   min-width: 0;
+  border: 0 !important;
+  outline: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--ink);
+  font-size: 12.5px;
+  height: auto;
+  min-height: 0;
+  padding: 0 !important;
+  margin: 0;
+  user-select: text;
 }
 .wb-lib-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: 8px;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background var(--t), border-color var(--t), color var(--t);
+}
+.wb-lib-header .wb-lib-btn {
+  height: 30px;
+  padding: 0 9px;
+}
+.wb-lib-header > .wb-lib-btn,
+.wb-lib-header > .wb-sidebar-io-wrap > .wb-lib-btn {
+  width: 30px;
+  padding: 0;
 }
 .wb-lib-btn:hover {
   background: var(--muted);
@@ -6749,11 +6950,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   min-height: 0;
   overflow-y: auto;
   padding: 20px;
+  overscroll-behavior-y: contain;
 }
 .wb-lib-browser,
 .wb-lib-sections,
 .wb-lib-search-results {
-  max-width: 1160px;
+  width: 100%;
+  max-width: 1200px;
+  min-width: 0;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -6769,13 +6973,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
-  border-radius: 7px;
+  padding: 3px 8px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--secondary);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 .wb-lib-crumb:hover {
@@ -6807,14 +7013,16 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 .wb-lib-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
 }
 .wb-lib-card {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 10px;
+  width: 100%;
+  min-width: 0;
   padding: 13px 14px;
   border-radius: 11px;
   border: 1px solid var(--line);
@@ -6839,6 +7047,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   gap: 8px;
   min-width: 0;
 }
+.wb-lib-card-head > svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
 .wb-lib-card-name {
   font-size: 13.5px;
   font-weight: 600;
@@ -6860,6 +7072,11 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   gap: 4px;
   padding-top: 6px;
   border-top: 1px solid var(--line);
+}
+.wb-lib-card-actions .wb-tree-mini-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
 }
 .wb-lib-empty {
   max-width: 420px;
@@ -6905,12 +7122,105 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-size: 13px;
   color: var(--secondary);
 }
+.wb-lib-header .wb-sidebar-io-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.wb-lib-header .wb-sidebar-io-menu {
+  top: calc(100% + 6px);
+  left: auto;
+  right: 0;
+  width: 244px;
+  max-width: calc(100vw - 20px);
+}
+.wb-lib-header .wb-lib-create-wrap {
+  position: relative;
+  display: flex;
+  flex-shrink: 0;
+}
+.wb-lib-header .wb-lib-create-wrap > .wb-lib-btn {
+  width: 100%;
+  justify-content: center;
+}
+.wb-lib-header .wb-lib-create-menu {
+  top: calc(100% + 6px);
+  left: auto;
+  right: 0;
+  width: 208px;
+  max-width: calc(100vw - 20px);
+  z-index: 90;
+}
+
+/* Notebook Library responsive breakpoints: multi-column cards on wide landscape,
+   2-col on portrait tablets, 1-col on phones, with stacked header rows. */
+@media (max-width: 1099px) {
+  .wb-lib-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .wb-lib-main { padding: 16px; }
+  .wb-lib-header { padding-inline: 16px; }
+}
+@media (max-width: 768px) {
+  .wb-lib-header {
+    padding: 8px 12px;
+    row-gap: 8px;
+  }
+  .wb-lib-brand { order: 1; margin-right: auto; }
+  .wb-lib-header > .wb-lib-btn { order: 2; }
+  .wb-lib-header > .wb-sidebar-io-wrap { order: 3; }
+  .wb-lib-tabs { order: 4; flex: 0 0 100%; }
+  .wb-lib-tabs .wb-lib-tab { flex: 1 1 0; justify-content: center; min-width: 0; height: 30px; }
+  .wb-lib-search { order: 5; flex: 0 0 100%; max-width: none; min-width: 0; height: 36px; margin-left: 0; }
+  .wb-lib-btn { min-height: 36px; }
+  .wb-lib-header > .wb-lib-btn,
+  .wb-lib-header > .wb-sidebar-io-wrap > .wb-lib-btn { width: 36px; height: 36px; }
+  .wb-lib-header > .wb-lib-header-actions {
+    order: 6;
+    flex: 0 0 100%;
+    width: 100%;
+    margin-left: 0;
+  }
+  .wb-lib-header .wb-lib-create-wrap {
+    flex: 1 1 auto;
+  }
+  .wb-lib-header .wb-lib-create-wrap .wb-lib-btn {
+    height: 36px;
+    justify-content: center;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .wb-lib-header .wb-lib-create-menu {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: calc(100vw - 24px);
+  }
+  .wb-lib-header > .wb-lib-breadcrumbs,
+  .wb-lib-header > .wb-lib-subbar-note {
+    order: 7;
+    flex: 0 0 100%;
+    max-width: none;
+  }
+  .wb-lib-main { padding: 14px 14px 22px; }
+  .wb-lib-card-actions { justify-content: flex-start; }
+  .wb-lib-card-actions .wb-tree-mini-btn { width: 34px; height: 34px; border-radius: 7px; flex-shrink: 0; }
+}
+@media (max-width: 639px) {
+  .wb-lib-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+}
+@media (max-width: 479px) {
+  .wb-lib-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 400px) {
+  .wb-lib-header .wb-lib-create-wrap .wb-lib-btn span { display: none; }
+}
+@media (hover: none) and (pointer: coarse) {
+  .wb-lib-search input { font-size: 16px; }
+}
 .wb-pages-popover {
   position: absolute;
   top: calc(100% + 8px);
   left: 0;
   width: min(280px, calc(100vw - 24px));
-  max-height: min(65vh, 440px);
+  max-height: min(62dvh, calc(100dvh - 130px));
   border-radius: 12px;
   border: 1px solid var(--line);
   background: var(--surface);
@@ -7870,13 +8180,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 /* Narrow desktop windows (landscape <= 960px): slide-over sidebar + compact top toolbar */
 @media (max-width: 960px) and (orientation: landscape) {
   .wb-sidebar {
-    position: absolute;
+    position: fixed;
     top: 0;
     left: 0;
     bottom: 0;
     width: min(290px, calc(100% - 40px));
     max-width: 86vw;
-    z-index: 45;
+    z-index: 90;
+    overflow-y: auto;
+    scrollbar-width: thin;
     box-shadow: var(--shadow-lg);
   }
   .wb-topbar {
@@ -7922,13 +8234,16 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
    ========================================================================== */
 @media (orientation: portrait), (max-width: 768px) {
   .wb-sidebar {
-    position: absolute;
+    position: fixed;
     top: 0;
     left: 0;
     bottom: 0;
-    width: min(296px, calc(100% - 36px));
+    width: min(320px, calc(100vw - 56px));
     max-width: 86vw;
-    z-index: 65;
+    z-index: 90;
+    padding-top: env(safe-area-inset-top, 0px);
+    overflow-y: auto;
+    scrollbar-width: thin;
     box-shadow: var(--shadow-lg);
   }
   .wb-topbar {
@@ -7953,6 +8268,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     max-width: min(148px, 34vw);
     gap: 4px;
     z-index: 42;
+    pointer-events: auto;
   }
   .wb-top-right {
     grid-column: 3;
@@ -8031,9 +8347,18 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     z-index: 41;
+    pointer-events: auto;
   }
   .wb-bottom-left::-webkit-scrollbar {
     display: none;
+  }
+  /* Ensure every chrome control stays tappable under the pointer-events:none topbar overlay */
+  .wb-pill-group,
+  .wb-pill-btn,
+  .wb-ctrl-btn,
+  .wb-menu-icon-btn {
+    pointer-events: auto;
+    touch-action: manipulation;
   }
   /* Stage-level Zoom popover opens cleanly below Row 1 without clipping or overlap */
   .wb-zoom-menu {
@@ -8066,17 +8391,19 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     font-size: 12px;
     flex-shrink: 0;
   }
-  /* Minimap & mode banners float cleanly above the single bottom dock */
+  /* Minimap & mode banners float cleanly above the bottom tool bars */
   .wb-bottom-right {
-    bottom: 66px;
+    bottom: calc(122px + env(safe-area-inset-bottom, 0px));
     right: 10px;
     gap: 6px;
   }
   .wb-eraser-bar {
-    top: 112px;
+    top: auto;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
     left: 50%;
     transform: translateX(-50%);
-    max-width: calc(100% - 16px);
+    width: fit-content;
+    max-width: calc(100vw - 16px);
     overflow-x: auto;
     scrollbar-width: none;
     white-space: nowrap;
@@ -8094,12 +8421,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     scrollbar-width: none;
   }
   .wb-scroll-back-pill {
-    bottom: 68px;
+    bottom: calc(122px + env(safe-area-inset-bottom, 0px));
     padding: 6px 12px;
     font-size: 11.5px;
   }
   .wb-ctx-toast {
-    bottom: 70px;
+    bottom: calc(122px + env(safe-area-inset-bottom, 0px));
     max-width: calc(100% - 24px);
     text-align: center;
   }
@@ -8124,28 +8451,29 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   }
 }
 
-/* Tablets & Phones ONLY (touch devices + portrait tablets/phones; never PC/laptop):
-   Revamped spacious horizontal formatting toolbar for stroke/style properties */
-@media (hover: none) and (pointer: coarse), (orientation: portrait) and (max-width: 1180px), (max-width: 768px) {
+/* Tablets & Phones ONLY (touch devices + portrait tablets/phones + phone landscape; never PC/laptop):
+   Modern GoodNotes/Freeform-style floating capsule toolbar for stroke/style properties */
+@media (hover: none) and (pointer: coarse), (orientation: portrait) and (max-width: 1180px), (max-width: 960px) {
   .wb-props {
     position: absolute;
-    top: 56px;
-    left: 8px;
-    right: 8px;
-    bottom: auto;
+    top: auto;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    left: 0;
+    right: 0;
     transform: none;
-    width: auto;
-    max-width: calc(100% - 16px);
-    min-height: 46px;
+    width: fit-content;
+    max-width: calc(100vw - 16px);
+    min-height: 42px;
     height: auto;
     max-height: none;
     margin: 0 auto;
-    padding: 6px 12px;
+    padding: 5px 12px;
     border-radius: 14px;
     z-index: 35;
-    border: 1px solid color-mix(in srgb, var(--line) 90%, transparent);
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
     background: color-mix(in srgb, var(--surface) 97%, transparent);
-    box-shadow: var(--shadow-lg);
+    contain: none;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.06);
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -8155,7 +8483,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     -webkit-overflow-scrolling: touch;
     scroll-snap-type: x proximity;
     scrollbar-width: none;
-    gap: 10px;
+    gap: 8px;
   }
   .wb-props::-webkit-scrollbar {
     display: none;
@@ -8167,42 +8495,55 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     gap: 8px;
     flex-shrink: 0;
     scroll-snap-align: start;
-    padding-right: 12px;
-    border-right: 1px solid var(--line);
+    padding-right: 10px;
+    border-right: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
   }
   .wb-props .wb-prop-group:last-child {
     border-right: none;
     padding-right: 0;
   }
   .wb-props .wb-prop-label {
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
-    letter-spacing: 0.01em;
+    letter-spacing: 0.02em;
+    color: var(--secondary);
     margin-bottom: 0;
     white-space: nowrap;
-    gap: 5px;
+    gap: 4px;
     flex-shrink: 0;
+  }
+  .wb-props .wb-prop-label span + span {
+    color: var(--accent);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
   .wb-props .wb-swatches {
     display: flex;
     flex-wrap: nowrap;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     flex-shrink: 0;
   }
   .wb-props .wb-swatch,
   .wb-props .wb-color-trigger {
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
-    min-height: 32px;
-    border-radius: 9px;
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    min-height: 22px;
+    border-radius: 999px;
     flex-shrink: 0;
     touch-action: manipulation;
+    transition: transform 120ms ease, box-shadow 120ms ease;
+  }
+  .wb-props .wb-swatches > .wb-swatch.active,
+  .wb-props .wb-swatches > .wb-color-trigger.open {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--accent);
+    transform: scale(1.06);
   }
   .wb-props .wb-swatch-sep {
-    height: 22px;
-    margin: 0 2px;
+    height: 16px;
+    margin: 0 1px;
     flex-shrink: 0;
   }
   .wb-props .wb-seg {
@@ -8210,52 +8551,182 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     flex-wrap: nowrap;
     flex-shrink: 0;
     width: auto;
-    gap: 3px;
+    gap: 2px;
     padding: 2px;
-    border-radius: 10px;
+    border-radius: 999px;
+    background: var(--muted);
   }
   .wb-props .wb-seg-btn {
-    height: 36px;
-    min-height: 36px;
-    min-width: 36px;
-    padding: 0 10px;
-    border-radius: 8px;
-    font-size: 12px;
+    height: 28px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-size: 11px;
     flex-shrink: 0;
     touch-action: manipulation;
   }
   .wb-props .wb-width-slider-row {
     margin-top: 0;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
   .wb-props input[type="range"] {
-    width: 92px;
-    height: 32px;
+    -webkit-appearance: none;
+    appearance: none;
+    width: 72px;
+    height: 16px;
+    background: transparent;
     flex-shrink: 0;
+  }
+  .wb-props input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+  .wb-props input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -6px;
+    border-radius: 999px;
+    background: var(--accent);
+    border: 2.5px solid var(--surface);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+  }
+  .wb-props input[type="range"]::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+  .wb-props input[type="range"]::-moz-range-thumb {
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+    background: var(--accent);
+    border: 2.5px solid var(--surface);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
   }
   .wb-props .wb-brush-num {
-    width: 46px;
-    height: 34px;
+    width: 36px;
+    height: 26px;
     border-radius: 8px;
-    font-size: 12px;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    padding: 0 2px;
     flex-shrink: 0;
+    -moz-appearance: textfield;
+    appearance: textfield;
   }
-}
-
-/* Landscape touch tablets: place 1-row ribbon neatly under the top tool dock */
-@media (hover: none) and (pointer: coarse) and (orientation: landscape) {
-  .wb-props {
-    top: 58px;
-    width: fit-content;
-    left: 50%;
-    right: auto;
-    transform: translateX(-50%);
+  .wb-props .wb-brush-num::-webkit-inner-spin-button,
+  .wb-props .wb-brush-num::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  /* Eraser mode bar: matching floating capsule with roomy touch targets */
+  .wb-eraser-bar {
+    padding: 6px 10px;
+    border-radius: 16px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: color-mix(in srgb, var(--surface) 94%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.06);
+    gap: 8px;
+  }
+  .wb-eraser-btn {
+    height: 34px;
+    min-height: 34px;
+    min-width: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    gap: 6px;
+    touch-action: manipulation;
+  }
+  .wb-eraser-btn.active {
+    background: var(--accent);
+    color: #ffffff;
+    border-color: transparent;
+    box-shadow: var(--shadow-xs);
+  }
+  .wb-eraser-size {
+    height: 34px;
+    font-size: 11.5px;
+    gap: 8px;
+  }
+  .wb-eraser-size input[type="range"] {
+    width: 90px;
+    height: 28px;
+  }
+  /* Stage-level floating color popover on touch layouts: escapes the strip's
+     overflow/rounding (contain & backdrop-filter reset above) and floats cleanly
+     above the bottom bar, centered, never clipped */
+  .wb-color-popover {
+    position: fixed;
+    bottom: calc(114px + env(safe-area-inset-bottom, 0px));
+    top: auto;
+    left: 0;
+    right: 0;
+    margin: 0 auto;
+    width: min(268px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: min(52dvh, calc(100dvh - 210px));
+    overflow-y: auto;
+    scrollbar-width: thin;
+    border-radius: 14px;
+    z-index: 60;
+    box-shadow: var(--shadow-lg);
+  }
+  .wb-color-popover .wb-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    justify-self: center;
+  }
+  .wb-color-popover .wb-swatch.active {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    box-shadow: none;
+    transform: none;
+  }
+  .wb-color-popover .wb-shade-btn {
+    height: 26px;
+    border-radius: 7px;
+  }
+  .wb-color-popover .wb-hex-input {
+    font-size: 16px;
+    height: 32px;
+  }
+  .wb-color-popover .wb-color-picker {
+    width: 30px;
+    height: 30px;
   }
 }
 
 /* Compact Phones (<= 560px) */
 @media (max-width: 560px) {
+  /* Pen & Stylus drill-down on phones only (tablets keep the side flyout):
+     swaps in place of the parent menu so toggles never clip off-screen */
+  .wb-menu-wrap.flyout-open > .wb-menu {
+    display: none;
+  }
+  .wb-menu-flyout {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    left: auto;
+    width: min(300px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: min(60dvh, calc(100dvh - 140px));
+    overflow-y: auto;
+    scrollbar-width: thin;
+    z-index: 97;
+  }
+  .wb-menu-flyout-back {
+    display: inline-flex;
+  }
   .wb-status-badge {
     display: none;
   }
@@ -8276,9 +8747,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   }
   .wb-bottom-left {
     top: 8px;
-    left: 50px;
-    right: 50px;
-    height: 42px;
+    left: 88px;
+    right: 48px;
+    height: 40px;
+    justify-content: flex-start;
     gap: 4px;
   }
   .wb-pill-group {
@@ -8321,32 +8793,47 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     right: 8px;
   }
   .wb-props {
-    top: 48px;
-    max-width: calc(100% - 16px);
-    padding: 7px 10px;
-    gap: 10px;
-    border-radius: 14px;
+    max-width: calc(100vw - 16px);
+    padding: 4px 10px;
+    gap: 6px;
+    border-radius: 12px;
+  }
+  /* De-congest phone strip: hide descriptive labels, keep the crisp value chip */
+  .wb-props .wb-prop-label:not(:has(> span)) {
+    display: none;
+  }
+  .wb-props .wb-prop-label > span:first-child {
+    display: none;
+  }
+  .wb-props .wb-prop-label span + span {
+    background: var(--muted);
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 11px;
   }
   .wb-props .wb-prop-group {
-    gap: 6px;
-    padding-right: 10px;
+    gap: 5px;
+    padding-right: 7px;
   }
   .wb-props .wb-swatch,
   .wb-props .wb-color-trigger {
-    width: 24px;
-    height: 24px;
+    width: 20px;
+    height: 20px;
+    min-width: 20px;
+    min-height: 20px;
   }
   .wb-props .wb-seg-btn {
-    height: 30px;
-    min-height: 30px;
-    min-width: 30px;
+    height: 26px;
+    min-height: 26px;
+    min-width: 26px;
     padding: 0 6px;
   }
   .wb-props input[type="range"] {
-    width: 72px;
+    width: 64px;
   }
-  .wb-eraser-bar {
-    top: 48px;
+  .wb-props .wb-brush-num {
+    width: 32px;
+    height: 24px;
   }
   .wb-sidebar {
     width: min(280px, calc(100% - 28px));
@@ -8369,5 +8856,154 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     min-width: 33px;
     font-size: 10.5px;
   }
+}
+
+/* ==========================================================================
+   Lightweight Compositor-Only Panel Entrance Transitions (0% idle CPU/GPU)
+   Uses opacity + individual `translate` property so `transform`-positioned
+   popovers (zoom menu, color sheet) never shift; runs once on mount only.
+   ========================================================================== */
+@keyframes wb-pop-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+@keyframes wb-pop-in-up {
+  from {
+    opacity: 0;
+    translate: 0 5px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+@keyframes wb-pop-in-left {
+  from {
+    opacity: 0;
+    translate: 6px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+.wb-menu:not(.wb-more-menu),
+.wb-ctx-menu,
+.wb-ctx-submenu,
+.wb-pages-popover,
+.wb-color-popover,
+.wb-pen-dialog[open] {
+  animation: wb-pop-in 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.wb-more-menu {
+  animation: wb-pop-in-up 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.wb-menu-flyout {
+  animation: wb-pop-in-left 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wb-menu,
+  .wb-more-menu,
+  .wb-menu-flyout,
+  .wb-ctx-menu,
+  .wb-ctx-submenu,
+  .wb-pages-popover,
+  .wb-color-popover,
+  .wb-pen-dialog[open] {
+    animation: none;
+  }
+}
+
+/* Real-time Notebook Cloud Sync status row inside UserProfile modal */
+@keyframes wb-sync-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+.wb-profile-sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.wb-profile-sync-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.wb-profile-sync-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.wb-profile-sync-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.wb-profile-sync-sub {
+  font-size: 11px;
+  color: var(--secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wb-profile-sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--secondary);
+}
+.wb-profile-sync-dot.is-synced {
+  background: var(--positive);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--positive) 18%, transparent);
+}
+.wb-profile-sync-dot.is-syncing {
+  background: var(--accent);
+  animation: wb-sync-pulse 1.1s ease-in-out infinite;
+}
+.wb-profile-sync-dot.is-error {
+  background: var(--danger);
+}
+.wb-profile-sync-dot.is-offline {
+  background: var(--warning);
+}
+.wb-profile-sync-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.wb-profile-sync-badge.is-synced,
+.wb-profile-sync-badge.is-idle {
+  color: var(--positive);
+  background: var(--positive-soft);
+}
+.wb-profile-sync-badge.is-syncing {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.wb-profile-sync-badge.is-error {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.wb-profile-sync-badge.is-offline {
+  color: var(--warning);
+  background: var(--warning-soft);
 }
 "##;

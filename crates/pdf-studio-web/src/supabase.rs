@@ -1187,8 +1187,82 @@ thread_local! {
     static CLIENT_SESSION_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     static WHITEBOARD_RT_STATE: RefCell<Option<(String, wasm_bindgen::JsValue, Option<i32>)>> =
         RefCell::new(None);
+    static RT_LAST_INCOMING_MS: RefCell<u64> = RefCell::new(0);
     static UPLOADED_WB_ASSETS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::new());
+    static NOTEBOOK_SYNC_SIG: RefCell<Option<RwSignal<NotebookSyncSnapshot>>> = RefCell::new(None);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotebookSyncState {
+    Idle,
+    Syncing,
+    Synced,
+    Error,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotebookSyncSnapshot {
+    pub state: NotebookSyncState,
+    pub last_synced_ms: u64,
+    pub detail: Option<String>,
+}
+
+impl Default for NotebookSyncSnapshot {
+    fn default() -> Self {
+        Self {
+            state: NotebookSyncState::Idle,
+            last_synced_ms: 0,
+            detail: None,
+        }
+    }
+}
+
+/// Shared reactive signal tracking real-time Whiteboard/Notebook cloud sync state
+/// so `UserProfile` reflects live syncing / synced / error / offline status from any screen.
+pub fn use_notebook_sync_status() -> RwSignal<NotebookSyncSnapshot> {
+    NOTEBOOK_SYNC_SIG.with(|slot| {
+        if let Some(sig) = *slot.borrow() {
+            sig
+        } else {
+            let sig = RwSignal::new(NotebookSyncSnapshot::default());
+            *slot.borrow_mut() = Some(sig);
+            sig
+        }
+    })
+}
+
+pub fn set_notebook_sync_status(state: NotebookSyncState, detail: Option<String>) {
+    let sig = use_notebook_sync_status();
+    let prev_synced = sig.try_get_untracked().map(|s| s.last_synced_ms).unwrap_or(0);
+    let last_synced_ms = if state == NotebookSyncState::Synced {
+        let now = now_ms();
+        if now > 0 { now } else { prev_synced }
+    } else {
+        prev_synced
+    };
+    let _ = sig.try_set(NotebookSyncSnapshot {
+        state,
+        last_synced_ms,
+        detail,
+    });
+}
+
+pub fn format_sync_ago(ts_ms: u64, now_ms: u64) -> String {
+    if ts_ms == 0 || now_ms < ts_ms {
+        return "just now".to_string();
+    }
+    let secs = (now_ms - ts_ms) / 1000;
+    if secs < 5 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3600)
+    }
 }
 
 fn get_client_session_id() -> String {
@@ -2119,6 +2193,7 @@ fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<
     let ws_open = ws.clone();
     let topic_open = topic.clone();
     let onopen = Closure::<dyn FnMut()>::new(move || {
+        RT_LAST_INCOMING_MS.with(|s| *s.borrow_mut() = now_ms());
         let token = get_access_token().unwrap_or_default();
         let join = serde_json::json!({
             "topic": topic_open,
@@ -2145,6 +2220,7 @@ fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<
     let uid_msg = uid.clone();
     let my_sender = get_client_session_id();
     let onmsg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+        RT_LAST_INCOMING_MS.with(|s| *s.borrow_mut() = now_ms());
         if let Some(txt) = ev.data().as_string() {
             if txt.contains("\"notebook_updated\"") && txt.contains("\"broadcast\"") {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
@@ -2211,7 +2287,28 @@ fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<
     onclose.forget();
 
     let ws_hb = ws.clone();
+    let uid_hb = uid.clone();
+    let cb_hb = on_remote_update.clone();
     let hb_cb = Closure::<dyn FnMut()>::new(move || {
+        // Dead-socket watchdog: if no inbound traffic (heartbeat replies included)
+        // arrived for 45s — device sleep, NAT drop without a close event — force a
+        // clean reconnect so remote-device broadcasts keep flowing in real time.
+        let stale = RT_LAST_INCOMING_MS.with(|s| now_ms().saturating_sub(*s.borrow()) > 45_000);
+        if stale {
+            let still_active = WHITEBOARD_RT_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|(active_uid, active_ws, _)| {
+                        active_uid == &uid_hb && js_sys::Object::is(active_ws, &ws_hb)
+                    })
+            });
+            if still_active && is_online() {
+                let uid_next = uid_hb.clone();
+                let cb_next = cb_hb.clone();
+                connect_whiteboard_realtime_inner(uid_next, cb_next);
+                return;
+            }
+        }
         let hb = r#"{"topic":"phoenix","event":"heartbeat","payload":{},"ref":"hb"}"#;
         ws_send_json(&ws_hb, hb);
     });

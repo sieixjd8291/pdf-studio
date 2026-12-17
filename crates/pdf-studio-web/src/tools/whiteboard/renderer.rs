@@ -745,9 +745,12 @@ pub fn interactive_canvas_dpr(css_w: f64, css_h: f64) -> f64 {
         .unwrap_or(1.0);
     let area = (css_w.max(1.0)) * (css_h.max(1.0));
     // Scene, ink, cursor and the optional scene snapshot share the same DPR.
-    const MAX_LAYERED_PIXELS: f64 = 10_400_000.0;
+    const MAX_LAYERED_PIXELS: f64 = 16_000_000.0;
     let max_dpr = (MAX_LAYERED_PIXELS / (4.0 * area)).sqrt();
-    raw.min(max_dpr)
+    // Never render below native CSS resolution: a sub-1.0 DPR made strokes look
+    // soft/blurry on large PC monitors. Rendering stays dirty-driven (zero idle
+    // cost), so this floor only adds fill work on screens that under-rendered.
+    raw.min(max_dpr).max(1.0)
 }
 
 pub fn render_page_to_canvas(
@@ -779,7 +782,7 @@ pub fn render_page_to_canvas(
     let _ = js_sys::Reflect::set(
         ctx.as_ref(),
         &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("medium"),
+        &wasm_bindgen::JsValue::from_str("high"),
     );
 
     // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
