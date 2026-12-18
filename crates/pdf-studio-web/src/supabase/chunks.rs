@@ -265,6 +265,12 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
         storage::offload_notebook_media_in_place(ws);
         migrate_local_ids(ws).await;
         let mut m = db::manifest(ws, &local.tombstones);
+        // Monotonic manifest timestamp: never publish a manifest older than the remote
+        // one (e.g. device clock skew), or the pull-side `last_pushed_updated_at` guard
+        // would report NotModified forever and remote devices would stop seeing updates.
+        if let Some(b) = &base {
+            m.updated_at = m.updated_at.max(b.updated_at);
+        }
         let mut changes = Vec::new();
         for page in db::pages(ws) {
             let previous = base.as_ref().and_then(|b| b.page_hashes.get(&page.id));
@@ -313,11 +319,11 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             let data = gzip(&serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
             object(uid, INDEX, Some(&data)).await?;
             set_last_notebook_etag(uid, new_etag.clone());
-            set_last_pushed_updated_at(uid, m.updated_at);
+            set_last_pushed_updated_at(uid, m.updated_at.max(get_last_pushed_updated_at(uid).unwrap_or(0)));
             notify_whiteboard_realtime(uid, m.updated_at, Some(&new_etag));
         } else {
             set_last_notebook_etag(uid, new_etag.clone());
-            set_last_pushed_updated_at(uid, m.updated_at);
+            set_last_pushed_updated_at(uid, m.updated_at.max(get_last_pushed_updated_at(uid).unwrap_or(0)));
         }
         return Ok(CloudNotebookSaveOutcome {
             merged_remote: if did_merge_remote {

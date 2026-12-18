@@ -6240,6 +6240,11 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-weight: 600;
   color: var(--secondary);
 }
+.wb-menu-submenu {
+  display: flex;
+  flex-direction: column;
+  padding-left: 14px;
+}
 .wb-menu-item:focus:not(:focus-visible) {
   outline: none;
 }

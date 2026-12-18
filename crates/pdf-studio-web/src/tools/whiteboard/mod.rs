@@ -1211,6 +1211,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let space_down = RwSignal::new(false);
     let is_panning_ui = RwSignal::new(false);
     let show_menu = RwSignal::new(false);
+    let show_export_menu = RwSignal::new(false);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
     let pen_menu_open = RwSignal::new(false);
@@ -2134,6 +2135,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                     {
                                         let mut adopted = cloud_nb.clone();
                                         adopted.normalize_hierarchy(&cloud_tombs);
+                                        // First hydration on a device opens the last-edited page
+                                        if let Some(last_edited) =
+                                            adopted.pages.iter().max_by_key(|p| p.updated_at)
+                                        {
+                                            adopted.active_page_id = Some(last_edited.id.clone());
+                                        }
                                         adopted
                                     } else {
                                         merge_notebooks(local, &cloud_nb, &cloud_tombs)
@@ -2191,6 +2198,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                     scene_cache_sig.set_value(None);
                                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                                 }
+                            } else if local_dirty.get_value() {
+                                // Local edits landed during the pull: drop the fetched snapshot
+                                // (applying it now could clobber the fresh local state) and repush
+                                // immediately so the upload path merges remote into the fresher
+                                // local copy instead of waiting for the next timer tick.
+                                schedule_repush_inner();
                             }
                             if auth
                                 .user
@@ -2267,6 +2280,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             notebook.with_untracked(|cur|ws=merge_notebooks(cur,&ws,&tombs));
                         }
                         pending |= queued;
+                        // Open on the page that was last edited (max updated_at) instead of
+                        // the first page when (re)entering the whiteboard on this device.
+                        if let Some(last_edited) = ws.pages.iter().max_by_key(|p| p.updated_at) {
+                            ws.active_page_id = Some(last_edited.id.clone());
+                        }
                         page_tombstones.set_value(tombs);
                         refresh_known_element_ids(&ws);
                         notebook.set(ws);
@@ -3955,9 +3973,22 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
-                // Undo must never relocate the viewport: drop any in-flight pan frame
-                // so a stale pending camera can't be applied over the undone state.
-                pending_cam_undo.lock().unwrap().take();
+                // Undo must never relocate the viewport: flush any in-flight pan frame
+                // into the page camera instead of discarding it. Dropping it would snap
+                // the view back to an earlier pan position ("undo jumps the canvas").
+                if let Some((cx, cy, cz)) = pending_cam_undo.lock().unwrap().take() {
+                    notebook.update_untracked(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            p.camera.x = cx;
+                            p.camera.y = cy;
+                            p.camera.zoom = cz;
+                        }
+                    });
+                    let pct = (cz * 100.0).round() as i32;
+                    if live_zoom_pct.try_get_untracked() != Some(pct) {
+                        let _ = live_zoom_pct.try_set(pct);
+                    }
+                }
                 scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -4061,9 +4092,21 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
-                // Redo must never relocate the viewport either: drop any in-flight pan
-                // frame so a stale pending camera can't be applied over the redone state.
-                pending_cam_redo.lock().unwrap().take();
+                // Redo must never relocate the viewport either: flush any in-flight pan
+                // frame into the page camera instead of discarding it.
+                if let Some((cx, cy, cz)) = pending_cam_redo.lock().unwrap().take() {
+                    notebook.update_untracked(|nb| {
+                        if let Some(p) = nb.active_page_mut() {
+                            p.camera.x = cx;
+                            p.camera.y = cy;
+                            p.camera.zoom = cz;
+                        }
+                    });
+                    let pct = (cz * 100.0).round() as i32;
+                    if live_zoom_pct.try_get_untracked() != Some(pct) {
+                        let _ = live_zoom_pct.try_set(pct);
+                    }
+                }
                 scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -11079,6 +11122,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     on:click=move |_| {
                                         let _ = show_more_tools.try_set(false);
                                         let _ = show_zoom_menu.try_set(false);
+                                        let _ = show_export_menu.try_set(false);
                                         let mut opening = false;
                                         let _ = show_menu.try_update(|v| {
                                             *v = !*v;
@@ -11259,87 +11303,109 @@ pub fn WhiteboardView() -> impl IntoView {
                                             </button>
 
                                             <div class="wb-menu-sep" />
-                                            <div class="wb-menu-section-label">"Export & Import"</div>
                                             <button
                                                 type="button"
-                                                class="wb-menu-item"
-                                                on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    let page_opt = notebook
-                                                        .try_get_untracked()
-                                                        .and_then(|nb_u| nb_u.active_page().cloned());
-                                                    let dark = is_dark.try_get_untracked().unwrap_or(false);
-                                                    if let Some(p) = page_opt {
-                                                        let _ = ctx_toast.try_set(Some("Exporting PNG...".to_string()));
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            match export_page_png_data_url_async(&p, dark).await {
-                                                                Ok(url) => {
-                                                                    trigger_download_data_url(&url, &format!("{}.png", p.name.replace(' ', "_")));
-                                                                    let _ = ctx_toast.try_set(None);
-                                                                    toast.success("Exported PNG.");
-                                                                }
-                                                                Err(e) => {
-                                                                    let _ = ctx_toast.try_set(None);
-                                                                    toast.error(e);
-                                                                }
-                                                            }
-                                                        });
+                                                class=move || {
+                                                    if show_export_menu.get() {
+                                                        "wb-menu-item active"
+                                                    } else {
+                                                        "wb-menu-item"
                                                     }
                                                 }
-                                            >
-                                                <Icon kind=IconKind::Image size=14 />
-                                                <span>"Export canvas as PNG"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="wb-menu-item"
                                                 on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    if let Some(nb_u) = notebook.try_get_untracked() {
-                                                        if let Some(p) = nb_u.active_page() {
-                                                            let svg = export_page_to_svg(p, is_dark.try_get_untracked().unwrap_or(false));
-                                                            trigger_download_bytes(svg.as_bytes(), "image/svg+xml", &format!("{}.svg", p.name.replace(' ', "_")));
-                                                            toast.success("Exported SVG.");
-                                                        }
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Code2 size=14 />
-                                                <span>"Export canvas as SVG"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="wb-menu-item"
-                                                on:click=move |_| {
-                                                    let _ = show_menu.try_set(false);
-                                                    let page_opt = notebook
-                                                        .try_get_untracked()
-                                                        .and_then(|nb_u| nb_u.active_page().cloned());
-                                                    let dark = is_dark.try_get_untracked().unwrap_or(false);
-                                                    if let Some(p) = page_opt {
-                                                        let filename = format!("{}.pdf", p.name.replace(' ', "_"));
-                                                        let _ = ctx_toast.try_set(Some("Exporting high-res PDF...".to_string()));
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            match export_canvas_to_pdf_bytes_async(&p, dark, |msg| {
-                                                                let _ = ctx_toast.try_set(Some(msg.to_string()));
-                                                            }).await {
-                                                                Ok(bytes) => {
-                                                                    trigger_download_bytes(&bytes, "application/pdf", &filename);
-                                                                    let _ = ctx_toast.try_set(None);
-                                                                    toast.success("Exported Canvas PDF.");
-                                                                }
-                                                                Err(e) => {
-                                                                    let _ = ctx_toast.try_set(None);
-                                                                    toast.error(e);
-                                                                }
-                                                            }
-                                                        });
-                                                    }
+                                                    let _ = show_export_menu.try_update(|v| *v = !*v);
                                                 }
                                             >
                                                 <Icon kind=IconKind::FileText size=14 />
-                                                <span>"Export canvas as PDF"</span>
+                                                <span>"Export & Import"</span>
+                                                <span class="wb-menu-kbd">
+                                                    <Icon kind=IconKind::ChevronDown size=13 />
+                                                </span>
                                             </button>
+                                            {move || show_export_menu.get().then(|| view! {
+                                                <div class="wb-menu-submenu">
+                                                    <button
+                                                        type="button"
+                                                        class="wb-menu-item"
+                                                        on:click=move |_| {
+                                                            let _ = show_menu.try_set(false);
+                                                            let page_opt = notebook
+                                                                .try_get_untracked()
+                                                                .and_then(|nb_u| nb_u.active_page().cloned());
+                                                            let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                                            if let Some(p) = page_opt {
+                                                                let _ = ctx_toast.try_set(Some("Exporting PNG...".to_string()));
+                                                                wasm_bindgen_futures::spawn_local(async move {
+                                                                    match export_page_png_data_url_async(&p, dark).await {
+                                                                        Ok(url) => {
+                                                                            trigger_download_data_url(&url, &format!("{}.png", p.name.replace(' ', "_")));
+                                                                            let _ = ctx_toast.try_set(None);
+                                                                            toast.success("Exported PNG.");
+                                                                        }
+                                                                        Err(e) => {
+                                                                            let _ = ctx_toast.try_set(None);
+                                                                            toast.error(e);
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::Image size=14 />
+                                                        <span>"Export canvas as PNG"</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="wb-menu-item"
+                                                        on:click=move |_| {
+                                                            let _ = show_menu.try_set(false);
+                                                            if let Some(nb_u) = notebook.try_get_untracked() {
+                                                                if let Some(p) = nb_u.active_page() {
+                                                                    let svg = export_page_to_svg(p, is_dark.try_get_untracked().unwrap_or(false));
+                                                                    trigger_download_bytes(svg.as_bytes(), "image/svg+xml", &format!("{}.svg", p.name.replace(' ', "_")));
+                                                                    toast.success("Exported SVG.");
+                                                                }
+                                                            }
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::Code2 size=14 />
+                                                        <span>"Export canvas as SVG"</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="wb-menu-item"
+                                                        on:click=move |_| {
+                                                            let _ = show_menu.try_set(false);
+                                                            let page_opt = notebook
+                                                                .try_get_untracked()
+                                                                .and_then(|nb_u| nb_u.active_page().cloned());
+                                                            let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                                            if let Some(p) = page_opt {
+                                                                let filename = format!("{}.pdf", p.name.replace(' ', "_"));
+                                                                let _ = ctx_toast.try_set(Some("Exporting high-res PDF...".to_string()));
+                                                                wasm_bindgen_futures::spawn_local(async move {
+                                                                    match export_canvas_to_pdf_bytes_async(&p, dark, |msg| {
+                                                                        let _ = ctx_toast.try_set(Some(msg.to_string()));
+                                                                    }).await {
+                                                                        Ok(bytes) => {
+                                                                            trigger_download_bytes(&bytes, "application/pdf", &filename);
+                                                                            let _ = ctx_toast.try_set(None);
+                                                                            toast.success("Exported Canvas PDF.");
+                                                                        }
+                                                                        Err(e) => {
+                                                                            let _ = ctx_toast.try_set(None);
+                                                                            toast.error(e);
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::FileText size=14 />
+                                                        <span>"Export canvas as PDF"</span>
+                                                    </button>
+                                                </div>
+                                            })}
 
                                             <div class="wb-menu-sep" />
                                             <button

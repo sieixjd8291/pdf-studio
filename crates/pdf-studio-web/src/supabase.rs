@@ -1172,6 +1172,7 @@ pub enum CloudNotebookFetch {
     Error(String),
 }
 
+#[derive(Clone)]
 pub struct CloudNotebookSaveOutcome {
     pub merged_remote: Option<(
         pdf_studio_core::whiteboard::NotebookWorkspace,
@@ -1923,7 +1924,12 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
     let running = PENDING.with(|queue| {
         let mut pending = queue.borrow_mut();
         let mut merged_tombs = tombstones;
-        if let Some(Some((prev_payload, _, _))) = pending.get(&uid) {
+        // Take (not peek) the pending slot so its callback is chained onto the new
+        // save instead of dropped: a dropped callback never reports completion and
+        // leaves `upload_in_flight` stuck until the stall-recovery timeout, which
+        // makes cloud sync look dead while writing quickly.
+        let prev_slot = pending.get_mut(&uid).and_then(Option::take);
+        if let Some((prev_payload, _, _)) = &prev_slot {
             for (k, &v) in &prev_payload.tombstones {
                 let entry = merged_tombs.entry(k.clone()).or_insert(0);
                 if v > *entry {
@@ -1931,6 +1937,13 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                 }
             }
         }
+        let chained_cb: SaveCallback = match prev_slot.map(|(_, _, prev_cb)| prev_cb) {
+            None => Box::new(on_complete),
+            Some(prev_cb) => Box::new(move |res| {
+                prev_cb(res.clone());
+                on_complete(res);
+            }),
+        };
         pending
             .insert(
                 uid.clone(),
@@ -1940,7 +1953,7 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
                         tombstones: merged_tombs,
                     },
                     known,
-                    Box::new(on_complete),
+                    chained_cb,
                 )),
             )
             .is_some()
