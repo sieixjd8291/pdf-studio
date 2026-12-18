@@ -77,20 +77,25 @@ use web_sys::{HtmlCanvasElement, HtmlElement, HtmlInputElement};
 enum DragAction {
     None,
     Pan {
+        pointer_id: i32,
         start_sx: f64,
         start_sy: f64,
         orig_cx: f64,
         orig_cy: f64,
         is_right_button: bool,
+        is_touch: bool,
+        started_at: u64,
         moved: bool,
     },
     Pinch {
+        gesture_id: u64,
         start_dist: f64,
         start_mid_x: f64,
         start_mid_y: f64,
         orig_cx: f64,
         orig_cy: f64,
         orig_zoom: f64,
+        started_at: u64,
     },
     Create {
         element_id: String,
@@ -481,24 +486,129 @@ struct TextEditState {
     is_sticky: bool,
 }
 
+const POST_PEN_TOUCH_GUARD_MS: u64 = 900;
+const TWO_FINGER_TAP_SLOP_PX: f64 = 18.0;
+const TOUCH_PAN_DEADZONE_PX: f64 = 8.0;
+const TWO_FINGER_PAIR_WINDOW_MS: u64 = 260;
+const TWO_FINGER_TAP_MAX_MS: u64 = 460;
+const TWO_FINGER_LIFT_GAP_MS: u64 = 260;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CameraUpdateOwner {
+    Wheel,
+    PointerPan(i32),
+    TouchGesture(u64),
+}
+
+#[derive(Clone)]
+struct PendingCameraUpdate {
+    page_id: String,
+    owner: CameraUpdateOwner,
+    x: f64,
+    y: f64,
+    zoom: f64,
+}
+
+fn flush_pending_camera(
+    pending_cam: &Arc<Mutex<Option<PendingCameraUpdate>>>,
+    notebook: RwSignal<NotebookWorkspace>,
+    live_zoom_pct: RwSignal<i32>,
+) -> bool {
+    let Some(upd) = pending_cam.lock().unwrap().take() else {
+        return false;
+    };
+    let mut applied = false;
+    notebook.update_untracked(|nb| {
+        if let Some(p) = nb.active_page_mut() {
+            if p.id == upd.page_id {
+                p.camera.x = upd.x;
+                p.camera.y = upd.y;
+                p.camera.zoom = upd.zoom;
+                applied = true;
+            }
+        }
+    });
+    if applied {
+        let pct = (upd.zoom * 100.0).round() as i32;
+        if live_zoom_pct.try_get_untracked() != Some(pct) {
+            let _ = live_zoom_pct.try_set(pct);
+        }
+    }
+    applied
+}
+
+fn discard_pending_camera_if(
+    pending_cam: &Arc<Mutex<Option<PendingCameraUpdate>>>,
+    predicate: impl FnOnce(&PendingCameraUpdate) -> bool,
+) {
+    let mut guard = pending_cam.lock().unwrap();
+    if guard.as_ref().is_some_and(predicate) {
+        *guard = None;
+    }
+}
+
+#[derive(Clone, Default)]
+enum TwoFingerState {
+    #[default]
+    Idle,
+    /// Two admitted fingers landed together; sub-slop jitter must never write camera frames.
+    PendingPair {
+        gesture_id: u64,
+        page_id: String,
+        start_ms: u64,
+        pts: [(i32, f64, f64); 2],
+        first_up_ms: u64,
+        undo_enabled: bool,
+    },
+    /// Clear movement beyond slop promoted the pair into pinch/two-finger pan navigation.
+    CommittedNav {
+        gesture_id: u64,
+    },
+    /// Disqualified or partially lifted multi-touch session; wait for all touches to drain.
+    Draining,
+}
+
 #[derive(Clone, Default)]
 struct TouchTracker {
+    /// Admitted active pointers: pointer_id -> (sx, sy, effective_type)
     pointers: HashMap<i32, (f64, f64, String)>,
+    /// Pointer IDs classified as stylus during their lifetime (sticky even if later events omit tilt/twist).
+    stylus_pointer_ids: HashSet<i32>,
+    /// Pointer IDs rejected (palm or suppressed touch) for their full contact lifetime.
+    rejected_pointer_ids: HashSet<i32>,
+    /// Sticky session flag: true once any dedicated stylus pointer has been observed.
+    stylus_detected: bool,
     last_pen_ms: u64,
     touch_start_ms: u64,
     touch_start_pos: (f64, f64),
     touch_moved: bool,
     first_touch_ms: u64,
-    first_touch_is_palm: bool,
-    first_finger_up_ms: u64,
-    two_finger_tap_active: bool,
-    two_finger_start_ms: u64,
-    two_finger_start_pts: [(i32, f64, f64); 2],
-    two_finger_moved: bool,
-    /// Camera (x, y, zoom) captured when a candidate two-finger tap begins so a
-    /// tap-undo can restore the exact pre-gesture viewport (finger jitter arms a
-    /// pinch that nudges the camera a few pixels before lift).
-    two_finger_start_camera: Option<(f64, f64, f64)>,
+    first_touch_page_id: Option<String>,
+    next_gesture_id: u64,
+    two_finger: TwoFingerState,
+}
+
+impl TouchTracker {
+    fn classify_stylus(&mut self, ev: &web_sys::PointerEvent, ptype: &str) -> bool {
+        let pid = ev.pointer_id();
+        if self.stylus_pointer_ids.contains(&pid) {
+            return true;
+        }
+        if is_stylus_pointer_with_type(ev, ptype) {
+            self.stylus_pointer_ids.insert(pid);
+            self.stylus_detected = true;
+            return true;
+        }
+        false
+    }
+
+    fn has_active_touch(&self) -> bool {
+        self.pointers.values().any(|(_, _, t)| t == "touch")
+    }
+
+    fn touch_count(&self) -> usize {
+        self.pointers.values().filter(|(_, _, t)| t == "touch").count()
+    }
 }
 
 const STROKE_SWATCHES: [&str; 5] = [
@@ -1440,7 +1550,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let cursor_idle_timer = StoredValue::new(Option::<i32>::None);
     let cursor_idle_last_sched = StoredValue::new(0u64);
     let last_stroke_end = StoredValue::new_local(Option::<(f64, f64, u64)>::None);
-    let pending_camera: Arc<Mutex<Option<(f64, f64, f64)>>> = Arc::new(Mutex::new(None));
+    let pending_camera: Arc<Mutex<Option<PendingCameraUpdate>>> = Arc::new(Mutex::new(None));
     let cached_canvas_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
     let minimap_transform: Rc<RefCell<(f64, f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0, 1.0)));
     // Active minimap viewport drag: (start_mx, start_my, start_cam_x, start_cam_y, frozen_tf)
@@ -3171,19 +3281,7 @@ pub fn WhiteboardView() -> impl IntoView {
             if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
             }
-            if let Some((cx, cy, cz)) = pending_cam_inner.lock().unwrap().take() {
-                notebook.update_untracked(|nb| {
-                    if let Some(p) = nb.active_page_mut() {
-                        p.camera.x = cx;
-                        p.camera.y = cy;
-                        p.camera.zoom = cz;
-                    }
-                });
-                let pct = (cz * 100.0).round() as i32;
-                if live_zoom_pct.try_get_untracked() != Some(pct) {
-                    let _ = live_zoom_pct.try_set(pct);
-                }
-            }
+            flush_pending_camera(&pending_cam_inner, notebook, live_zoom_pct);
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
@@ -3959,21 +4057,9 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let pending_cam_undo = pending_camera.clone();
         move || {
-            // Flush any in-flight wheel/pan/pinch camera frame BEFORE reading or mutating
-            // page state so undo never snaps the viewport back to an earlier camera position.
-            if let Some((cx, cy, cz)) = pending_cam_undo.lock().unwrap().take() {
-                notebook.update_untracked(|nb| {
-                    if let Some(p) = nb.active_page_mut() {
-                        p.camera.x = cx;
-                        p.camera.y = cy;
-                        p.camera.zoom = cz;
-                    }
-                });
-                let pct = (cz * 100.0).round() as i32;
-                if live_zoom_pct.try_get_untracked() != Some(pct) {
-                    let _ = live_zoom_pct.try_set(pct);
-                }
-            }
+            // Flush any valid same-page wheel/pan/pinch camera frame once before reading
+            // or mutating page state so undo never snaps the viewport.
+            flush_pending_camera(&pending_cam_undo, notebook, live_zoom_pct);
             pan_cache_origin.set_value(None);
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
@@ -4061,22 +4147,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
-                // Undo must never relocate the viewport: flush any in-flight pan frame
-                // into the page camera instead of discarding it. Dropping it would snap
-                // the view back to an earlier pan position ("undo jumps the canvas").
-                if let Some((cx, cy, cz)) = pending_cam_undo.lock().unwrap().take() {
-                    notebook.update_untracked(|nb| {
-                        if let Some(p) = nb.active_page_mut() {
-                            p.camera.x = cx;
-                            p.camera.y = cy;
-                            p.camera.zoom = cz;
-                        }
-                    });
-                    let pct = (cz * 100.0).round() as i32;
-                    if live_zoom_pct.try_get_untracked() != Some(pct) {
-                        let _ = live_zoom_pct.try_set(pct);
-                    }
-                }
                 scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -4096,21 +4166,9 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let pending_cam_redo = pending_camera.clone();
         move || {
-            // Flush any in-flight wheel/pan/pinch camera frame BEFORE reading or mutating
-            // page state so redo never snaps the viewport back to an earlier camera position.
-            if let Some((cx, cy, cz)) = pending_cam_redo.lock().unwrap().take() {
-                notebook.update_untracked(|nb| {
-                    if let Some(p) = nb.active_page_mut() {
-                        p.camera.x = cx;
-                        p.camera.y = cy;
-                        p.camera.zoom = cz;
-                    }
-                });
-                let pct = (cz * 100.0).round() as i32;
-                if live_zoom_pct.try_get_untracked() != Some(pct) {
-                    let _ = live_zoom_pct.try_set(pct);
-                }
-            }
+            // Flush any valid same-page wheel/pan/pinch camera frame once before reading
+            // or mutating page state so redo never snaps the viewport.
+            flush_pending_camera(&pending_cam_redo, notebook, live_zoom_pct);
             pan_cache_origin.set_value(None);
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
@@ -4198,21 +4256,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             });
             if did_change {
-                // Redo must never relocate the viewport either: flush any in-flight pan
-                // frame into the page camera instead of discarding it.
-                if let Some((cx, cy, cz)) = pending_cam_redo.lock().unwrap().take() {
-                    notebook.update_untracked(|nb| {
-                        if let Some(p) = nb.active_page_mut() {
-                            p.camera.x = cx;
-                            p.camera.y = cy;
-                            p.camera.zoom = cz;
-                        }
-                    });
-                    let pct = (cz * 100.0).round() as i32;
-                    if live_zoom_pct.try_get_untracked() != Some(pct) {
-                        let _ = live_zoom_pct.try_set(pct);
-                    }
-                }
                 scene_cache_sig.set_value(None);
                 let _ = selected_ids.try_set(HashSet::new());
                 let _ = history_version.try_update(|v| *v = v.wrapping_add(1));
@@ -5361,54 +5404,168 @@ pub fn WhiteboardView() -> impl IntoView {
         let stylus_act_down = Arc::clone(&dispatch_stylus_action);
         let pending_cam_down = pending_camera.clone();
         move |ev: web_sys::PointerEvent| {
-            if let Some((cx, cy, cz)) = pending_cam_down.lock().unwrap().take() {
-                notebook.update_untracked(|nb| {
-                    if let Some(p) = nb.active_page_mut() {
-                        p.camera.x = cx;
-                        p.camera.y = cy;
-                        p.camera.zoom = cz;
-                    }
-                });
-                let pct = (cz * 100.0).round() as i32;
-                if live_zoom_pct.try_get_untracked() != Some(pct) {
-                    let _ = live_zoom_pct.try_set(pct);
-                }
-            }
-            if ev.button() == 2 {
-                *suppress_ctx_rc.borrow_mut() = false;
-            } else {
-                let _ = context_menu.try_set(None);
-                let _ = ctx_toast.try_set(None);
-            }
-            let _ = show_menu.try_set(false);
-            let _ = show_more_tools.try_set(false);
-            let _ = show_zoom_menu.try_set(false);
-            let _ = open_color_popover.try_set(None);
-            if editing_text.try_get_untracked().flatten().is_some() {
-                commit_txt();
-            }
+            let ev_pid = ev.pointer_id();
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let _ = canvas.set_pointer_capture(ev.pointer_id());
             let Some((rect_left, rect_top, _, _)) = measure_canvas_rect(&canvas, &rect_rc) else {
                 return;
             };
-            cancel_cursor_idle_hide();
             let (ev_cx, ev_cy) = pointer_client_xy(&ev);
             let sx = ev_cx - rect_left;
             let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
-            let is_stylus = is_stylus_pointer(&ev);
+            let ts = now_ms();
+            let cur_page_id = notebook
+                .try_with_untracked(|nb| nb.active_page().map(|p| p.id.clone()))
+                .flatten();
+
+            let is_stylus = tracker_rc.borrow_mut().classify_stylus(&ev, &ptype);
+            let eff_ptype: String = if is_stylus {
+                "pen".to_string()
+            } else {
+                ptype.clone()
+            };
+
+            // Central pointer admission BEFORE capturing or mutating UI/gesture state.
+            if eff_ptype == "touch" {
+                let pen_active_now = active_fh_rc
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|a| a.is_pen)
+                    || tracker_rc
+                        .borrow()
+                        .pointers
+                        .values()
+                        .any(|(_, _, t)| t == "pen");
+                let pen_mode_now = pen_mode.try_get_untracked().unwrap_or(false)
+                    || tracker_rc.borrow().stylus_detected;
+                let in_post_pen_guard =
+                    ts.saturating_sub(tracker_rc.borrow().last_pen_ms) < POST_PEN_TOUCH_GUARD_MS;
+                let is_palm_contact = is_palm_touch_event(&ev);
+                if pen_active_now || in_post_pen_guard || (pen_mode_now && is_palm_contact) {
+                    tracker_rc.borrow_mut().rejected_pointer_ids.insert(ev_pid);
+                    return;
+                }
+            }
+
+            // Record stylus detection, pen mode, and provisional touch takeover BEFORE
+            // any barrel-button early return so pen presence always protects against palms.
             let mut stylus_barrel_hold_erase = false;
             if is_stylus {
+                {
+                    let mut tr = tracker_rc.borrow_mut();
+                    tr.last_pen_ms = ts;
+                    if let TwoFingerState::CommittedNav { gesture_id } = tr.two_finger {
+                        discard_pending_camera_if(&pending_cam_down, |u| {
+                            u.owner == CameraUpdateOwner::TouchGesture(gesture_id)
+                        });
+                    }
+                    if !matches!(tr.two_finger, TwoFingerState::Idle) {
+                        tr.two_finger = if tr.has_active_touch() {
+                            TwoFingerState::Draining
+                        } else {
+                            TwoFingerState::Idle
+                        };
+                    }
+                    if !pen_mode.try_get_untracked().unwrap_or(false) {
+                        let _ = pen_mode.try_set(true);
+                    }
+                    if !pressure_manual_uniform.get_value()
+                        && !pressure_enabled.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = pressure_enabled.try_set(true);
+                    }
+                    // If a resting palm/touch landed <350ms before the stylus tip and started a
+                    // provisional touch pan/pinch/stroke, cancel and revert only that provisional work.
+                    let had_recent_touch = tr.has_active_touch()
+                        && ts.saturating_sub(tr.touch_start_ms) < 350;
+                    if had_recent_touch {
+                        let prev = drag_rc.borrow().clone();
+                        match prev {
+                            DragAction::Pan {
+                                pointer_id,
+                                orig_cx,
+                                orig_cy,
+                                is_touch: true,
+                                started_at,
+                                ..
+                            } if ts.saturating_sub(started_at) < 350 => {
+                                discard_pending_camera_if(&pending_cam_down, |u| {
+                                    u.owner == CameraUpdateOwner::PointerPan(pointer_id)
+                                });
+                                let _ = is_panning_ui.try_set(false);
+                                pan_cache_origin.set_value(None);
+                                notebook.update_untracked(|nb_m| {
+                                    if let Some(p) = nb_m.active_page_mut() {
+                                        p.camera.x = orig_cx;
+                                        p.camera.y = orig_cy;
+                                    }
+                                });
+                                *drag_rc.borrow_mut() = DragAction::None;
+                                redraw();
+                            }
+                            DragAction::Pinch {
+                                gesture_id,
+                                orig_cx,
+                                orig_cy,
+                                orig_zoom,
+                                started_at,
+                                ..
+                            } if ts.saturating_sub(started_at) < 350 => {
+                                discard_pending_camera_if(&pending_cam_down, |u| {
+                                    u.owner == CameraUpdateOwner::TouchGesture(gesture_id)
+                                });
+                                pan_cache_origin.set_value(None);
+                                notebook.update_untracked(|nb_m| {
+                                    if let Some(p) = nb_m.active_page_mut() {
+                                        p.camera.x = orig_cx;
+                                        p.camera.y = orig_cy;
+                                        p.camera.zoom = orig_zoom;
+                                    }
+                                });
+                                *drag_rc.borrow_mut() = DragAction::None;
+                                redraw();
+                            }
+                            DragAction::Freehand { started_at }
+                                if ts.saturating_sub(started_at) < 350
+                                    && active_fh_rc.borrow().as_ref().is_some_and(|a| !a.is_pen) =>
+                            {
+                                *active_fh_rc.borrow_mut() = None;
+                                is_drawing_freehand.set_value(false);
+                                if let Some(h) = hold_shape_timer.get_value() {
+                                    if let Some(win) = web_sys::window() {
+                                        win.clear_timeout_with_handle(h);
+                                    }
+                                    hold_shape_timer.set_value(None);
+                                }
+                                if let Some(ov) = overlay_canvas_ref.get_untracked() {
+                                    clear_overlay_canvas(&ov);
+                                }
+                                *drag_rc.borrow_mut() = DragAction::None;
+                            }
+                            DragAction::Create { element_id, started_at, .. }
+                                if ts.saturating_sub(started_at) < 350 =>
+                            {
+                                let _ = notebook.try_update(|nb_m| {
+                                    if let Some(p) = nb_m.active_page_mut() {
+                                        p.elements.retain(|e| e.id != element_id);
+                                    }
+                                });
+                                *drag_rc.borrow_mut() = DragAction::None;
+                                redraw();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let mask = ev.buttons();
                 let prev_mask = stylus_prev_buttons_mask.get_value();
                 stylus_prev_buttons_mask.set_value(mask);
                 TabletTelemetry::record_pen_pointer(
                     tablet_telemetry,
                     &ev,
-                    now_ms(),
+                    ts,
                     pen_settings_open.try_get_untracked().unwrap_or(false),
                 );
                 let btn = ev.button();
@@ -5430,112 +5587,46 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
             }
-            let eff_ptype: String = if is_stylus {
-                "pen".to_string()
+
+            flush_pending_camera(&pending_cam_down, notebook, live_zoom_pct);
+            if ev.button() == 2 {
+                *suppress_ctx_rc.borrow_mut() = false;
             } else {
-                ptype.clone()
-            };
+                let _ = context_menu.try_set(None);
+                let _ = ctx_toast.try_set(None);
+            }
+            let _ = show_menu.try_set(false);
+            let _ = show_more_tools.try_set(false);
+            let _ = show_zoom_menu.try_set(false);
+            let _ = open_color_popover.try_set(None);
+            if editing_text.try_get_untracked().flatten().is_some() {
+                commit_txt();
+            }
+            let _ = canvas.set_pointer_capture(ev_pid);
+            cancel_cursor_idle_hide();
             if eff_ptype != "touch" {
                 *hover_rc.borrow_mut() = Some((sx, sy, is_stylus));
             }
-            let ts = now_ms();
 
             {
-                // Hard stylus palm rejection: while a pen stroke is active, ignore all touch contacts
-                // so a resting palm never interrupts writing or triggers two-finger Undo.
-                if eff_ptype == "touch"
-                    && active_fh_rc
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|a| a.is_pen)
-                {
-                    return;
-                }
-
                 let mut tr = tracker_rc.borrow_mut();
-                if is_stylus {
-                    tr.last_pen_ms = ts;
-                    tr.two_finger_tap_active = false;
-                    if !pen_mode.try_get_untracked().unwrap_or(false) {
-                        let _ = pen_mode.try_set(true);
-                    }
-                    if !pressure_manual_uniform.get_value()
-                        && !pressure_enabled.try_get_untracked().unwrap_or(false)
-                    {
-                        let _ = pressure_enabled.try_set(true);
-                    }
-                    // If a resting palm landed <350ms before the stylus tip and started an
-                    // accidental touch pan/pinch/stroke, cancel and revert it cleanly.
-                    let had_recent_touch = tr.pointers.values().any(|(_, _, t)| t == "touch")
-                        && ts.saturating_sub(tr.touch_start_ms) < 350;
-                    if had_recent_touch {
-                        let prev = drag_rc.borrow().clone();
-                        match prev {
-                            DragAction::Pan { orig_cx, orig_cy, .. } => {
-                                let _ = is_panning_ui.try_set(false);
-                                pan_cache_origin.set_value(None);
-                                notebook.update_untracked(|nb_m| {
-                                    if let Some(p) = nb_m.active_page_mut() {
-                                        p.camera.x = orig_cx;
-                                        p.camera.y = orig_cy;
-                                    }
-                                });
-                                *drag_rc.borrow_mut() = DragAction::None;
-                                redraw();
-                            }
-                            DragAction::Pinch { orig_cx, orig_cy, orig_zoom, .. } => {
-                                pan_cache_origin.set_value(None);
-                                notebook.update_untracked(|nb_m| {
-                                    if let Some(p) = nb_m.active_page_mut() {
-                                        p.camera.x = orig_cx;
-                                        p.camera.y = orig_cy;
-                                        p.camera.zoom = orig_zoom;
-                                    }
-                                });
-                                *drag_rc.borrow_mut() = DragAction::None;
-                                redraw();
-                            }
-                            DragAction::Freehand { started_at }
-                                if ts.saturating_sub(started_at) < 350
-                                    && active_fh_rc.borrow().as_ref().is_some_and(|a| !a.is_pen) =>
-                            {
-                                *active_fh_rc.borrow_mut() = None;
-                                is_drawing_freehand.set_value(false);
-                                if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                    clear_overlay_canvas(&ov);
-                                }
-                                *drag_rc.borrow_mut() = DragAction::None;
-                            }
-                            DragAction::Create { element_id, started_at, .. }
-                                if ts.saturating_sub(started_at) < 350 =>
-                            {
-                                let _ = notebook.try_update(|nb_m| {
-                                    if let Some(p) = nb_m.active_page_mut() {
-                                        p.elements.retain(|e| e.id != element_id);
-                                    }
-                                });
-                                *drag_rc.borrow_mut() = DragAction::None;
-                                redraw();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let is_palm_contact = is_palm_touch_event(&ev);
-                let had_touch = tr.pointers.values().any(|(_, _, t)| t == "touch");
+                let had_touch = tr.has_active_touch();
                 if eff_ptype == "touch" && !had_touch {
                     tr.touch_start_ms = ts;
                     tr.touch_start_pos = (sx, sy);
                     tr.touch_moved = false;
                     tr.first_touch_ms = ts;
-                    tr.first_touch_is_palm = is_palm_contact;
-                    tr.first_finger_up_ms = 0;
-                    tr.two_finger_tap_active = false;
-                    tr.two_finger_moved = false;
+                    tr.first_touch_page_id = cur_page_id.clone();
+                    tr.two_finger = TwoFingerState::Idle;
                 }
-                tr.pointers.insert(ev.pointer_id(), (sx, sy, eff_ptype.clone()));
+                tr.pointers.insert(ev_pid, (sx, sy, eff_ptype.clone()));
 
-                // Two-finger pinch-zoom + pan + quick two-finger tap-to-undo on touch devices
+                if eff_ptype == "touch" && matches!(tr.two_finger, TwoFingerState::Draining) {
+                    return;
+                }
+
+                // Two-finger gesture arbitration: separate PendingPair (tap-to-undo)
+                // from CommittedNav (pinch/two-finger pan) so tap jitter never moves the camera.
                 let has_pen_pointer = tr.pointers.values().any(|(_, _, t)| t == "pen");
                 let touch_entries: Vec<(i32, f64, f64)> = tr
                     .pointers
@@ -5543,12 +5634,23 @@ pub fn WhiteboardView() -> impl IntoView {
                     .filter(|(_, (_, _, t))| t == "touch")
                     .map(|(&pid, &(x, y, _))| (pid, x, y))
                     .collect();
-                if touch_entries.len() >= 2 && !has_pen_pointer {
-                    let recent_pen = ts.saturating_sub(tr.last_pen_ms) < 500;
-                    let landed_together = ts.saturating_sub(tr.first_touch_ms) <= 260;
-                    let any_palm = is_palm_contact || tr.first_touch_is_palm;
+                if touch_entries.len() >= 3 && !has_pen_pointer {
+                    if let TwoFingerState::CommittedNav { gesture_id } = tr.two_finger {
+                        discard_pending_camera_if(&pending_cam_down, |u| {
+                            u.owner == CameraUpdateOwner::TouchGesture(gesture_id)
+                        });
+                    }
+                    tr.two_finger = TwoFingerState::Draining;
+                    if matches!(&*drag_rc.borrow(), DragAction::Pinch { .. }) {
+                        *drag_rc.borrow_mut() = DragAction::None;
+                    }
+                    return;
+                }
+                if touch_entries.len() == 2 && !has_pen_pointer {
+                    let landed_together =
+                        ts.saturating_sub(tr.first_touch_ms) <= TWO_FINGER_PAIR_WINDOW_MS;
                     let prev_action = drag_rc.borrow().clone();
-                    let was_pan_or_pinch = matches!(
+                    let was_pan_moved = matches!(
                         prev_action,
                         DragAction::Pan { moved: true, .. } | DragAction::Pinch { .. }
                     );
@@ -5562,37 +5664,35 @@ pub fn WhiteboardView() -> impl IntoView {
                         DragAction::Create { started_at, .. } => {
                             ts.saturating_sub(started_at) >= 220
                         }
+                        DragAction::Move { .. }
+                        | DragAction::Resize { .. }
+                        | DragAction::Rotate { .. }
+                        | DragAction::EditLinearPoint { .. }
+                        | DragAction::Erase { .. } => true,
                         _ => false,
                     };
-                    if touch_entries.len() == 2
-                        && two_finger_tap_undo.try_get_untracked().unwrap_or(false)
-                        && !recent_pen
-                        && !any_palm
-                        && !tr.touch_moved
-                        && !was_pan_or_pinch
-                        && landed_together
-                        && !was_real_stroke
+                    // Cancel provisional <220ms 1-finger tap dot or unmoved 1-finger pan
+                    // without polluting HistoryStack or shifting the camera.
+                    if let DragAction::Pan {
+                        pointer_id,
+                        moved: false,
+                        ..
+                    } = prev_action
                     {
-                        tr.two_finger_tap_active = true;
-                        tr.two_finger_start_ms = ts;
-                        tr.two_finger_start_pts = [touch_entries[0], touch_entries[1]];
-                        tr.two_finger_moved = false;
-                        tr.first_finger_up_ms = 0;
-                        tr.two_finger_start_camera = notebook
-                            .try_with_untracked(|nb| {
-                                nb.active_page().map(|p| (p.camera.x, p.camera.y, p.camera.zoom))
-                            })
-                            .flatten();
+                        discard_pending_camera_if(&pending_cam_down, |u| {
+                            u.owner == CameraUpdateOwner::PointerPan(pointer_id)
+                        });
                         let _ = is_panning_ui.try_set(false);
-                    } else {
-                        tr.two_finger_tap_active = false;
-                        tr.two_finger_moved = true;
-                        tr.two_finger_start_camera = None;
-                    }
-                    // Cancel accidental <220ms 1-finger tap dot (without polluting HistoryStack),
-                    // or commit an already-in-progress stroke cleanly
-                    if let DragAction::Freehand { started_at } = prev_action {
+                        pan_cache_origin.set_value(None);
+                        *drag_rc.borrow_mut() = DragAction::None;
+                    } else if let DragAction::Freehand { started_at } = prev_action {
                         is_drawing_freehand.set_value(false);
+                        if let Some(h) = hold_shape_timer.get_value() {
+                            if let Some(win) = web_sys::window() {
+                                win.clear_timeout_with_handle(h);
+                            }
+                            hold_shape_timer.set_value(None);
+                        }
                         if ts.saturating_sub(started_at) < 220 && !has_drawn_pts {
                             *active_fh_rc.borrow_mut() = None;
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
@@ -5661,35 +5761,51 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                         }
                     }
-                    let dist = (touch_entries[1].1 - touch_entries[0].1)
-                        .hypot(touch_entries[1].2 - touch_entries[0].2)
-                        .max(10.0);
-                    let mid_x = (touch_entries[0].1 + touch_entries[1].1) * 0.5;
-                    let mid_y = (touch_entries[0].2 + touch_entries[1].2) * 0.5;
-                    let _ = notebook.try_with_untracked(|nb| {
-                        if let Some(page) = nb.active_page() {
-                            *drag_rc.borrow_mut() = DragAction::Pinch {
-                                start_dist: dist,
-                                start_mid_x: mid_x,
-                                start_mid_y: mid_y,
-                                orig_cx: page.camera.x,
-                                orig_cy: page.camera.y,
-                                orig_zoom: page.camera.zoom,
-                            };
-                        }
-                    });
-                    return;
-                }
 
-                // Stylus palm rejection: reject all palm-sized contacts in pen mode,
-                // and reject touch contacts while writing or within 900ms of pen activity.
-                // Once the pen is lifted (>900ms), allow clean finger-sized 1-finger pan.
-                let pen_mode_now = pen_mode.try_get_untracked().unwrap_or(false);
-                if eff_ptype == "touch"
-                    && (has_pen_pointer
-                        || (pen_mode_now && is_palm_contact)
-                        || ts.saturating_sub(tr.last_pen_ms) < 900)
-                {
+                    tr.next_gesture_id = tr.next_gesture_id.wrapping_add(1).max(1);
+                    let gid = tr.next_gesture_id;
+                    let tap_enabled = two_finger_tap_undo.try_get_untracked().unwrap_or(false);
+                    let same_page = tr.first_touch_page_id.is_some()
+                        && tr.first_touch_page_id == cur_page_id;
+                    if tap_enabled
+                        && landed_together
+                        && !tr.touch_moved
+                        && !was_pan_moved
+                        && !was_real_stroke
+                        && same_page
+                    {
+                        tr.two_finger = TwoFingerState::PendingPair {
+                            gesture_id: gid,
+                            page_id: cur_page_id.unwrap_or_default(),
+                            start_ms: ts,
+                            pts: [touch_entries[0], touch_entries[1]],
+                            first_up_ms: 0,
+                            undo_enabled: true,
+                        };
+                        let _ = is_panning_ui.try_set(false);
+                        *drag_rc.borrow_mut() = DragAction::None;
+                    } else {
+                        tr.two_finger = TwoFingerState::CommittedNav { gesture_id: gid };
+                        let dist = (touch_entries[1].1 - touch_entries[0].1)
+                            .hypot(touch_entries[1].2 - touch_entries[0].2)
+                            .max(10.0);
+                        let mid_x = (touch_entries[0].1 + touch_entries[1].1) * 0.5;
+                        let mid_y = (touch_entries[0].2 + touch_entries[1].2) * 0.5;
+                        let _ = notebook.try_with_untracked(|nb| {
+                            if let Some(page) = nb.active_page() {
+                                *drag_rc.borrow_mut() = DragAction::Pinch {
+                                    gesture_id: gid,
+                                    start_dist: dist,
+                                    start_mid_x: mid_x,
+                                    start_mid_y: mid_y,
+                                    orig_cx: page.camera.x,
+                                    orig_cy: page.camera.y,
+                                    orig_zoom: page.camera.zoom,
+                                    started_at: ts,
+                                };
+                            }
+                        });
+                    }
                     return;
                 }
             }
@@ -5835,11 +5951,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     pan_cache_origin.set_value(Some((cam_x, cam_y)));
                 }
                 *drag_rc.borrow_mut() = DragAction::Pan {
+                    pointer_id: ev_pid,
                     start_sx: sx,
                     start_sy: sy,
                     orig_cx: cam_x,
                     orig_cy: cam_y,
                     is_right_button: ev.button() == 2,
+                    is_touch: eff_ptype == "touch",
+                    started_at: ts,
                     moved: false,
                 };
                 return;
@@ -6688,6 +6807,10 @@ pub fn WhiteboardView() -> impl IntoView {
         let draw_laser_raf = schedule_laser_overlay_draw.clone();
         let paint_erasure = redraw_now.clone();
         move |ev: web_sys::PointerEvent, erase_samples: Option<Vec<PointerSample>>| {
+            let ev_pid = ev.pointer_id();
+            if tracker_rc.borrow().rejected_pointer_ids.contains(&ev_pid) {
+                return;
+            }
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
@@ -6701,7 +6824,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let sx = ev_cx - rect_left;
             let sy = ev_cy - rect_top;
             let ptype = ev.pointer_type();
-            let is_stylus = is_stylus_pointer_with_type(&ev, &ptype);
+            let is_stylus = tracker_rc.borrow_mut().classify_stylus(&ev, &ptype);
             let is_touch = ptype == "touch" && !is_stylus;
             let ts_activity = now_ms();
             if ts_activity.saturating_sub(last_pointer_activity_ms.get_value()) > 500 {
@@ -6742,19 +6865,77 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
             }
 
-            // Update tracked pointer coordinates for pinch-zoom & touch long-press pan
+            // Late palm classification on touch move: remove from participation for the rest of its lifetime.
+            if is_touch {
+                let pen_mode_now = pen_mode.try_get_untracked().unwrap_or(false)
+                    || tracker_rc.borrow().stylus_detected;
+                if pen_mode_now && is_palm_touch_event(&ev) {
+                    let mut tr = tracker_rc.borrow_mut();
+                    tr.pointers.remove(&ev_pid);
+                    tr.rejected_pointer_ids.insert(ev_pid);
+                    let remaining = tr.touch_count();
+                    match tr.two_finger {
+                        TwoFingerState::PendingPair { .. } => {
+                            tr.two_finger = if remaining > 0 {
+                                TwoFingerState::Draining
+                            } else {
+                                TwoFingerState::Idle
+                            };
+                        }
+                        TwoFingerState::CommittedNav { gesture_id } => {
+                            discard_pending_camera_if(&pending_cam_mv, |u| {
+                                u.owner == CameraUpdateOwner::TouchGesture(gesture_id)
+                            });
+                            tr.two_finger = if remaining > 0 {
+                                TwoFingerState::Draining
+                            } else {
+                                TwoFingerState::Idle
+                            };
+                            if matches!(&*drag_rc.borrow(), DragAction::Pinch { .. }) {
+                                *drag_rc.borrow_mut() = DragAction::None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let prev_drag = drag_rc.borrow().clone();
+                    if let DragAction::Pan {
+                        pointer_id,
+                        moved: false,
+                        ..
+                    } = prev_drag
+                    {
+                        if pointer_id == ev_pid {
+                            discard_pending_camera_if(&pending_cam_mv, |u| {
+                                u.owner == CameraUpdateOwner::PointerPan(pointer_id)
+                            });
+                            let _ = is_panning_ui.try_set(false);
+                            pan_cache_origin.set_value(None);
+                            *drag_rc.borrow_mut() = DragAction::None;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // Update tracked pointer coordinates, PendingPair -> CommittedNav promotion, and long-press pan.
             let mut long_press_pan = false;
-            let pinch_pts: Option<Vec<(f64, f64)>> = {
+            let mut promote_pinch: Option<(u64, [(f64, f64); 2])> = None;
+            let pinch_pts: Option<(u64, Vec<(f64, f64)>)> = {
                 let mut tr = tracker_rc.borrow_mut();
-                if let Some(slot) = tr.pointers.get_mut(&ev.pointer_id()) {
+                if let Some(slot) = tr.pointers.get_mut(&ev_pid) {
                     slot.0 = sx;
                     slot.1 = sy;
                 }
                 if is_stylus {
-                    tr.last_pen_ms = now_ms();
-                    tr.two_finger_tap_active = false;
-                    tr.two_finger_moved = true;
-                    // Arm stylus/palm-rejection mode immediately on Bluetooth stylus hover
+                    tr.last_pen_ms = ts_activity;
+                    if matches!(tr.two_finger, TwoFingerState::PendingPair { .. }) {
+                        tr.two_finger = if tr.has_active_touch() {
+                            TwoFingerState::Draining
+                        } else {
+                            TwoFingerState::Idle
+                        };
+                    }
+                    // Arm stylus/palm-rejection mode immediately on dedicated stylus hover
                     // so resting the palm before touching the pen tip down is cleanly rejected.
                     if !pen_mode.try_get_untracked().unwrap_or(false) {
                         let _ = pen_mode.try_set(true);
@@ -6766,46 +6947,79 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 let has_pen_active = tr.pointers.values().any(|(_, _, t)| t == "pen");
-                if tr.two_finger_tap_active {
-                    let is_palm_move = is_palm_touch_event(&ev);
-                    let moved_too_far = has_pen_active
-                        || is_palm_move
-                        || matches!(&*drag_rc.borrow(), DragAction::Pan { moved: true, .. })
-                        || tr.two_finger_start_pts.iter().any(|&(pid, sx0, sy0)| {
-                            tr.pointers
-                                .get(&pid)
-                                .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > 28.0)
-                        });
-                    if moved_too_far {
-                        tr.two_finger_moved = true;
-                        tr.two_finger_tap_active = false;
+                let touch_count = tr.touch_count();
+                if is_touch && matches!(tr.two_finger, TwoFingerState::Draining) {
+                    return;
+                }
+                if let TwoFingerState::PendingPair {
+                    gesture_id,
+                    ref page_id,
+                    pts,
+                    first_up_ms,
+                    ..
+                } = tr.two_finger
+                {
+                    let cur_pid = notebook
+                        .try_with_untracked(|nb| nb.active_page().map(|p| p.id.clone()))
+                        .flatten();
+                    let stale_page = cur_pid.as_deref() != Some(page_id.as_str());
+                    if has_pen_active || stale_page || touch_count > 2 {
+                        tr.two_finger = if touch_count > 0 {
+                            TwoFingerState::Draining
+                        } else {
+                            TwoFingerState::Idle
+                        };
+                        return;
+                    }
+                    let moved_beyond_slop = pts.iter().any(|&(pid, sx0, sy0)| {
+                        tr.pointers
+                            .get(&pid)
+                            .is_some_and(|&(cx, cy, _)| (cx - sx0).hypot(cy - sy0) > TWO_FINGER_TAP_SLOP_PX)
+                    });
+                    if moved_beyond_slop && touch_count == 2 && first_up_ms == 0 {
+                        if let (Some(&(x0, y0, _)), Some(&(x1, y1, _))) =
+                            (tr.pointers.get(&pts[0].0), tr.pointers.get(&pts[1].0))
+                        {
+                            tr.two_finger = TwoFingerState::CommittedNav { gesture_id };
+                            promote_pinch = Some((gesture_id, [(x0, y0), (x1, y1)]));
+                        }
+                    } else if moved_beyond_slop {
+                        tr.two_finger = if touch_count > 0 {
+                            TwoFingerState::Draining
+                        } else {
+                            TwoFingerState::Idle
+                        };
+                        return;
+                    } else {
+                        // Sub-slop jitter while PendingPair is active: never write any camera frame.
+                        return;
                     }
                 }
-                let touch_count = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                if touch_count >= 2 && !has_pen_active {
-                    let pts: Vec<(f64, f64)> = tr
-                        .pointers
-                        .values()
-                        .filter(|(_, _, t)| t == "touch")
-                        .map(|(x, y, _)| (*x, *y))
-                        .collect();
-                    if touch_count > 2 {
-                        tr.two_finger_moved = true;
-                        tr.two_finger_tap_active = false;
+
+                if let TwoFingerState::CommittedNav { gesture_id } = tr.two_finger {
+                    if touch_count >= 2 && !has_pen_active {
+                        let pts: Vec<(f64, f64)> = tr
+                            .pointers
+                            .values()
+                            .filter(|(_, _, t)| t == "touch")
+                            .map(|(x, y, _)| (*x, *y))
+                            .collect();
+                        Some((gesture_id, pts))
+                    } else {
+                        None
                     }
-                    Some(pts)
                 } else {
                     if is_touch
                         && touch_count == 1
                         && !tr.touch_moved
                         && !has_pen_active
-                        && !is_palm_touch_event(&ev)
                         && !pen_mode.try_get_untracked().unwrap_or(false)
+                        && !tr.stylus_detected
                     {
                         let dist = (sx - tr.touch_start_pos.0).hypot(sy - tr.touch_start_pos.1);
                         if dist > 20.0 {
                             tr.touch_moved = true;
-                        } else if now_ms().saturating_sub(tr.touch_start_ms) >= 420 {
+                        } else if ts_activity.saturating_sub(tr.touch_start_ms) >= 420 {
                             tr.touch_moved = true;
                             long_press_pan = true;
                         }
@@ -6813,6 +7027,27 @@ pub fn WhiteboardView() -> impl IntoView {
                     None
                 }
             };
+
+            if let Some((gid, [(x0, y0), (x1, y1)])) = promote_pinch {
+                let dist = (x1 - x0).hypot(y1 - y0).max(10.0);
+                let mid_x = (x0 + x1) * 0.5;
+                let mid_y = (y0 + y1) * 0.5;
+                let _ = notebook.try_with_untracked(|nb| {
+                    if let Some(page) = nb.active_page() {
+                        *drag_rc.borrow_mut() = DragAction::Pinch {
+                            gesture_id: gid,
+                            start_dist: dist,
+                            start_mid_x: mid_x,
+                            start_mid_y: mid_y,
+                            orig_cx: page.camera.x,
+                            orig_cy: page.camera.y,
+                            orig_zoom: page.camera.zoom,
+                            started_at: ts_activity,
+                        };
+                    }
+                });
+                return;
+            }
 
             if long_press_pan
                 && !matches!(&*drag_rc.borrow(), DragAction::Pan { .. } | DragAction::Pinch { .. })
@@ -6870,11 +7105,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     pan_cache_origin.set_value(Some((cam_x, cam_y)));
                     *drag_rc.borrow_mut() = DragAction::Pan {
+                        pointer_id: ev_pid,
                         start_sx: sx,
                         start_sy: sy,
                         orig_cx: cam_x,
                         orig_cy: cam_y,
                         is_right_button: false,
+                        is_touch: true,
+                        started_at: ts_activity,
                         moved: true,
                     };
                 }
@@ -6887,42 +7125,68 @@ pub fn WhiteboardView() -> impl IntoView {
 
             match action {
                 DragAction::Pinch {
+                    gesture_id,
                     start_dist,
                     start_mid_x,
                     start_mid_y,
                     orig_cx,
                     orig_cy,
                     orig_zoom,
+                    ..
                 } => {
-                    if let Some(pts) = pinch_pts {
-                        if pts.len() >= 2 {
-                            let curr_dist = (pts[1].0 - pts[0].0)
-                                .hypot(pts[1].1 - pts[0].1)
-                                .max(10.0);
-                            let mid_x = (pts[0].0 + pts[1].0) * 0.5;
-                            let mid_y = (pts[0].1 + pts[1].1) * 0.5;
-                            let new_z = (orig_zoom * (curr_dist / start_dist)).clamp(0.1, 6.0);
-                            let ratio = new_z / orig_zoom;
-                            let new_cx = mid_x - (start_mid_x - orig_cx) * ratio;
-                            let new_cy = mid_y - (start_mid_y - orig_cy) * ratio;
-                            *pending_cam_mv.lock().unwrap() = Some((new_cx, new_cy, new_z));
-                            pan_cache_origin.set_value(None);
-                            redraw();
+                    if let Some((active_gid, pts)) = pinch_pts {
+                        if active_gid == gesture_id && pts.len() >= 2 {
+                            if let Some(page_id) = notebook
+                                .try_with_untracked(|nb| nb.active_page().map(|p| p.id.clone()))
+                                .flatten()
+                            {
+                                let curr_dist = (pts[1].0 - pts[0].0)
+                                    .hypot(pts[1].1 - pts[0].1)
+                                    .max(10.0);
+                                let mid_x = (pts[0].0 + pts[1].0) * 0.5;
+                                let mid_y = (pts[0].1 + pts[1].1) * 0.5;
+                                let new_z = (orig_zoom * (curr_dist / start_dist)).clamp(0.1, 6.0);
+                                let ratio = new_z / orig_zoom;
+                                let new_cx = mid_x - (start_mid_x - orig_cx) * ratio;
+                                let new_cy = mid_y - (start_mid_y - orig_cy) * ratio;
+                                *pending_cam_mv.lock().unwrap() = Some(PendingCameraUpdate {
+                                    page_id,
+                                    owner: CameraUpdateOwner::TouchGesture(gesture_id),
+                                    x: new_cx,
+                                    y: new_cy,
+                                    zoom: new_z,
+                                });
+                                pan_cache_origin.set_value(None);
+                                redraw();
+                            }
                         }
                     }
                 }
                 DragAction::Pan {
+                    pointer_id,
                     start_sx,
                     start_sy,
                     orig_cx,
                     orig_cy,
                     is_right_button,
+                    is_touch: pan_is_touch,
                     moved,
+                    ..
                 } => {
+                    if ev_pid != pointer_id {
+                        return;
+                    }
                     let dx = sx - start_sx;
                     let dy = sy - start_sy;
-                    if is_right_button && !moved {
-                        if dx.hypot(dy) <= 4.0 {
+                    if !moved {
+                        let deadzone = if pan_is_touch {
+                            TOUCH_PAN_DEADZONE_PX
+                        } else if is_right_button {
+                            4.0
+                        } else {
+                            0.0
+                        };
+                        if deadzone > 0.0 && dx.hypot(dy) <= deadzone {
                             return;
                         }
                         if let DragAction::Pan {
@@ -6931,20 +7195,34 @@ pub fn WhiteboardView() -> impl IntoView {
                         {
                             *m = true;
                         }
+                        if pan_is_touch {
+                            tracker_rc.borrow_mut().touch_moved = true;
+                        }
                     }
+                    let Some((page_id, page_zoom)) = notebook
+                        .try_with_untracked(|nb| {
+                            nb.active_page().map(|p| (p.id.clone(), p.camera.zoom))
+                        })
+                        .flatten()
+                    else {
+                        return;
+                    };
                     let new_cx = orig_cx + dx;
                     let new_cy = orig_cy + dy;
                     let cur_z = pending_cam_mv
                         .lock()
                         .unwrap()
-                        .map(|(_, _, z)| z)
-                        .or_else(|| {
-                            notebook
-                                .try_with_untracked(|nb| nb.active_page().map(|p| p.camera.zoom))
-                                .flatten()
-                        })
-                        .unwrap_or(1.0);
-                    *pending_cam_mv.lock().unwrap() = Some((new_cx, new_cy, cur_z));
+                        .as_ref()
+                        .filter(|u| u.page_id == page_id)
+                        .map(|u| u.zoom)
+                        .unwrap_or(page_zoom);
+                    *pending_cam_mv.lock().unwrap() = Some(PendingCameraUpdate {
+                        page_id,
+                        owner: CameraUpdateOwner::PointerPan(pointer_id),
+                        x: new_cx,
+                        y: new_cy,
+                        zoom: cur_z,
+                    });
                     redraw();
                 }
                 DragAction::Freehand { .. } => {
@@ -7945,14 +8223,21 @@ pub fn WhiteboardView() -> impl IntoView {
         let undo_on_two_finger = do_undo.clone();
         let hold_adj_orig_up = hold_adjust_orig.clone();
         let hold_adj_anchor_up = hold_adjust_anchor.clone();
-        move |ev: web_sys::PointerEvent, is_cancel: bool| {
+        move |ev: web_sys::PointerEvent, is_cancel: bool| -> bool {
             let ev_pid = ev.pointer_id();
+            if tracker_rc.borrow_mut().rejected_pointer_ids.remove(&ev_pid) {
+                return false;
+            }
+            let ptype = ev.pointer_type();
+            let ev_is_stylus = {
+                let mut tr = tracker_rc.borrow_mut();
+                tr.stylus_pointer_ids.remove(&ev_pid) || is_stylus_pointer_with_type(&ev, &ptype)
+            };
+            let ev_is_touch = ptype == "touch" && !ev_is_stylus;
             if matches!(&*drag_rc.borrow(), DragAction::Erase { pointer_id, .. } if *pointer_id != ev_pid) {
                 tracker_rc.borrow_mut().pointers.remove(&ev_pid);
-                return;
+                return ev_is_stylus;
             }
-            let ev_is_stylus = is_stylus_pointer(&ev);
-            let ev_is_touch = ev.pointer_type() == "touch" && !ev_is_stylus;
             // Ignore stray palm/other-pointer lift or cancel while a different pointer is actively drawing
             if active_fh_rc
                 .borrow()
@@ -7961,8 +8246,14 @@ pub fn WhiteboardView() -> impl IntoView {
             {
                 let mut tr = tracker_rc.borrow_mut();
                 tr.pointers.remove(&ev_pid);
-                tr.two_finger_tap_active = false;
-                return;
+                if matches!(tr.two_finger, TwoFingerState::PendingPair { .. }) {
+                    tr.two_finger = if tr.has_active_touch() {
+                        TwoFingerState::Draining
+                    } else {
+                        TwoFingerState::Idle
+                    };
+                }
+                return ev_is_stylus;
             }
             cancel_cursor_idle_hide();
             let ts_up_now = now_ms();
@@ -7972,93 +8263,126 @@ pub fn WhiteboardView() -> impl IntoView {
                     (cx - rl, cy - rt)
                 })
             });
-            let trigger_two_finger_undo = {
+            let cur_page_id = notebook
+                .try_with_untracked(|nb| nb.active_page().map(|p| p.id.clone()))
+                .flatten();
+
+            let mut trigger_two_finger_undo = false;
+            let mut consume_without_drag_commit = false;
+            {
                 let mut tr = tracker_rc.borrow_mut();
                 let ts_up = ts_up_now;
                 if ev_is_stylus {
                     tr.last_pen_ms = ts_up;
-                    tr.two_finger_tap_active = false;
-                    tr.two_finger_moved = true;
-                }
-                if tr.two_finger_tap_active {
-                    let is_palm_up = is_palm_touch_event(&ev);
-                    let moved_up = is_palm_up
-                        || tr
-                            .two_finger_start_pts
-                            .iter()
-                            .find(|&&(pid, _, _)| pid == ev_pid)
-                            .map(|&(_, sx0, sy0)| {
-                                let cur = up_screen_pos.or_else(|| {
-                                    tr.pointers.get(&ev_pid).map(|&(cx, cy, _)| (cx, cy))
-                                });
-                                cur.is_some_and(|(cx, cy)| (cx - sx0).hypot(cy - sy0) > 28.0)
-                            })
-                            .unwrap_or(false);
-                    if moved_up {
-                        tr.two_finger_moved = true;
-                        tr.two_finger_tap_active = false;
-                        tr.two_finger_start_camera = None;
+                    if matches!(tr.two_finger, TwoFingerState::PendingPair { .. }) {
+                        tr.two_finger = if tr.has_active_touch() {
+                            TwoFingerState::Draining
+                        } else {
+                            TwoFingerState::Idle
+                        };
                     }
                 }
-                tr.pointers.remove(&ev_pid);
+                let prev_pos = tr.pointers.remove(&ev_pid).map(|(x, y, _)| (x, y));
                 let has_pen_remaining = tr.pointers.values().any(|(_, _, t)| t == "pen");
-                let remaining_touch = tr.pointers.values().filter(|(_, _, t)| t == "touch").count();
-                let recent_pen = has_pen_remaining || ts_up.saturating_sub(tr.last_pen_ms) < 900;
-                if is_cancel || recent_pen {
-                    tr.two_finger_tap_active = false;
-                    tr.two_finger_moved = false;
-                    tr.two_finger_start_camera = None;
-                    tr.first_finger_up_ms = 0;
-                    false
-                } else if ev_is_touch && remaining_touch == 1 {
-                    if tr.two_finger_tap_active && tr.first_finger_up_ms == 0 {
-                        tr.first_finger_up_ms = ts_up;
+                let remaining_touch = tr.touch_count();
+                let recent_pen = has_pen_remaining
+                    || ts_up.saturating_sub(tr.last_pen_ms) < POST_PEN_TOUCH_GUARD_MS;
+
+                if ev_is_touch {
+                    let state = std::mem::take(&mut tr.two_finger);
+                    match state {
+                        TwoFingerState::Idle => {
+                            tr.two_finger = TwoFingerState::Idle;
+                        }
+                        TwoFingerState::PendingPair {
+                            gesture_id,
+                            page_id,
+                            start_ms,
+                            pts,
+                            first_up_ms,
+                            undo_enabled,
+                        } => {
+                            consume_without_drag_commit = true;
+                            let is_palm_up = is_palm_touch_event(&ev);
+                            let moved_up = is_palm_up
+                                || pts
+                                    .iter()
+                                    .find(|&&(pid, _, _)| pid == ev_pid)
+                                    .map(|&(_, sx0, sy0)| {
+                                        let cur = up_screen_pos.or(prev_pos);
+                                        cur.is_some_and(|(cx, cy)| {
+                                            (cx - sx0).hypot(cy - sy0) > TWO_FINGER_TAP_SLOP_PX
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            let stale_page = cur_page_id.as_deref() != Some(page_id.as_str());
+                            let timed_out = ts_up.saturating_sub(start_ms) > TWO_FINGER_TAP_MAX_MS
+                                || ts_up.saturating_sub(tr.first_touch_ms) > TWO_FINGER_TAP_MAX_MS;
+                            if is_cancel || recent_pen || moved_up || stale_page || timed_out {
+                                tr.two_finger = if remaining_touch > 0 {
+                                    TwoFingerState::Draining
+                                } else {
+                                    TwoFingerState::Idle
+                                };
+                            } else if remaining_touch == 1 {
+                                tr.two_finger = TwoFingerState::PendingPair {
+                                    gesture_id,
+                                    page_id,
+                                    start_ms,
+                                    pts,
+                                    first_up_ms: if first_up_ms == 0 { ts_up } else { first_up_ms },
+                                    undo_enabled,
+                                };
+                            } else if remaining_touch == 0 {
+                                let lifted_together = first_up_ms > 0
+                                    && ts_up.saturating_sub(first_up_ms) <= TWO_FINGER_LIFT_GAP_MS;
+                                tr.two_finger = TwoFingerState::Idle;
+                                trigger_two_finger_undo = lifted_together
+                                    && undo_enabled
+                                    && two_finger_tap_undo.try_get_untracked().unwrap_or(false);
+                            } else {
+                                tr.two_finger = TwoFingerState::Draining;
+                            }
+                        }
+                        TwoFingerState::CommittedNav { .. } => {
+                            if remaining_touch > 0 {
+                                tr.two_finger = TwoFingerState::Draining;
+                            } else {
+                                tr.two_finger = TwoFingerState::Idle;
+                            }
+                        }
+                        TwoFingerState::Draining => {
+                            consume_without_drag_commit = true;
+                            tr.two_finger = if remaining_touch > 0 {
+                                TwoFingerState::Draining
+                            } else {
+                                TwoFingerState::Idle
+                            };
+                        }
                     }
-                    false
-                } else if ev_is_touch && remaining_touch == 0 {
-                    let lifted_together = tr.first_finger_up_ms > 0
-                        && ts_up.saturating_sub(tr.first_finger_up_ms) <= 260;
-                    let was_tap = tr.two_finger_tap_active
-                        && !tr.two_finger_moved
-                        && lifted_together
-                        && ts_up.saturating_sub(tr.first_touch_ms) <= 480
-                        && ts_up.saturating_sub(tr.two_finger_start_ms) <= 480;
-                    tr.two_finger_tap_active = false;
-                    tr.two_finger_moved = false;
-                    tr.first_finger_up_ms = 0;
-                    was_tap && two_finger_tap_undo.try_get_untracked().unwrap_or(false)
-                } else {
-                    false
                 }
-            };
-            *last_erase_rc.borrow_mut() = None;
-            let action = drag_rc.borrow().clone();
-            *drag_rc.borrow_mut() = DragAction::None;
+            }
             if let Some(canvas) = canvas_ref.get_untracked() {
                 let _ = canvas.release_pointer_capture(ev_pid);
             }
             if trigger_two_finger_undo {
-                // A two-finger "tap" still arms a pinch, so finger jitter can pan/zoom
-                // the camera a few pixels before lift. Restore the exact pre-gesture
-                // viewport so undo never relocates the canvas view.
+                // PendingPair never wrote a camera frame, so Undo preserves the exact viewport.
                 let _ = is_panning_ui.try_set(false);
                 pan_cache_origin.set_value(None);
-                if let Some((cx, cy, cz)) = tracker_rc.borrow().two_finger_start_camera {
-                    pending_cam_up.lock().unwrap().take();
-                    notebook.update_untracked(|nb| {
-                        if let Some(p) = nb.active_page_mut() {
-                            p.camera.x = cx;
-                            p.camera.y = cy;
-                            p.camera.zoom = cz;
-                        }
-                    });
-                    scene_cache_sig.set_value(None);
-                }
-                tracker_rc.borrow_mut().two_finger_start_camera = None;
+                *drag_rc.borrow_mut() = DragAction::None;
                 undo_on_two_finger();
                 redraw();
-                return;
+                return ev_is_stylus;
             }
+            if consume_without_drag_commit {
+                return ev_is_stylus;
+            }
+            if matches!(&*drag_rc.borrow(), DragAction::Pan { pointer_id, .. } if *pointer_id != ev_pid) {
+                return ev_is_stylus;
+            }
+            *last_erase_rc.borrow_mut() = None;
+            let action = drag_rc.borrow().clone();
+            *drag_rc.borrow_mut() = DragAction::None;
             match action {
                 DragAction::Freehand { .. } => {
                     is_drawing_freehand.set_value(false);
@@ -8274,15 +8598,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     moved,
                     ..
                 } => {
-                    if let Some((cx, cy, cz)) = pending_cam_up.lock().unwrap().take() {
-                        notebook.update_untracked(|nb| {
-                            if let Some(p) = nb.active_page_mut() {
-                                p.camera.x = cx;
-                                p.camera.y = cy;
-                                p.camera.zoom = cz;
-                            }
-                        });
-                    }
+                    flush_pending_camera(&pending_cam_up, notebook, live_zoom_pct);
                     let _ = is_panning_ui.try_set(false);
                     pan_cache_origin.set_value(None);
                     scene_cache_sig.set_value(None);
@@ -8297,19 +8613,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Pinch { .. } => {
-                    if let Some((cx, cy, cz)) = pending_cam_up.lock().unwrap().take() {
-                        notebook.update_untracked(|nb| {
-                            if let Some(p) = nb.active_page_mut() {
-                                p.camera.x = cx;
-                                p.camera.y = cy;
-                                p.camera.zoom = cz;
-                            }
-                        });
-                        let pct = (cz * 100.0).round() as i32;
-                        if live_zoom_pct.try_get_untracked() != Some(pct) {
-                            let _ = live_zoom_pct.try_set(pct);
-                        }
-                    }
+                    flush_pending_camera(&pending_cam_up, notebook, live_zoom_pct);
                     pan_cache_origin.set_value(None);
                     scene_cache_sig.set_value(None);
                     let _ = notebook.try_update(|_| {});
@@ -8580,6 +8884,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 _ => {}
             }
+            ev_is_stylus
         }
     };
     let take_erase_batch = move |pid: i32| {
@@ -8592,8 +8897,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let stylus_act_up = Arc::clone(&dispatch_stylus_action);
         move |ev: web_sys::PointerEvent| {
             if let Some(batch) = take(ev.pointer_id()) { flush_erase(batch); }
-            f(ev, false);
-            if stylus_temp_prev_tool.get_value().is_some() {
+            let was_stylus = f(ev, false);
+            if was_stylus && stylus_temp_prev_tool.get_value().is_some() {
                 stylus_act_up(StylusButtonAction::HoldToErase, false);
             }
         }
@@ -8602,8 +8907,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let stylus_act_cancel = Arc::clone(&dispatch_stylus_action);
         move |ev: web_sys::PointerEvent| {
             take_erase_batch(ev.pointer_id());
-            finish_pointer(ev, true);
-            if stylus_temp_prev_tool.get_value().is_some() {
+            let was_stylus = finish_pointer(ev, true);
+            if was_stylus && stylus_temp_prev_tool.get_value().is_some() {
                 stylus_act_cancel(StylusButtonAction::HoldToErase, false);
             }
         }
@@ -8612,8 +8917,15 @@ pub fn WhiteboardView() -> impl IntoView {
         let cancel = on_pointer_cancel.clone();
         let drag = drag_state.clone();
         move |ev: web_sys::PointerEvent| {
-            let owns_erase = matches!(&*drag.borrow(), DragAction::Erase { pointer_id, .. } if *pointer_id == ev.pointer_id());
-            if owns_erase { cancel(ev); }
+            let pid = ev.pointer_id();
+            let should_cancel = matches!(
+                &*drag.borrow(),
+                DragAction::Erase { pointer_id, .. } | DragAction::Pan { pointer_id, .. }
+                    if *pointer_id == pid
+            ) || matches!(&*drag.borrow(), DragAction::Pinch { .. });
+            if should_cancel {
+                cancel(ev);
+            }
         }
     };
 
@@ -8773,6 +9085,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 .try_with_untracked(|nb| {
                     nb.active_page().map(|p| {
                         (
+                            p.id.clone(),
                             p.camera.x,
                             p.camera.y,
                             p.camera.zoom,
@@ -8782,10 +9095,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     })
                 })
                 .flatten();
-            if let Some((base_x, base_y, base_z, is_nb, nb_total_h)) = page_info {
+            if let Some((page_id, base_x, base_y, base_z, is_nb, nb_total_h)) = page_info {
                 let (mut cx, mut cy, mut cz) = pending_cam_w
                     .lock()
                     .unwrap()
+                    .as_ref()
+                    .filter(|u| u.page_id == page_id)
+                    .map(|u| (u.x, u.y, u.zoom))
                     .unwrap_or((base_x, base_y, base_z));
                 let zoom_gesture = if is_nb {
                     ev.ctrl_key() || ev.meta_key()
@@ -8809,7 +9125,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         cy = cy.clamp(min_y, 64.0);
                     }
                 }
-                *pending_cam_w.lock().unwrap() = Some((cx, cy, cz));
+                *pending_cam_w.lock().unwrap() = Some(PendingCameraUpdate {
+                    page_id,
+                    owner: CameraUpdateOwner::Wheel,
+                    x: cx,
+                    y: cy,
+                    zoom: cz,
+                });
             }
             pan_cache_origin.set_value(None);
             scene_cache_sig.set_value(None);

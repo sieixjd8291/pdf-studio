@@ -1197,6 +1197,17 @@ pub fn elements_in_marquee(
     out
 }
 
+/// Returns `true` for imported/embedded visual assets (`Image`, `PdfDocument`, `FileCard`)
+/// whose corner handles resize proportionally by default while edge handles resize a single axis.
+pub fn is_aspect_locked_asset(el: &WhiteboardElement) -> bool {
+    matches!(
+        el.kind,
+        ElementKind::Image { .. }
+            | ElementKind::PdfDocument { .. }
+            | ElementKind::FileCard { .. }
+    )
+}
+
 pub fn apply_resize_to_element(
     orig: &WhiteboardElement,
     handle: ResizeHandle,
@@ -1206,6 +1217,83 @@ pub fn apply_resize_to_element(
 ) -> WhiteboardElement {
     let mut el = orig.clone();
     let (ox1, oy1, ox2, oy2) = orig.bounds();
+    let old_w = (ox2 - ox1).max(1.0);
+    let old_h = (oy2 - oy1).max(1.0);
+    let min_dim = 12.0;
+
+    if is_aspect_locked_asset(orig) {
+        if handle == ResizeHandle::Rotate {
+            return el;
+        }
+        let cos_a = orig.angle.cos();
+        let sin_a = orig.angle.sin();
+        let (ldx, ldy) = if orig.angle.abs() > 1e-4 {
+            (dx * cos_a + dy * sin_a, -dx * sin_a + dy * cos_a)
+        } else {
+            (dx, dy)
+        };
+        let is_corner = matches!(
+            handle,
+            ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
+        );
+        let (nw, nh) = if is_corner {
+            let cand_w = match handle {
+                ResizeHandle::Nw | ResizeHandle::Sw => old_w - ldx,
+                ResizeHandle::Ne | ResizeHandle::Se => old_w + ldx,
+                _ => old_w,
+            };
+            let cand_h = match handle {
+                ResizeHandle::Nw | ResizeHandle::Ne => old_h - ldy,
+                ResizeHandle::Sw | ResizeHandle::Se => old_h + ldy,
+                _ => old_h,
+            };
+            let sx = cand_w / old_w;
+            let sy = cand_h / old_h;
+            let raw_scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
+                sx
+            } else {
+                sy
+            };
+            let min_scale = (min_dim / old_w).max(min_dim / old_h);
+            let scale = raw_scale.max(min_scale);
+            (old_w * scale, old_h * scale)
+        } else {
+            match handle {
+                ResizeHandle::E => ((old_w + ldx).max(min_dim), old_h),
+                ResizeHandle::W => ((old_w - ldx).max(min_dim), old_h),
+                ResizeHandle::S => (old_w, (old_h + ldy).max(min_dim)),
+                ResizeHandle::N => (old_w, (old_h - ldy).max(min_dim)),
+                _ => (old_w, old_h),
+            }
+        };
+        let dcx_l = match handle {
+            ResizeHandle::Nw | ResizeHandle::Sw | ResizeHandle::W => (old_w - nw) * 0.5,
+            ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::E => (nw - old_w) * 0.5,
+            _ => 0.0,
+        };
+        let dcy_l = match handle {
+            ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::N => (old_h - nh) * 0.5,
+            ResizeHandle::Sw | ResizeHandle::Se | ResizeHandle::S => (nh - old_h) * 0.5,
+            _ => 0.0,
+        };
+        let (dcx_w, dcy_w) = if orig.angle.abs() > 1e-4 {
+            (
+                dcx_l * cos_a - dcy_l * sin_a,
+                dcx_l * sin_a + dcy_l * cos_a,
+            )
+        } else {
+            (dcx_l, dcy_l)
+        };
+        let (ocx, ocy) = orig.center();
+        let ncx = ocx + dcx_w;
+        let ncy = ocy + dcy_w;
+        el.x = ncx - nw * 0.5;
+        el.y = ncy - nh * 0.5;
+        el.width = nw;
+        el.height = nh;
+        return el;
+    }
+
     let (mut x1, mut y1, mut x2, mut y2) = (ox1, oy1, ox2, oy2);
     match handle {
         ResizeHandle::Nw => {
@@ -1239,14 +1327,12 @@ pub fn apply_resize_to_element(
         ResizeHandle::Rotate => return el,
     }
 
-    let nw = (x2 - x1).max(12.0);
-    let mut nh = (y2 - y1).max(12.0);
-    let old_w = (ox2 - ox1).max(1.0);
-    let old_h = (oy2 - oy1).max(1.0);
+    let nw = (x2 - x1).max(min_dim);
+    let mut nh = (y2 - y1).max(min_dim);
     if keep_aspect && old_w > 1.0 && old_h > 1.0 {
         let ratio = old_w / old_h;
         if (nw / nh - ratio).abs() > 1e-4 {
-            nh = (nw / ratio).max(12.0);
+            nh = (nw / ratio).max(min_dim);
         }
     }
 
@@ -1431,12 +1517,13 @@ pub fn apply_resize_to_group(
     let mut sx = ((nx2 - nx1) / gw).max(0.05);
     let mut sy = ((ny2 - ny1) / gh).max(0.05);
     if is_corner && lock_aspect {
+        let min_scale = (min_dim / gw).max(min_dim / gh).max(0.05);
         let uniform = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
             sx
         } else {
             sy
         }
-        .max(0.05);
+        .max(min_scale);
         sx = uniform;
         sy = uniform;
     }
