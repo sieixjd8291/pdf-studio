@@ -136,7 +136,9 @@ fn PdfPageThumbCanvas(
                 is_rendered.set(true);
             }
         };
-        enqueue_thumb_render(page_number, handle, s, (*canvas).clone(), Box::new(done));
+        let canvas: web_sys::HtmlCanvasElement =
+            wasm_bindgen::JsCast::unchecked_into((*canvas).clone());
+        enqueue_thumb_render(page_number, handle, s, canvas, Box::new(done));
     });
 
     view! {
@@ -1176,8 +1178,11 @@ pub fn BookChapterMapperView(
                                                 prop:value=move || {
                                                     mapping_result
                                                         .get()
-                                                        .and_then(|m| m.chapters.get(idx))
-                                                        .map(|c| c.chapter_title.clone())
+                                                        .and_then(|m| {
+                                                            m.chapters
+                                                                .get(idx)
+                                                                .map(|c| c.chapter_title.clone())
+                                                        })
                                                         .unwrap_or_default()
                                                 }
                                                 on:input=move |ev| update_chapter(idx, Some(event_target_value(&ev)), None, None)
@@ -1295,8 +1300,15 @@ pub fn BookChapterMapperView(
                                                     prop:value=move || {
                                                         mapping_result
                                                             .get()
-                                                            .and_then(|m| m.chapters.get(idx))
-                                                            .map(|c| if c.start_page > 0 { c.start_page.to_string() } else { String::new() })
+                                                            .and_then(|m| {
+                                                                m.chapters.get(idx).map(|c| {
+                                                                    if c.start_page > 0 {
+                                                                        c.start_page.to_string()
+                                                                    } else {
+                                                                        String::new()
+                                                                    }
+                                                                })
+                                                            })
                                                             .unwrap_or_default()
                                                     }
                                                     aria-label=format!("Start page of chapter {ch_idx}")
@@ -1318,8 +1330,15 @@ pub fn BookChapterMapperView(
                                                     prop:value=move || {
                                                         mapping_result
                                                             .get()
-                                                            .and_then(|m| m.chapters.get(idx))
-                                                            .map(|c| if c.end_page > 0 { c.end_page.to_string() } else { String::new() })
+                                                            .and_then(|m| {
+                                                                m.chapters.get(idx).map(|c| {
+                                                                    if c.end_page > 0 {
+                                                                        c.end_page.to_string()
+                                                                    } else {
+                                                                        String::new()
+                                                                    }
+                                                                })
+                                                            })
                                                             .unwrap_or_default()
                                                     }
                                                     aria-label=format!("End page of chapter {ch_idx}")
