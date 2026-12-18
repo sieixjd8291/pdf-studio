@@ -6194,11 +6194,11 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   pointer-events: none;
 }
 .wb-tool-toast {
-  position: fixed;
-  top: 60px;
+  position: absolute;
+  top: 62px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100vw - 24px);
+  max-width: calc(100% - 24px);
   padding: 5px 11px;
   border-radius: 999px;
   background: var(--ink);
@@ -6211,6 +6211,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   pointer-events: none;
   box-shadow: var(--shadow-md);
   z-index: 55;
+}
+.wb-tool-toast.has-subbar {
+  top: 106px;
 }
 
 /* Top-right controls */
@@ -8568,7 +8571,8 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     gap: 6px;
     z-index: 36;
   }
-  .wb-tool-toast {
+  .wb-tool-toast,
+  .wb-tool-toast.has-subbar {
     top: auto;
     bottom: calc(118px + env(safe-area-inset-bottom, 0px));
     z-index: 55;
@@ -8875,7 +8879,8 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     top: calc(112px + env(safe-area-inset-top, 0px));
     bottom: auto;
   }
-  .wb-tool-toast {
+  .wb-tool-toast,
+  .wb-tool-toast.has-subbar {
     top: calc(110px + env(safe-area-inset-top, 0px));
     bottom: auto;
   }
@@ -8899,6 +8904,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     bottom: calc(64px + env(safe-area-inset-bottom, 0px));
   }
   .wb-tool-toast.has-subbar {
+    top: auto;
     bottom: calc(118px + env(safe-area-inset-bottom, 0px));
   }
 }
