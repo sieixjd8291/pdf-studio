@@ -12471,8 +12471,117 @@ pub fn WhiteboardView() -> impl IntoView {
                         vals
                     });
 
+                    // Horizontal drag-to-scroll for stylus & mouse on the compact toolstrip (.wb-props)
+                    // so pen drags scroll left/right immediately without native touch-scroll limitations.
+                    let props_drag_scroll =
+                        StoredValue::new_local(Option::<(i32, f64, f64, bool)>::None);
+
                     view! {
-                        <aside class="wb-props" aria-label="Element properties">
+                        <aside
+                            class="wb-props"
+                            aria-label="Element properties"
+                            on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                let ptype = ev.pointer_type();
+                                let is_pen_or_mouse = ptype == "pen"
+                                    || ptype == "mouse"
+                                    || is_stylus_pointer_with_type(&ev, &ptype);
+                                if !is_pen_or_mouse || ev.button() != 0 {
+                                    return;
+                                }
+                                let is_form_ctrl = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                                    .is_some_and(|el| {
+                                        el.closest("input, select, textarea").ok().flatten().is_some()
+                                    });
+                                if is_form_ctrl {
+                                    return;
+                                }
+                                let Some(aside) = ev
+                                    .current_target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                else {
+                                    return;
+                                };
+                                if aside.scroll_width() <= aside.client_width() + 2 {
+                                    return;
+                                }
+                                props_drag_scroll.set_value(Some((
+                                    ev.pointer_id(),
+                                    ev.client_x() as f64,
+                                    aside.scroll_left() as f64,
+                                    false,
+                                )));
+                            }
+                            on:pointermove=move |ev: web_sys::PointerEvent| {
+                                let pid = ev.pointer_id();
+                                let Some((track_pid, start_x, start_scroll, mut did_drag)) =
+                                    props_drag_scroll.get_value()
+                                else {
+                                    return;
+                                };
+                                if track_pid != pid {
+                                    return;
+                                }
+                                let Some(aside) = ev
+                                    .current_target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                else {
+                                    return;
+                                };
+                                let dx = ev.client_x() as f64 - start_x;
+                                if !did_drag && dx.abs() > 4.0 {
+                                    did_drag = true;
+                                    let _ = aside.set_pointer_capture(pid);
+                                    props_drag_scroll.set_value(Some((
+                                        track_pid,
+                                        start_x,
+                                        start_scroll,
+                                        true,
+                                    )));
+                                }
+                                if did_drag {
+                                    ev.prevent_default();
+                                    aside.set_scroll_left((start_scroll - dx).round() as i32);
+                                }
+                            }
+                            on:pointerup=move |ev: web_sys::PointerEvent| {
+                                let pid = ev.pointer_id();
+                                if let Some((track_pid, _, _, did_drag)) =
+                                    props_drag_scroll.get_value()
+                                {
+                                    if track_pid == pid {
+                                        props_drag_scroll.set_value(None);
+                                        if did_drag {
+                                            if let Some(aside) = ev
+                                                .current_target()
+                                                .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                            {
+                                                let _ = aside.release_pointer_capture(pid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            on:pointercancel=move |ev: web_sys::PointerEvent| {
+                                let pid = ev.pointer_id();
+                                if let Some((track_pid, _, _, did_drag)) =
+                                    props_drag_scroll.get_value()
+                                {
+                                    if track_pid == pid {
+                                        props_drag_scroll.set_value(None);
+                                        if did_drag {
+                                            if let Some(aside) = ev
+                                                .current_target()
+                                                .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                            {
+                                                let _ = aside.release_pointer_capture(pid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        >
                             // Stroke Color (hidden for pure media selections like Image/PDF/FileCard)
                             {move || {
                                 let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky) = prop_ctx.get();
