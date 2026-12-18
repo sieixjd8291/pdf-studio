@@ -1176,30 +1176,25 @@ pub fn WhiteboardView() -> impl IntoView {
             WhiteboardTool::Custom(_) => "Custom Tool",
         }
     };
+    let selected_ids = RwSignal::new(HashSet::<String>::new());
+    let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
     let switch_tool = move |target: WhiteboardTool| {
+        stylus_temp_prev_tool.set_value(None);
         let cur = active_tool
             .try_get_untracked()
             .unwrap_or(WhiteboardTool::Select);
-        let next = if cur == target {
-            let prev = last_tool
-                .try_get_untracked()
-                .unwrap_or(WhiteboardTool::Select);
-            if prev != cur {
-                let _ = last_tool.try_set(cur);
-                let _ = active_tool.try_set(prev.clone());
-                prev
-            } else {
-                cur
-            }
-        } else {
+        if cur != target {
             let _ = last_tool.try_set(cur);
             let _ = active_tool.try_set(target.clone());
-            target
-        };
-        show_tool_tip(tool_tip_label(&next).to_string());
+        }
+        if !matches!(target, WhiteboardTool::Select | WhiteboardTool::Lasso)
+            && !selected_ids.try_get_untracked().unwrap_or_default().is_empty()
+        {
+            let _ = selected_ids.try_set(HashSet::new());
+        }
+        show_tool_tip(tool_tip_label(&target).to_string());
     };
     let tool_locked = RwSignal::new(false);
-    let selected_ids = RwSignal::new(HashSet::<String>::new());
     let default_style = RwSignal::new(ElementStyle::default());
     let default_routing = RwSignal::new(ArrowRouting::Straight);
     let default_start_head = RwSignal::new(Arrowhead::None);
@@ -1337,7 +1332,6 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     });
     let tablet_telemetry = RwSignal::new(TabletTelemetry::default());
-    let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
     let stylus_prev_buttons_mask: StoredValue<u16> = StoredValue::new(0);
 
     Effect::new(move |_| {
@@ -3965,6 +3959,22 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let pending_cam_undo = pending_camera.clone();
         move || {
+            // Flush any in-flight wheel/pan/pinch camera frame BEFORE reading or mutating
+            // page state so undo never snaps the viewport back to an earlier camera position.
+            if let Some((cx, cy, cz)) = pending_cam_undo.lock().unwrap().take() {
+                notebook.update_untracked(|nb| {
+                    if let Some(p) = nb.active_page_mut() {
+                        p.camera.x = cx;
+                        p.camera.y = cy;
+                        p.camera.zoom = cz;
+                    }
+                });
+                let pct = (cz * 100.0).round() as i32;
+                if live_zoom_pct.try_get_untracked() != Some(pct) {
+                    let _ = live_zoom_pct.try_set(pct);
+                }
+            }
+            pan_cache_origin.set_value(None);
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
             let _ = notebook.try_update_untracked(|nb| {
@@ -4086,6 +4096,22 @@ pub fn WhiteboardView() -> impl IntoView {
         let persist = persist_notebook.clone();
         let pending_cam_redo = pending_camera.clone();
         move || {
+            // Flush any in-flight wheel/pan/pinch camera frame BEFORE reading or mutating
+            // page state so redo never snaps the viewport back to an earlier camera position.
+            if let Some((cx, cy, cz)) = pending_cam_redo.lock().unwrap().take() {
+                notebook.update_untracked(|nb| {
+                    if let Some(p) = nb.active_page_mut() {
+                        p.camera.x = cx;
+                        p.camera.y = cy;
+                        p.camera.zoom = cz;
+                    }
+                });
+                let pct = (cz * 100.0).round() as i32;
+                if live_zoom_pct.try_get_untracked() != Some(pct) {
+                    let _ = live_zoom_pct.try_set(pct);
+                }
+            }
+            pan_cache_origin.set_value(None);
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
             let _ = notebook.try_update_untracked(|nb| {
@@ -4223,6 +4249,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if !is_press {
                     return;
                 }
+                stylus_temp_prev_tool.set_value(None);
                 let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                 let is_pen_tool =
                     |t: &WhiteboardTool| matches!(t, WhiteboardTool::Pencil | WhiteboardTool::Custom(_));
@@ -4242,15 +4269,24 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                     let _ = active_tool.try_set(WhiteboardTool::Eraser);
                 }
+                if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                    let _ = selected_ids.try_set(HashSet::new());
+                }
             }
             StylusButtonAction::SwitchLastTool => {
                 if !is_press {
                     return;
                 }
+                stylus_temp_prev_tool.set_value(None);
                 let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                 let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                 let _ = last_tool.try_set(cur);
-                let _ = active_tool.try_set(prev);
+                let _ = active_tool.try_set(prev.clone());
+                if !matches!(prev, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                    && !selected_ids.try_get_untracked().unwrap_or_default().is_empty()
+                {
+                    let _ = selected_ids.try_set(HashSet::new());
+                }
             }
             StylusButtonAction::Undo => {
                 if is_press {
@@ -4264,6 +4300,7 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             StylusButtonAction::LassoSelect => {
                 if is_press {
+                    stylus_temp_prev_tool.set_value(None);
                     let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                     if cur != WhiteboardTool::Lasso {
                         let _ = last_tool.try_set(cur);
@@ -4273,20 +4310,28 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             StylusButtonAction::HandPan => {
                 if is_press {
+                    stylus_temp_prev_tool.set_value(None);
                     let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                     if cur != WhiteboardTool::Hand {
                         let _ = last_tool.try_set(cur);
                     }
                     let _ = active_tool.try_set(WhiteboardTool::Hand);
+                    if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                        let _ = selected_ids.try_set(HashSet::new());
+                    }
                 }
             }
             StylusButtonAction::LaserPointer => {
                 if is_press {
+                    stylus_temp_prev_tool.set_value(None);
                     let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                     if cur != WhiteboardTool::Laser {
                         let _ = last_tool.try_set(cur);
                     }
                     let _ = active_tool.try_set(WhiteboardTool::Laser);
+                    if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                        let _ = selected_ids.try_set(HashSet::new());
+                    }
                 }
             }
             StylusButtonAction::NextPage | StylusButtonAction::PrevPage => {
@@ -4965,6 +5010,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             switch_tool(WhiteboardTool::Hand);
                         }
                         "v" | "1" => {
+                            stylus_temp_prev_tool.set_value(None);
                             let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
                             let next = if cur == WhiteboardTool::Select {
                                 WhiteboardTool::Lasso
@@ -5313,7 +5359,21 @@ pub fn WhiteboardView() -> impl IntoView {
         let commit_txt = commit_text_edit.clone();
         let req_pdf_render = request_pdf_page_render.clone();
         let stylus_act_down = Arc::clone(&dispatch_stylus_action);
+        let pending_cam_down = pending_camera.clone();
         move |ev: web_sys::PointerEvent| {
+            if let Some((cx, cy, cz)) = pending_cam_down.lock().unwrap().take() {
+                notebook.update_untracked(|nb| {
+                    if let Some(p) = nb.active_page_mut() {
+                        p.camera.x = cx;
+                        p.camera.y = cy;
+                        p.camera.zoom = cz;
+                    }
+                });
+                let pct = (cz * 100.0).round() as i32;
+                if live_zoom_pct.try_get_untracked() != Some(pct) {
+                    let _ = live_zoom_pct.try_set(pct);
+                }
+            }
             if ev.button() == 2 {
                 *suppress_ctx_rc.borrow_mut() = false;
             } else {
@@ -6263,6 +6323,56 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                     }
 
+                    let originals: Vec<(String, f64, f64)> = page
+                        .elements
+                        .iter()
+                        .filter(|e| move_ids.contains(&e.id) && !e.locked)
+                        .map(|e| (e.id.clone(), e.x, e.y))
+                        .collect();
+                    if !originals.is_empty() {
+                        push();
+                        *drag_rc.borrow_mut() = DragAction::Move {
+                            start_wx: raw_wx,
+                            start_wy: raw_wy,
+                            originals,
+                            pending_arrow_snap: None,
+                        };
+                    }
+                } else if !ev.shift_key()
+                    && !sel.is_empty()
+                    && selection_bounds(&page.elements, &sel).is_some_and(|b| {
+                        let inv = 1.0 / page.camera.zoom.max(0.2);
+                        let pad = 6.0 * inv;
+                        let padded = (b.0 - pad, b.1 - pad, b.2 + pad, b.3 + pad);
+                        let single_angle = if sel.len() == 1 {
+                            page.elements
+                                .iter()
+                                .find(|e| sel.contains(&e.id))
+                                .map(|e| e.angle)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        let (tx, ty) = if single_angle.abs() > 1e-4 {
+                            let cx = (b.0 + b.2) * 0.5;
+                            let cy = (b.1 + b.3) * 0.5;
+                            let (dx, dy) = (raw_wx - cx, raw_wy - cy);
+                            let (s, c) = (-single_angle).sin_cos();
+                            (cx + dx * c - dy * s, cy + dx * s + dy * c)
+                        } else {
+                            (raw_wx, raw_wy)
+                        };
+                        tx >= padded.0 && tx <= padded.2 && ty >= padded.1 && ty <= padded.3
+                    })
+                {
+                    let mut move_ids = sel.clone();
+                    for el in &page.elements {
+                        if sel.contains(&el.id) && matches!(el.kind, ElementKind::Frame { .. }) {
+                            for child_id in frame_contained_element_ids(page, el) {
+                                move_ids.insert(child_id);
+                            }
+                        }
+                    }
                     let originals: Vec<(String, f64, f64)> = page
                         .elements
                         .iter()
@@ -7931,6 +8041,8 @@ pub fn WhiteboardView() -> impl IntoView {
                 // A two-finger "tap" still arms a pinch, so finger jitter can pan/zoom
                 // the camera a few pixels before lift. Restore the exact pre-gesture
                 // viewport so undo never relocates the canvas view.
+                let _ = is_panning_ui.try_set(false);
+                pan_cache_origin.set_value(None);
                 if let Some((cx, cy, cz)) = tracker_rc.borrow().two_finger_start_camera {
                     pending_cam_up.lock().unwrap().take();
                     notebook.update_untracked(|nb| {
@@ -9078,10 +9190,13 @@ pub fn WhiteboardView() -> impl IntoView {
         if notebook.with(|nb| nb.zen_mode || nb.view_mode) {
             return false;
         }
+        let tool = active_tool.get();
+        let has_active_selection = matches!(tool, WhiteboardTool::Select | WhiteboardTool::Lasso)
+            && !selected_ids.get().is_empty();
         props_panel_pinned.get()
-            || !selected_ids.get().is_empty()
+            || has_active_selection
             || !matches!(
-                active_tool.get(),
+                tool,
                 WhiteboardTool::Select
                     | WhiteboardTool::Hand
                     | WhiteboardTool::Eraser
@@ -11145,6 +11260,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     return;
                                                 }
                                                 if t_click == WhiteboardTool::Select {
+                                                    stylus_temp_prev_tool.set_value(None);
                                                     let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
                                                     let next = if cur == WhiteboardTool::Select {
                                                         WhiteboardTool::Lasso
@@ -11808,7 +11924,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     let prop_ctx = Memo::new(move |_| {
                         let tool = active_tool.get();
                         let sel = selected_ids.get();
-                        if !sel.is_empty() {
+                        if matches!(tool, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                            && !sel.is_empty()
+                        {
                             if let Some(res) = notebook.with(|nb_now| {
                                 nb_now.active_page().map(|p| {
                                     let mut has_pen = false;
@@ -11838,7 +11956,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         (
-                            tool == WhiteboardTool::Pencil,
+                            matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Custom(_)),
                             matches!(
                                 tool,
                                 WhiteboardTool::Rectangle
