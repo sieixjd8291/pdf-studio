@@ -8643,9 +8643,19 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     overflow-x: auto;
     overflow-y: hidden;
     -webkit-overflow-scrolling: touch;
-    scroll-snap-type: x proximity;
+    touch-action: pan-x;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: none;
+    user-select: none;
+    -webkit-user-select: none;
     scrollbar-width: none;
     gap: 8px;
+  }
+  .wb-props button {
+    touch-action: pan-x;
+  }
+  .wb-props input[type="range"] {
+    touch-action: none;
   }
   .wb-props::-webkit-scrollbar {
     display: none;
@@ -8656,7 +8666,6 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
-    scroll-snap-align: start;
     padding-right: 10px;
     border-right: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
   }
