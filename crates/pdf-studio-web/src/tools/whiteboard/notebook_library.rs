@@ -1307,7 +1307,10 @@ pub fn NotebookLibrary(
                                                                 let mut bpages: Vec<_> = nb.pages.iter().filter(|p| p.notebook_id.as_deref() == Some(bid.as_str())).collect();
                                                                 bpages.sort_by_key(|p| (p.order, &p.name));
                                                                 let page_count = bpages.len();
-                                                                let open_pid = bpages.first().map(|p| p.id.clone());
+                                                                let open_pid = bpages
+                                                            .iter()
+                                                            .max_by_key(|p| (p.updated_at, std::cmp::Reverse(p.order)))
+                                                            .map(|p| p.id.clone());
                                                                 let is_renaming = editing.get().as_ref().is_some_and(|(k, id)| *k == LibDragKind::Book && id == &bid);
                                                                 let show_empty_prompt = empty_book_prompt.get().as_deref() == Some(bid.as_str());
                                                                 let open_fn = open_pg.clone();
