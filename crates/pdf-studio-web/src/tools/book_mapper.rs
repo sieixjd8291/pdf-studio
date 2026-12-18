@@ -30,7 +30,7 @@ struct ChapterColorInfo {
 
 /// Contiguous chapter span used for O(log n) page → chapter lookups
 /// (replaces the previous O(total_pages) HashMap rebuilt per keystroke).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ChapterSpan {
     start: u32,
     end: u32,
@@ -136,7 +136,7 @@ fn PdfPageThumbCanvas(
                 is_rendered.set(true);
             }
         };
-        enqueue_thumb_render(page_number, handle, s, canvas.unchecked_ref().clone(), Box::new(done));
+        enqueue_thumb_render(page_number, handle, s, (*canvas).clone(), Box::new(done));
     });
 
     view! {

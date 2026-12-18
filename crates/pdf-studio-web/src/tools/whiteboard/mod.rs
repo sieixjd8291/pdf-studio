@@ -1911,7 +1911,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                     err.contains("changed during sync") || err.contains("retrying later");
                                 if is_conflict_retry {
                                     let _ = cloud_status.try_set("syncing");
-                                    pending_remote_pull.set_value(true);
                                 } else {
                                     let _ = cloud_status.try_set("error");
                                     if show_error_toast {
