@@ -177,10 +177,10 @@ fn enqueue_thumb_render(
     scale: f64,
     canvas: web_sys::HtmlCanvasElement,
     done: Box<dyn FnOnce(bool)>,
-) {
+) -> bool {
     if blit_cached_thumb(handle, page, scale, &canvas) {
         done(true);
-        return;
+        return true;
     }
     let gen = THUMB_GEN.with(|c| c.get());
     let sk = thumb_scale_key(scale);
@@ -197,6 +197,7 @@ fn enqueue_thumb_render(
         });
     });
     pump_thumb_queue();
+    false
 }
 
 fn pump_thumb_queue() {
@@ -277,7 +278,6 @@ fn PdfPageThumbCanvas(
         let Some(canvas) = canvas_ref.get() else {
             return;
         };
-        is_rendered.set(false);
         let done = move |ok: bool| {
             if ok {
                 is_rendered.set(true);
@@ -285,7 +285,9 @@ fn PdfPageThumbCanvas(
         };
         let canvas: web_sys::HtmlCanvasElement =
             wasm_bindgen::JsCast::unchecked_into((*canvas).clone());
-        enqueue_thumb_render(page_number, handle, s, canvas, Box::new(done));
+        if !enqueue_thumb_render(page_number, handle, s, canvas, Box::new(done)) {
+            is_rendered.set(false);
+        }
     });
 
     view! {
@@ -294,9 +296,9 @@ fn PdfPageThumbCanvas(
                 node_ref=canvas_ref
                 class=move || {
                     if is_rendered.get() {
-                        "w-full h-full object-contain opacity-100 transition-opacity duration-150"
+                        "w-full h-full object-contain opacity-100"
                     } else {
-                        "w-full h-full object-contain opacity-0 transition-opacity duration-150"
+                        "w-full h-full object-contain opacity-0"
                     }
                 }
             />
@@ -924,51 +926,52 @@ pub fn BookChapterMapperView(
                         />
                         <span>
                             {move || format!(
-                                "Chapter ranges ({})",
+                                "Chapters ({})",
                                 mapping_result.get().map(|m| m.chapters.len()).unwrap_or(0)
                             )}
                         </span>
                     </button>
 
-                    <button
-                        id="copy-json-btn"
-                        type="button"
-                        class="btn secondary btn-sm"
-                        title="Copy the raw chapter JSON to the clipboard"
-                        on:click=handle_copy_json
-                    >
-                        {move || if copied_json.get() {
-                            view! { <><Icon kind=IconKind::Check size=14 class="text-positive" />"Copied"</> }.into_any()
-                        } else {
-                            view! { <><Icon kind=IconKind::Copy size=14 />"Copy JSON"</> }.into_any()
-                        }}
-                    </button>
+                    <div class="ws-btn-group" role="group" aria-label="Chapter JSON actions">
+                        <button
+                            id="copy-json-btn"
+                            type="button"
+                            class="btn secondary btn-sm"
+                            title="Copy chapter mapping JSON to clipboard"
+                            on:click=handle_copy_json
+                        >
+                            {move || if copied_json.get() {
+                                view! { <><Icon kind=IconKind::Check size=13 class="text-positive" />"Copied"</> }.into_any()
+                            } else {
+                                view! { <><Icon kind=IconKind::Copy size=13 />"Copy"</> }.into_any()
+                            }}
+                        </button>
 
-                    <button
-                        type="button"
-                        class="btn secondary btn-sm"
-                        title="Download the chapter JSON as a file"
-                        on:click=handle_save_json
-                    >
-                        <Icon kind=IconKind::FileJson size=14 />
-                        "Save JSON"
-                    </button>
+                        <button
+                            type="button"
+                            class="btn secondary btn-sm"
+                            title="Download chapter mapping as JSON"
+                            on:click=handle_save_json
+                        >
+                            <Icon kind=IconKind::FileJson size=13 />
+                            "Save"
+                        </button>
 
-                    <label
-                        class="btn secondary btn-sm ws-import-json"
-                        style="cursor: pointer;"
-                        title="Import a saved chapter mapping JSON file"
-                    >
-                        <Icon kind=IconKind::Upload size=14 />
-                        "Import JSON"
-                        <input
-                            type="file"
-                            accept=".json,application/json"
-                            class="sr-only"
-                            aria-label="Import chapter mapping JSON"
-                            on:change=handle_import_json
-                        />
-                    </label>
+                        <label
+                            class="btn secondary btn-sm ws-import-json"
+                            title="Import chapter mapping JSON file"
+                        >
+                            <Icon kind=IconKind::Upload size=13 />
+                            "Import"
+                            <input
+                                type="file"
+                                accept=".json,application/json"
+                                class="ws-file-input"
+                                aria-label="Import chapter mapping JSON"
+                                on:change=handle_import_json
+                            />
+                        </label>
+                    </div>
 
                     <button
                         id="export-zip-btn"
@@ -1085,26 +1088,29 @@ pub fn BookChapterMapperView(
                             }
                         }
                     >
-                        {move || {
-                            let (rows, first_row, start_page, end_page) = grid_window.get();
-                            let rh = row_height.get();
-                            let cols = effective_cols.get();
-                            let gap = thumb_gap.get();
-                            view! {
-                                <div style=format!("position: relative; height: {}px;", rows as f64 * rh)>
-                                    <div
-                                        class="grid"
-                                        style=format!(
-                                            "position: absolute; left: 0; right: 0; top: {}px; grid-template-columns: repeat({}, minmax(0, 1fr)); gap: {}px;",
-                                            first_row as f64 * rh,
-                                            cols,
-                                            gap
-                                        )
-                                    >
-                                        <For
-                                            each=move || { (start_page..=end_page).collect::<Vec<u32>>() }
-                                            key=|p| *p
-                                            children=move |page_num: u32| {
+                        <div style=move || {
+                            let (rows, _, _, _) = grid_window.get();
+                            format!("position: relative; height: {}px;", rows as f64 * row_height.get())
+                        }>
+                            <div
+                                class="grid"
+                                style=move || {
+                                    let (_, first_row, _, _) = grid_window.get();
+                                    format!(
+                                        "position: absolute; left: 0; right: 0; top: {}px; grid-template-columns: repeat({}, minmax(0, 1fr)); gap: {}px;",
+                                        first_row as f64 * row_height.get(),
+                                        effective_cols.get(),
+                                        thumb_gap.get()
+                                    )
+                                }
+                            >
+                                <For
+                                    each=move || {
+                                        let (_, _, start_page, end_page) = grid_window.get();
+                                        (start_page..=end_page).collect::<Vec<u32>>()
+                                    }
+                                    key=|p| *p
+                                    children=move |page_num: u32| {
                                                 view! {
                                                     <div
                                                         id=format!("page-thumb-{page_num}")
@@ -1180,8 +1186,6 @@ pub fn BookChapterMapperView(
                                         />
                                     </div>
                                 </div>
-                            }
-                        }}
                     </div>
                 </div>
 
