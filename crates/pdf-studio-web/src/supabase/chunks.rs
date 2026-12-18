@@ -6,6 +6,7 @@ use pdf_studio_core::{
         compute_content_hash, gzip, inflate, is_hash, ChunkedNotebookManifest as Manifest,
     },
 };
+use wasm_bindgen::JsValue;
 
 const INDEX: &str = "wb_v2/manifest.json.gz";
 const CHUNK_CONCURRENCY: usize = 4;
