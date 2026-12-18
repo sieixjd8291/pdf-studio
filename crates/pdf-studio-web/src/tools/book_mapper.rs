@@ -15,7 +15,7 @@ use pdf_studio_core::types::{AppMode, BookChapter, BookMappingResult, ChapterSou
 use pdf_studio_export::zip_writer::StoredZipWriter;
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::Arc,
 };
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
@@ -40,10 +40,9 @@ struct ChapterSpan {
 }
 
 /* --------------------------------------------------------------------------
-   Shared thumbnail render queue — every visible canvas request goes through a
-   FIFO with bounded concurrency so scrolling a 1,500-page grid never launches
-   thousands of simultaneous PDF.js renders. Jobs are generation-tagged: a
-   scale/handle change bumps the generation and drains stale jobs.
+   Shared thumbnail render queue — prioritizes visible viewport pages and
+   high-res inspector renders, prunes unmounted/stale canvases immediately,
+   and keeps a bounded in-memory canvas cache so scrolling back is instant.
    -------------------------------------------------------------------------- */
 
 struct ThumbJob {
@@ -56,16 +55,120 @@ struct ThumbJob {
 }
 
 thread_local! {
-    static THUMB_QUEUE: RefCell<VecDeque<ThumbJob>> = const { RefCell::new(VecDeque::new()) };
+    static THUMB_QUEUE: RefCell<Vec<ThumbJob>> = const { RefCell::new(Vec::new()) };
     static THUMB_GEN: Cell<u64> = const { Cell::new(0) };
     static THUMB_ACTIVE: Cell<u32> = const { Cell::new(0) };
+    static THUMB_VISIBLE_RANGE: Cell<(u32, u32)> = const { Cell::new((1, 1)) };
+    static THUMB_CACHE: RefCell<HashMap<(u32, u32, u16), web_sys::HtmlCanvasElement>> =
+        RefCell::new(HashMap::new());
+    static THUMB_CACHE_ORDER: RefCell<VecDeque<(u32, u32, u16)>> =
+        const { RefCell::new(VecDeque::new()) };
 }
 
-const THUMB_MAX_CONCURRENT: u32 = 2;
+const THUMB_MAX_CONCURRENT: u32 = 4;
+const THUMB_CACHE_MAX: usize = 160;
+
+fn thumb_scale_key(scale: f64) -> u16 {
+    (scale * 100.0).round().clamp(1.0, 1000.0) as u16
+}
 
 fn bump_thumb_generation() {
     THUMB_GEN.with(|c| c.set(c.get() + 1));
     THUMB_QUEUE.with(|q| q.borrow_mut().clear());
+    THUMB_CACHE.with(|c| c.borrow_mut().clear());
+    THUMB_CACHE_ORDER.with(|o| o.borrow_mut().clear());
+}
+
+fn update_visible_page_range(start_page: u32, end_page: u32) {
+    THUMB_VISIBLE_RANGE.with(|r| r.set((start_page, end_page)));
+    let cur_gen = THUMB_GEN.with(|c| c.get());
+    THUMB_QUEUE.with(|q| {
+        q.borrow_mut()
+            .retain(|job| job.gen == cur_gen && job.canvas.is_connected());
+    });
+    pump_thumb_queue();
+}
+
+fn blit_cached_thumb(
+    handle: u32,
+    page: u32,
+    scale: f64,
+    target: &web_sys::HtmlCanvasElement,
+) -> bool {
+    let key = (handle, page, thumb_scale_key(scale));
+    THUMB_CACHE.with(|cache| {
+        let map = cache.borrow();
+        let Some(cached) = map.get(&key) else {
+            return false;
+        };
+        let w = cached.width();
+        let h = cached.height();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        target.set_width(w);
+        target.set_height(h);
+        let Ok(Some(ctx_val)) = target.get_context("2d") else {
+            return false;
+        };
+        let Ok(ctx) = ctx_val.dyn_into::<web_sys::CanvasRenderingContext2d>() else {
+            return false;
+        };
+        ctx.draw_image_with_html_canvas_element(cached, 0.0, 0.0)
+            .is_ok()
+    })
+}
+
+fn store_cached_thumb(handle: u32, page: u32, scale: f64, src: &web_sys::HtmlCanvasElement) {
+    if scale >= 1.0 {
+        return;
+    }
+    let w = src.width();
+    let h = src.height();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let Some(doc) = web_sys::window().and_then(|win| win.document()) else {
+        return;
+    };
+    let Ok(el) = doc.create_element("canvas") else {
+        return;
+    };
+    let Ok(offscreen) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
+        return;
+    };
+    offscreen.set_width(w);
+    offscreen.set_height(h);
+    let Ok(Some(ctx_val)) = offscreen.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = ctx_val.dyn_into::<web_sys::CanvasRenderingContext2d>() else {
+        return;
+    };
+    if ctx
+        .draw_image_with_html_canvas_element(src, 0.0, 0.0)
+        .is_err()
+    {
+        return;
+    }
+    let key = (handle, page, thumb_scale_key(scale));
+    THUMB_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let existed = map.insert(key, offscreen).is_some();
+        if !existed {
+            THUMB_CACHE_ORDER.with(|order| {
+                let mut ord = order.borrow_mut();
+                ord.push_back(key);
+                while map.len() > THUMB_CACHE_MAX {
+                    if let Some(evict) = ord.pop_front() {
+                        map.remove(&evict);
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn enqueue_thumb_render(
@@ -75,16 +178,23 @@ fn enqueue_thumb_render(
     canvas: web_sys::HtmlCanvasElement,
     done: Box<dyn FnOnce(bool)>,
 ) {
+    if blit_cached_thumb(handle, page, scale, &canvas) {
+        done(true);
+        return;
+    }
     let gen = THUMB_GEN.with(|c| c.get());
+    let sk = thumb_scale_key(scale);
     THUMB_QUEUE.with(|q| {
-        q.borrow_mut().push_back(ThumbJob {
+        let mut list = q.borrow_mut();
+        list.retain(|j| !(j.handle == handle && j.page == page && thumb_scale_key(j.scale) == sk));
+        list.push(ThumbJob {
             page,
             handle,
             scale,
             gen,
             canvas,
             done,
-        })
+        });
     });
     pump_thumb_queue();
 }
@@ -94,18 +204,55 @@ fn pump_thumb_queue() {
         if THUMB_ACTIVE.with(|c| c.get()) >= THUMB_MAX_CONCURRENT {
             return;
         }
-        let job = THUMB_QUEUE.with(|q| q.borrow_mut().pop_front());
+        let cur_gen = THUMB_GEN.with(|c| c.get());
+        let (vis_start, vis_end) = THUMB_VISIBLE_RANGE.with(|r| r.get());
+        let job = THUMB_QUEUE.with(|q| {
+            let mut list = q.borrow_mut();
+            list.retain(|j| j.gen == cur_gen && j.canvas.is_connected());
+            if list.is_empty() {
+                return None;
+            }
+            let best_idx = list
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, j)| {
+                    if j.scale >= 1.0 {
+                        (0u8, 0u32, j.page)
+                    } else if j.page >= vis_start && j.page <= vis_end {
+                        (1u8, 0u32, j.page)
+                    } else {
+                        let dist = if j.page < vis_start {
+                            vis_start - j.page
+                        } else {
+                            j.page - vis_end
+                        };
+                        (2u8, dist, j.page)
+                    }
+                })
+                .map(|(i, _)| i)?;
+            Some(list.swap_remove(best_idx))
+        });
         let Some(job) = job else {
             return;
         };
-        if job.gen != THUMB_GEN.with(|c| c.get()) {
-            continue; // stale: superseded by a newer scale/handle
+        if blit_cached_thumb(job.handle, job.page, job.scale, &job.canvas) {
+            (job.done)(true);
+            continue;
         }
         THUMB_ACTIVE.with(|c| c.set(c.get() + 1));
         wasm_bindgen_futures::spawn_local(async move {
-            let ok = render_pdf_page_to_canvas(job.handle, job.page, job.scale, &job.canvas)
-                .await
-                .is_ok();
+            let ok = if job.gen == THUMB_GEN.with(|c| c.get()) && job.canvas.is_connected() {
+                let rendered =
+                    render_pdf_page_to_canvas(job.handle, job.page, job.scale, &job.canvas)
+                        .await
+                        .is_ok();
+                if rendered && job.gen == THUMB_GEN.with(|c| c.get()) {
+                    store_cached_thumb(job.handle, job.page, job.scale, &job.canvas);
+                }
+                rendered
+            } else {
+                false
+            };
             (job.done)(ok);
             THUMB_ACTIVE.with(|c| c.set(c.get().saturating_sub(1)));
             pump_thumb_queue();
@@ -613,6 +760,12 @@ pub fn BookChapterMapperView(
         bump_thumb_generation();
     });
 
+    // Keep thumbnail scheduler prioritized on the currently visible page window.
+    Effect::new(move |_| {
+        let (_, _, start_page, end_page) = grid_window.get();
+        update_visible_page_range(start_page, end_page);
+    });
+
     // Observe the scroll container so column math follows the live layout
     // (sidebar drag, device rotation, window resize) — via browser ResizeObserver
     // through js_sys Reflect, avoiding new web-sys features/Cargo.lock changes.
@@ -700,24 +853,21 @@ pub fn BookChapterMapperView(
         >
             <header class="ws-toolbar">
                 <div class="ws-title">
-                    <span class="ws-title-icon"><Icon kind=IconKind::BookOpen size=17 /></span>
-                    <div class="min-w-0">
-                        <div class="ws-title-meta">
-                            <h1
-                                class="ws-book-title"
-                                title=move || mapping_result.get().map(|m| m.book_title).unwrap_or_default()
-                            >
-                                {move || mapping_result.get().map(|m| m.book_title).unwrap_or_default()}
-                            </h1>
-                            <span class="chip accent">
-                                {move || format!(
-                                    "{} chapters",
-                                    mapping_result.get().map(|m| m.chapters.len()).unwrap_or(0)
-                                )}
-                            </span>
-                            <span class="chip">{move || format!("{} pages", total_pages.get())}</span>
-                        </div>
-                        <p class="ws-subtitle">"Review pages, adjust chapter ranges, and export."</p>
+                    <span class="ws-title-icon"><Icon kind=IconKind::BookOpen size=15 /></span>
+                    <div class="ws-title-meta min-w-0">
+                        <h1
+                            class="ws-book-title"
+                            title=move || mapping_result.get().map(|m| m.book_title).unwrap_or_default()
+                        >
+                            {move || mapping_result.get().map(|m| m.book_title).unwrap_or_default()}
+                        </h1>
+                        <span class="chip accent">
+                            {move || format!(
+                                "{} ch",
+                                mapping_result.get().map(|m| m.chapters.len()).unwrap_or(0)
+                            )}
+                        </span>
+                        <span class="chip">{move || format!("{}p", total_pages.get())}</span>
                     </div>
                 </div>
 
