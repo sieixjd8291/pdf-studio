@@ -975,7 +975,9 @@ pub fn NotebookLibrary(
                                                 <h2 class="wb-lib-section-title">"Notebooks"</h2>
                                                 <div class="wb-lib-grid">
                                                     {matching_books.into_iter().map(|b| {
-                                                        let first_pid = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&b.id)).min_by_key(|p| (p.order, &p.name)).map(|p| p.id.clone());
+                                                        // Open notebook on its last-edited page (highest updated_at),
+                                                        // falling back to earliest order if untouched.
+                                                        let first_pid = nb.pages.iter().filter(|p| p.notebook_id.as_ref() == Some(&b.id)).max_by_key(|p| (p.updated_at, std::cmp::Reverse(p.order))).map(|p| p.id.clone());
                                                         let path = b.folder_id.as_deref().map(|fid| nb.folder_breadcrumbs(fid).into_iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(" / ")).unwrap_or_else(|| "Library".to_string());
                                                         let open_fn = open_pg.clone();
                                                         let bid = b.id.clone();

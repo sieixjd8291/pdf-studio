@@ -6243,7 +6243,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .wb-menu-submenu {
   display: flex;
   flex-direction: column;
-  padding-left: 14px;
+  gap: 2px;
+  margin: 2px 0 4px 12px;
+  padding: 4px 4px 4px 8px;
+  border-left: 1.5px solid var(--line);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--muted) 40%, transparent);
 }
 .wb-menu-item:focus:not(:focus-visible) {
   outline: none;

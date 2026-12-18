@@ -608,9 +608,21 @@ pub fn NotebookSidebar(
                     }
                 }
                 Action::Open(Kind::Book, id) => {
+                    let mut opened = false;
                     if let Some(b) = nb.notebooks.iter_mut().find(|b| b.id == id) {
                         b.collapsed = !b.collapsed;
+                        opened = !b.collapsed;
                         b.updated_at = ts;
+                    }
+                    if opened {
+                        if let Some(last_pg) = nb
+                            .pages
+                            .iter()
+                            .filter(|p| p.notebook_id.as_deref() == Some(id.as_str()))
+                            .max_by_key(|p| (p.updated_at, std::cmp::Reverse(p.order)))
+                        {
+                            nb.active_page_id = Some(last_pg.id.clone());
+                        }
                     }
                 }
                 Action::Rename(kind, id, name) => {

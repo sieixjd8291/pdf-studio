@@ -224,11 +224,6 @@ pub(super) async fn pull_whiteboard_chunks_from_cloud(
     if known == Some(etag.as_str()) {
         return Ok(CloudNotebookFetch::NotModified);
     }
-    if let Some(last_pushed) = get_last_pushed_updated_at(uid) {
-        if m.updated_at < last_pushed {
-            return Ok(CloudNotebookFetch::NotModified);
-        }
-    }
     let payload = load(uid, &m).await?;
     Ok(CloudNotebookFetch::Updated {
         notebook: payload.notebook,

@@ -1839,16 +1839,38 @@ pub fn WhiteboardView() -> impl IntoView {
                                     {
                                         // Preserve local viewport cameras & active page so background
                                         // sync never snaps zoom/pan back or drops local view state.
-                                        let _ = notebook.try_update(|local| {
+                                        let _ = notebook.try_update_untracked(|local| {
                                             let local_cameras: HashMap<String, _> = local
                                                 .pages
                                                 .iter()
                                                 .map(|p| (p.id.clone(), p.camera.clone()))
                                                 .collect();
+                                            // Preserve hydrated in-memory data_urls so offloaded
+                                            // merged snapshots never blank/glitch rendered media.
+                                            let local_media: HashMap<(&str, &str), String> = local
+                                                .pages
+                                                .iter()
+                                                .flat_map(|p| p.elements.iter())
+                                                .filter_map(|el| match &el.kind {
+                                                    ElementKind::Image { data_url, .. } if !data_url.is_empty() => {
+                                                        Some(((el.id.as_str(), "img"), data_url.clone()))
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect();
                                             let local_active = local.active_page_id.clone();
                                             for p in &mut merged_nb.pages {
                                                 if let Some(cam) = local_cameras.get(&p.id) {
                                                     p.camera = cam.clone();
+                                                }
+                                                for el in &mut p.elements {
+                                                    if let ElementKind::Image { data_url, .. } = &mut el.kind {
+                                                        if data_url.is_empty() {
+                                                            if let Some(url) = local_media.get(&(el.id.as_str(), "img")) {
+                                                                *data_url = url.clone();
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                             if local_active
@@ -1966,6 +1988,7 @@ pub fn WhiteboardView() -> impl IntoView {
         })
     };
     let pull_trigger = StoredValue::new_local(Option::<Rc<dyn Fn(bool)>>::None);
+    let pending_remote_pull = StoredValue::new(false);
     let sync_cloud_now: Arc<dyn Fn() + Send + Sync> = {
         let flush_persist_now = flush_persist_now.clone();
         Arc::new(move || {
@@ -2016,6 +2039,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     || local_dirty.get_value()
                     || upload_in_flight.get_value()
                 {
+                    if !show_syncing {
+                        pending_remote_pull.set_value(true);
+                    }
                     return;
                 }
                 if pull_in_flight.get() {
@@ -2046,6 +2072,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     || !matches!(*drag_sync.borrow(), DragAction::None)
                     || editing_text.try_get_untracked().flatten().is_some()
                 {
+                    if !show_syncing {
+                        pending_remote_pull.set_value(true);
+                    }
                     return;
                 }
                 if !show_syncing
@@ -2053,8 +2082,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         || persist_timer.get_value().is_some()
                         || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 350)
                 {
+                    pending_remote_pull.set_value(true);
                     return;
                 }
+                pending_remote_pull.set_value(false);
                 let rev_before = local_dirty_rev.get_value();
                 pull_in_flight.set(true);
                 pull_started_ms.set(now_ms());
@@ -2421,7 +2452,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let pointer_busy = is_drawing_freehand.get_value()
                         || !matches!(&*drag_interval.borrow(), DragAction::None)
-                        || now_ms().saturating_sub(last_pointer_activity_ms.get_value()) < 3_000;
+                        || now_ms().saturating_sub(last_pointer_activity_ms.get_value()) < 1_000;
                     if pointer_busy {
                         return;
                     }
@@ -2430,6 +2461,14 @@ pub fn WhiteboardView() -> impl IntoView {
                     let not_uploading = !upload_in_flight.get_value();
                     if dirty && no_timer && not_uploading {
                         flush_interval(local_dirty_rev.get_value(), false);
+                    } else if !dirty
+                        && no_timer
+                        && not_uploading
+                        && !pull_flag_watchdog.get()
+                        && pending_remote_pull.get_value()
+                    {
+                        pending_remote_pull.set_value(false);
+                        pull_interval(false);
                     } else if cloud_status.try_get_untracked() == Some("syncing")
                         && no_timer
                         && not_uploading
@@ -3891,8 +3930,9 @@ pub fn WhiteboardView() -> impl IntoView {
         move || {
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
-            let _ = notebook.try_update(|nb| {
+            let _ = notebook.try_update_untracked(|nb| {
                 if let Some(page) = nb.active_page_mut() {
+                    let saved_camera = page.camera.clone();
                     let prev = history_map
                         .try_update_value(|map| {
                             map.entry(page.id.clone())
@@ -3967,6 +4007,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         page.elements = prev;
                         page.updated_at = ts;
+                        page.camera = saved_camera;
                         nb.updated_at = ts;
                         did_change = true;
                     }
@@ -4010,8 +4051,9 @@ pub fn WhiteboardView() -> impl IntoView {
         move || {
             let mut did_change = false;
             let mut preload_urls: Vec<String> = Vec::new();
-            let _ = notebook.try_update(|nb| {
+            let _ = notebook.try_update_untracked(|nb| {
                 if let Some(page) = nb.active_page_mut() {
+                    let saved_camera = page.camera.clone();
                     let next = history_map
                         .try_update_value(|map| {
                             map.entry(page.id.clone())
@@ -4086,6 +4128,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         page.elements = next;
                         page.updated_at = ts;
+                        page.camera = saved_camera;
                         nb.updated_at = ts;
                         did_change = true;
                     }
