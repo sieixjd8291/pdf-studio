@@ -1030,41 +1030,41 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 10px 16px;
+  padding: 6px 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
 }
-.ws-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ws-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ws-title-icon {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: var(--r-md);
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
   background: linear-gradient(180deg, var(--accent-soft), color-mix(in srgb, var(--accent-soft) 55%, var(--surface)));
   border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
   flex-shrink: 0;
 }
 .ws-book-title {
-  font-size: 15px;
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.015em;
   margin: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: min(360px, 44vw);
+  max-width: min(300px, 38vw);
 }
-.ws-title-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.ws-subtitle { font-size: 12px; color: var(--secondary); margin: 1px 0 0; }
-.ws-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ws-title-meta { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; min-width: 0; }
+.ws-subtitle { display: none; }
+.ws-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .jump-form { display: flex; }
-.jump-form input { width: 84px; border-radius: var(--r-sm) 0 0 var(--r-sm); border-right: 0; }
+.jump-form input { width: 68px; border-radius: var(--r-sm) 0 0 var(--r-sm); border-right: 0; }
 .jump-form input:focus { border-right-color: var(--accent); }
 .jump-form .btn { border-radius: 0 var(--r-sm) var(--r-sm) 0; }
 
@@ -1072,13 +1072,13 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 16px;
+  padding: 5px 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
-  font-size: 13px;
+  font-size: 12px;
 }
 .grid-toolbar-label { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 .grid-toolbar-label svg { color: var(--accent); }
@@ -1148,8 +1148,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 12px;
+  gap: 6px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
   flex-wrap: wrap;
@@ -8722,6 +8722,27 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .wb-color-popover .wb-color-picker {
     width: 30px;
     height: 30px;
+  }
+}
+
+/* Tablet Landscape (coarse-pointer landscape tablets with top .wb-dock, width >= 769px):
+   Keep .wb-props, .wb-eraser-bar, and .wb-color-popover directly below the top tool dock */
+@media (orientation: landscape) and (min-width: 769px) and (hover: none) and (pointer: coarse),
+       (orientation: landscape) and (min-width: 769px) and (max-width: 960px) {
+  .wb-props {
+    top: calc(58px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+  }
+  .wb-eraser-bar {
+    top: calc(58px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+  }
+  .wb-color-popover {
+    top: calc(112px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+  }
+  .wb-tool-toast {
+    top: calc(110px + env(safe-area-inset-top, 0px));
   }
 }
 

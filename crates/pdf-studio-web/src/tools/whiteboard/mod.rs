@@ -1327,14 +1327,18 @@ pub fn WhiteboardView() -> impl IntoView {
     let stylus_settings = RwSignal::new(saved_prefs.stylus_settings);
     let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
     let pen_settings_open = RwSignal::new(false);
-    // Collapse the Pen & Stylus flyout whenever the hamburger menu closes (outside click, Esc, item click).
+    let dock_drag_start: StoredValue<Option<(f64, f64)>> = StoredValue::new(None);
+    let dock_drag_moved: StoredValue<bool> = StoredValue::new(false);
+    // Collapse hamburger side flyouts whenever the hamburger menu closes (outside click, Esc, item click).
     Effect::new(move |_| {
         if !show_menu.get() {
             pen_menu_open.try_set(false);
+            show_export_menu.try_set(false);
         }
     });
     let tablet_telemetry = RwSignal::new(TabletTelemetry::default());
     let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
+    let stylus_prev_buttons_mask: StoredValue<u16> = StoredValue::new(0);
 
     Effect::new(move |_| {
         let prefs = WhiteboardPrefs {
@@ -1799,6 +1803,8 @@ pub fn WhiteboardView() -> impl IntoView {
         sync_element_tombstones(ws);
         chunks::save(&uid, ws, &page_tombstones.get_value(), !uid.is_empty());
     };
+    let pull_trigger = StoredValue::new_local(Option::<Rc<dyn Fn(bool)>>::None);
+    let pending_remote_pull = StoredValue::new(false);
     let flush_persist_now = move |expected_rev: u64, show_error_toast: bool| {
         if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u|u.uid) { return; }
         let _ = notebook.try_with_untracked(|latest| {
@@ -1899,6 +1905,13 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if local_dirty_rev.get_value() == expected_rev {
                                     local_dirty.set_value(false);
                                     let _ = cloud_status.try_set("synced");
+                                    if pending_remote_pull.get_value() {
+                                        pull_trigger.with_value(|f| {
+                                            if let Some(pull) = f {
+                                                pull(false);
+                                            }
+                                        });
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -1975,7 +1988,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
                                 retry_cb.as_ref().unchecked_ref(),
-                                900,
+                                400,
                             ) {
                                 persist_timer.set_value(Some(h));
                             }
@@ -1985,7 +1998,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = 250;
+                let debounce_ms = 180;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -2003,8 +2016,6 @@ pub fn WhiteboardView() -> impl IntoView {
             schedule_persist();
         })
     };
-    let pull_trigger = StoredValue::new_local(Option::<Rc<dyn Fn(bool)>>::None);
-    let pending_remote_pull = StoredValue::new(false);
     let sync_cloud_now: Arc<dyn Fn() + Send + Sync> = {
         let flush_persist_now = flush_persist_now.clone();
         Arc::new(move || {
@@ -2099,7 +2110,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if !show_syncing
                     && (local_dirty.get_value()
                         || persist_timer.get_value().is_some()
-                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 350)
+                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 220)
                 {
                     pending_remote_pull.set_value(true);
                     return;
@@ -2287,6 +2298,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     pull_in_flight_inner.set(false);
                     pull_started_inner.set(0);
+                    if pending_remote_pull.get_value() && !local_dirty.get_value() {
+                        pull_trigger.with_value(|f| {
+                            if let Some(pull) = f {
+                                pull(false);
+                            }
+                        });
+                    }
                 });
             })
         };
@@ -4633,22 +4651,14 @@ pub fn WhiteboardView() -> impl IntoView {
                         return;
                     }
                     let key = ev.key();
+                    let code = ev.code();
                     if let Some(st) = stylus_settings.try_get_untracked() {
-                        if !st.tablet_pass_through {
-                            if st.primary_key.as_deref() == Some(key.as_str())
-                                && st.primary_action != StylusButtonAction::None
-                            {
-                                ev.prevent_default();
-                                stylus_act_kb(st.primary_action, true);
-                                return;
+                        if let Some(action) = st.resolve_key_action(&key, &code) {
+                            ev.prevent_default();
+                            if !ev.repeat() {
+                                stylus_act_kb(action, true);
                             }
-                            if st.secondary_key.as_deref() == Some(key.as_str())
-                                && st.secondary_action != StylusButtonAction::None
-                            {
-                                ev.prevent_default();
-                                stylus_act_kb(st.secondary_action, true);
-                                return;
-                            }
+                            return;
                         }
                     }
                     let lower = key.to_ascii_lowercase();
@@ -5087,10 +5097,18 @@ pub fn WhiteboardView() -> impl IntoView {
                 on_keydown.as_ref().unchecked_ref(),
             );
 
+            let stylus_act_ku = Arc::clone(&dispatch_stylus_action);
             let on_keyup = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
                 move |ev: web_sys::KeyboardEvent| {
                     if ev.key() == " " {
                         let _ = space_down.try_set(false);
+                    }
+                    if let Some(st) = stylus_settings.try_get_untracked() {
+                        if st.resolve_key_action(&ev.key(), &ev.code())
+                            == Some(StylusButtonAction::HoldToErase)
+                        {
+                            stylus_act_ku(StylusButtonAction::HoldToErase, false);
+                        }
                     }
                 },
             );
@@ -5325,6 +5343,8 @@ pub fn WhiteboardView() -> impl IntoView {
             let mut stylus_barrel_hold_erase = false;
             if is_stylus {
                 let mask = ev.buttons();
+                let prev_mask = stylus_prev_buttons_mask.get_value();
+                stylus_prev_buttons_mask.set_value(mask);
                 TabletTelemetry::record_pen_pointer(
                     tablet_telemetry,
                     &ev,
@@ -5332,32 +5352,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     pen_settings_open.try_get_untracked().unwrap_or(false),
                 );
                 let btn = ev.button();
-                let is_secondary = btn == 5 || (mask & 32) != 0;
-                let is_primary = !is_secondary && (btn == 2 || (mask & 2) != 0);
-                if (is_primary || is_secondary)
-                    && !pen_settings_open.try_get_untracked().unwrap_or(false)
-                {
+                let newly_pressed = (mask & 62) & !(prev_mask & 62);
+                if !pen_settings_open.try_get_untracked().unwrap_or(false) {
                     if let Some(st) = stylus_settings.try_get_untracked() {
-                        if !st.tablet_pass_through {
-                            let mapped = if is_secondary {
-                                if st.primary_key.as_deref() == Some("PointerButton:5") {
-                                    st.primary_action
-                                } else {
-                                    st.secondary_action
+                        if let Some(mapped) = st.resolve_pointer_button_action(btn, mask) {
+                            *suppress_ctx_rc.borrow_mut() = true;
+                            if mapped == StylusButtonAction::HoldToErase {
+                                if stylus_temp_prev_tool.get_value().is_none() {
+                                    stylus_act_down(mapped, true);
                                 }
-                            } else if st.secondary_key.as_deref() == Some("PointerButton:2") {
-                                st.secondary_action
-                            } else {
-                                st.primary_action
-                            };
-                            if mapped != StylusButtonAction::None {
-                                *suppress_ctx_rc.borrow_mut() = true;
+                                stylus_barrel_hold_erase = true;
+                            } else if newly_pressed != 0 || btn > 0 {
                                 stylus_act_down(mapped, true);
-                                if mapped == StylusButtonAction::HoldToErase {
-                                    stylus_barrel_hold_erase = true;
-                                } else {
-                                    return;
-                                }
+                                return;
                             }
                         }
                     }
@@ -7746,6 +7753,8 @@ pub fn WhiteboardView() -> impl IntoView {
         move |ev: web_sys::PointerEvent| {
             if is_stylus_pointer(&ev) {
                 let mask = ev.buttons();
+                let prev_mask = stylus_prev_buttons_mask.get_value();
+                stylus_prev_buttons_mask.set_value(mask);
                 let modal_open = pen_settings_open.try_get_untracked().unwrap_or(false);
                 if modal_open
                     || !tablet_telemetry
@@ -7754,7 +7763,15 @@ pub fn WhiteboardView() -> impl IntoView {
                 {
                     TabletTelemetry::record_pen_pointer(tablet_telemetry, &ev, now_ms(), modal_open);
                 }
-                if stylus_temp_prev_tool.get_value().is_some() && (mask & 34) == 0 {
+                let newly_pressed = (mask & 62) & !(prev_mask & 62);
+                if newly_pressed != 0 && !modal_open {
+                    if let Some(st) = stylus_settings.try_get_untracked() {
+                        if let Some(mapped) = st.resolve_pointer_button_action(-1, newly_pressed) {
+                            stylus_act_move(mapped, true);
+                        }
+                    }
+                }
+                if stylus_temp_prev_tool.get_value().is_some() && (mask & 62) == 0 {
                     stylus_act_move(StylusButtonAction::HoldToErase, false);
                 }
             }
@@ -11031,12 +11048,38 @@ pub fn WhiteboardView() -> impl IntoView {
                     (!notebook.with(|nb| nb.view_mode)).then(|| {
                         let tools = tool_buttons.clone();
                         view! {
-                            <div class="wb-dock" role="toolbar" aria-label="Whiteboard tools">
+                            <div
+                                class="wb-dock"
+                                role="toolbar"
+                                aria-label="Whiteboard tools"
+                                on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                    dock_drag_start.set_value(Some((ev.client_x() as f64, ev.client_y() as f64)));
+                                    dock_drag_moved.set_value(false);
+                                }
+                                on:pointermove=move |ev: web_sys::PointerEvent| {
+                                    if let Some((sx, sy)) = dock_drag_start.get_value() {
+                                        let dx = (ev.client_x() as f64 - sx).abs();
+                                        let dy = (ev.client_y() as f64 - sy).abs();
+                                        if dx > 8.0 || dy > 8.0 {
+                                            dock_drag_moved.set_value(true);
+                                        }
+                                    }
+                                }
+                                on:pointercancel=move |_| {
+                                    dock_drag_start.set_value(None);
+                                    dock_drag_moved.set_value(false);
+                                }
+                            >
                                 <button
                                     type="button"
                                     class=move || if tool_locked.get() { "wb-dock-btn locked-on" } else { "wb-dock-btn" }
                                     aria-label="Lock tool (Q)"
                                     on:click=move |_| {
+                                        if dock_drag_moved.get_value() {
+                                            dock_drag_moved.set_value(false);
+                                            dock_drag_start.set_value(None);
+                                            return;
+                                        }
                                         let mut now_locked = false;
                                         let _ = tool_locked.try_update(|v| {
                                             *v = !*v;
@@ -11057,6 +11100,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                     class=move || if pen_mode.get() { "wb-dock-btn active" } else { "wb-dock-btn" }
                                     aria-label="Toggle pen mode"
                                     on:click=move |_| {
+                                        if dock_drag_moved.get_value() {
+                                            dock_drag_moved.set_value(false);
+                                            dock_drag_start.set_value(None);
+                                            return;
+                                        }
                                         let mut now_pen = false;
                                         let _ = pen_mode.try_update(|v| {
                                             *v = !*v;
@@ -11090,6 +11138,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }
                                             aria-label=format!("{label} ({shortcut_hint})")
                                             on:click=move |_| {
+                                                if dock_drag_moved.get_value() {
+                                                    dock_drag_moved.set_value(false);
+                                                    dock_drag_start.set_value(None);
+                                                    return;
+                                                }
                                                 if t_click == WhiteboardTool::Select {
                                                     let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
                                                     let next = if cur == WhiteboardTool::Select {
@@ -11146,6 +11199,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                         }
                                         on:click=move |ev: web_sys::MouseEvent| {
                                             ev.stop_propagation();
+                                            if dock_drag_moved.get_value() {
+                                                dock_drag_moved.set_value(false);
+                                                dock_drag_start.set_value(None);
+                                                return;
+                                            }
                                             let _ = show_menu.try_set(false);
                                             let _ = show_zoom_menu.try_set(false);
                                             let _ = show_more_tools.try_update(|v| *v = !*v);
@@ -11174,7 +11232,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
                     (!zen_mode).then(|| view! {
                         <div class="wb-top-right">
-                            <div class=move || if pen_menu_open.get() { "wb-menu-wrap flyout-open" } else { "wb-menu-wrap" }>
+                            <div class=move || if pen_menu_open.get() || show_export_menu.get() { "wb-menu-wrap flyout-open" } else { "wb-menu-wrap" }>
                                 <button
                                     node_ref=menu_btn_ref
                                     type="button"
@@ -11284,6 +11342,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 aria-haspopup="menu"
                                                 aria-expanded=move || if pen_menu_open.get() { "true" } else { "false" }
                                                 on:click=move |_| {
+                                                    let _ = show_export_menu.try_set(false);
                                                     let _ = pen_menu_open.try_update(|v| *v = !*v);
                                                 }
                                             >
@@ -11374,100 +11433,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         "wb-menu-item"
                                                     }
                                                 }
+                                                aria-haspopup="menu"
+                                                aria-expanded=move || if show_export_menu.get() { "true" } else { "false" }
                                                 on:click=move |_| {
+                                                    let _ = pen_menu_open.try_set(false);
                                                     let _ = show_export_menu.try_update(|v| *v = !*v);
                                                 }
                                             >
                                                 <Icon kind=IconKind::FileText size=14 />
                                                 <span>"Export & Import"</span>
-                                                <span class="wb-menu-kbd">
-                                                    <Icon kind=IconKind::ChevronDown size=13 />
-                                                </span>
+                                                <span class="wb-menu-kbd">"›"</span>
                                             </button>
-                                            {move || show_export_menu.get().then(|| view! {
-                                                <div class="wb-menu-submenu">
-                                                    <button
-                                                        type="button"
-                                                        class="wb-menu-item"
-                                                        on:click=move |_| {
-                                                            let _ = show_menu.try_set(false);
-                                                            let page_opt = notebook
-                                                                .try_get_untracked()
-                                                                .and_then(|nb_u| nb_u.active_page().cloned());
-                                                            let dark = is_dark.try_get_untracked().unwrap_or(false);
-                                                            if let Some(p) = page_opt {
-                                                                let _ = ctx_toast.try_set(Some("Exporting PNG...".to_string()));
-                                                                wasm_bindgen_futures::spawn_local(async move {
-                                                                    match export_page_png_data_url_async(&p, dark).await {
-                                                                        Ok(url) => {
-                                                                            trigger_download_data_url(&url, &format!("{}.png", p.name.replace(' ', "_")));
-                                                                            let _ = ctx_toast.try_set(None);
-                                                                            toast.success("Exported PNG.");
-                                                                        }
-                                                                        Err(e) => {
-                                                                            let _ = ctx_toast.try_set(None);
-                                                                            toast.error(e);
-                                                                        }
-                                                                    }
-                                                                });
-                                                            }
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::Image size=14 />
-                                                        <span>"Export canvas as PNG"</span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="wb-menu-item"
-                                                        on:click=move |_| {
-                                                            let _ = show_menu.try_set(false);
-                                                            if let Some(nb_u) = notebook.try_get_untracked() {
-                                                                if let Some(p) = nb_u.active_page() {
-                                                                    let svg = export_page_to_svg(p, is_dark.try_get_untracked().unwrap_or(false));
-                                                                    trigger_download_bytes(svg.as_bytes(), "image/svg+xml", &format!("{}.svg", p.name.replace(' ', "_")));
-                                                                    toast.success("Exported SVG.");
-                                                                }
-                                                            }
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::Code2 size=14 />
-                                                        <span>"Export canvas as SVG"</span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="wb-menu-item"
-                                                        on:click=move |_| {
-                                                            let _ = show_menu.try_set(false);
-                                                            let page_opt = notebook
-                                                                .try_get_untracked()
-                                                                .and_then(|nb_u| nb_u.active_page().cloned());
-                                                            let dark = is_dark.try_get_untracked().unwrap_or(false);
-                                                            if let Some(p) = page_opt {
-                                                                let filename = format!("{}.pdf", p.name.replace(' ', "_"));
-                                                                let _ = ctx_toast.try_set(Some("Exporting high-res PDF...".to_string()));
-                                                                wasm_bindgen_futures::spawn_local(async move {
-                                                                    match export_canvas_to_pdf_bytes_async(&p, dark, |msg| {
-                                                                        let _ = ctx_toast.try_set(Some(msg.to_string()));
-                                                                    }).await {
-                                                                        Ok(bytes) => {
-                                                                            trigger_download_bytes(&bytes, "application/pdf", &filename);
-                                                                            let _ = ctx_toast.try_set(None);
-                                                                            toast.success("Exported Canvas PDF.");
-                                                                        }
-                                                                        Err(e) => {
-                                                                            let _ = ctx_toast.try_set(None);
-                                                                            toast.error(e);
-                                                                        }
-                                                                    }
-                                                                });
-                                                            }
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::FileText size=14 />
-                                                        <span>"Export canvas as PDF"</span>
-                                                    </button>
-                                                </div>
-                                            })}
 
                                             <div class="wb-menu-sep" />
                                             <button
@@ -11499,6 +11475,102 @@ pub fn WhiteboardView() -> impl IntoView {
                                             })}
                                         </div>
                                     }
+                                })}
+
+                                {move || (show_menu.get() && show_export_menu.get()).then(|| view! {
+                                    <div class="wb-menu-flyout" role="menu" aria-label="Export & Import">
+                                        <button
+                                            type="button"
+                                            class="wb-menu-flyout-back"
+                                            on:click=move |_| {
+                                                let _ = show_export_menu.try_set(false);
+                                            }
+                                        >
+                                            <Icon kind=IconKind::ArrowLeft size=14 />
+                                            <span>"Export & Import"</span>
+                                        </button>
+                                        <div class="wb-menu-section-label">"Export & Import"</div>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                let _ = show_menu.try_set(false);
+                                                let page_opt = notebook
+                                                    .try_get_untracked()
+                                                    .and_then(|nb_u| nb_u.active_page().cloned());
+                                                let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                                if let Some(p) = page_opt {
+                                                    let _ = ctx_toast.try_set(Some("Exporting PNG...".to_string()));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match export_page_png_data_url_async(&p, dark).await {
+                                                            Ok(url) => {
+                                                                trigger_download_data_url(&url, &format!("{}.png", p.name.replace(' ', "_")));
+                                                                let _ = ctx_toast.try_set(None);
+                                                                toast.success("Exported PNG.");
+                                                            }
+                                                            Err(e) => {
+                                                                let _ = ctx_toast.try_set(None);
+                                                                toast.error(e);
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Image size=14 />
+                                            <span>"Export canvas as PNG"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                let _ = show_menu.try_set(false);
+                                                if let Some(nb_u) = notebook.try_get_untracked() {
+                                                    if let Some(p) = nb_u.active_page() {
+                                                        let svg = export_page_to_svg(p, is_dark.try_get_untracked().unwrap_or(false));
+                                                        trigger_download_bytes(svg.as_bytes(), "image/svg+xml", &format!("{}.svg", p.name.replace(' ', "_")));
+                                                        toast.success("Exported SVG.");
+                                                    }
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Code2 size=14 />
+                                            <span>"Export canvas as SVG"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                let _ = show_menu.try_set(false);
+                                                let page_opt = notebook
+                                                    .try_get_untracked()
+                                                    .and_then(|nb_u| nb_u.active_page().cloned());
+                                                let dark = is_dark.try_get_untracked().unwrap_or(false);
+                                                if let Some(p) = page_opt {
+                                                    let filename = format!("{}.pdf", p.name.replace(' ', "_"));
+                                                    let _ = ctx_toast.try_set(Some("Exporting high-res PDF...".to_string()));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match export_canvas_to_pdf_bytes_async(&p, dark, |msg| {
+                                                            let _ = ctx_toast.try_set(Some(msg.to_string()));
+                                                        }).await {
+                                                            Ok(bytes) => {
+                                                                trigger_download_bytes(&bytes, "application/pdf", &filename);
+                                                                let _ = ctx_toast.try_set(None);
+                                                                toast.success("Exported Canvas PDF.");
+                                                            }
+                                                            Err(e) => {
+                                                                let _ = ctx_toast.try_set(None);
+                                                                toast.error(e);
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::FileText size=14 />
+                                            <span>"Export canvas as PDF"</span>
+                                        </button>
+                                    </div>
                                 })}
 
                                 {move || (show_menu.get() && pen_menu_open.get()).then(|| view! {

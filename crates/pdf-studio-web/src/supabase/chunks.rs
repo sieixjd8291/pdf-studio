@@ -8,6 +8,7 @@ use pdf_studio_core::{
 };
 
 const INDEX: &str = "wb_v2/manifest.json.gz";
+const CHUNK_CONCURRENCY: usize = 4;
 fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
@@ -120,15 +121,43 @@ async fn index(uid: &str) -> Result<Option<Manifest>, String> {
 }
 async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
     let mut loaded = HashMap::new();
+    let mut missing = Vec::new();
     for (id, meta) in &m.page_hashes {
         let path = page_path(id, &meta.hash)?;
-        let data = match db::idb_load_page_chunk(uid, id, meta).await {
-            Some(bytes) => bytes,
-            None => object(uid, &path, None)
-                .await?
-                .ok_or("Missing remote page")?,
-        };
-        loaded.insert(id.clone(), db::unpack(id, meta, &data)?);
+        match db::idb_load_page_chunk(uid, id, meta).await {
+            Some(bytes) => {
+                loaded.insert(id.clone(), db::unpack(id, meta, &bytes)?);
+            }
+            None => {
+                missing.push((id.clone(), path, meta.clone()));
+            }
+        }
+    }
+    for batch in missing.chunks(CHUNK_CONCURRENCY) {
+        let promises = js_sys::Array::new();
+        for (_, path, _) in batch {
+            let uid_owned = uid.to_string();
+            let path_owned = path.clone();
+            let p = wasm_bindgen_futures::future_to_promise(async move {
+                match object(&uid_owned, &path_owned, None).await {
+                    Ok(Some(bytes)) => Ok(js_sys::Uint8Array::from(bytes.as_slice()).into()),
+                    Ok(None) => Err(JsValue::from_str("Missing remote page")),
+                    Err(e) => Err(JsValue::from_str(&e)),
+                }
+            });
+            promises.push(&p);
+        }
+        let all = JsFuture::from(js_sys::Promise::all(&promises))
+            .await
+            .map_err(|e| {
+                e.as_string()
+                    .unwrap_or_else(|| "Failed to fetch remote notebook pages".into())
+            })?;
+        let arr = js_sys::Array::from(&all);
+        for (idx, (id, _, meta)) in batch.iter().enumerate() {
+            let data = js_sys::Uint8Array::new(&arr.get(idx as u32)).to_vec();
+            loaded.insert(id.clone(), db::unpack(id, meta, &data)?);
+        }
     }
     Ok(CloudNotebookPayload {
         notebook: db::assemble(m, loaded)?,
@@ -303,14 +332,32 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
                 upload_wb_asset_bytes(uid, id, &mime, &bytes).await?;
             }
         }
-        for (path, data) in changes {
-            object(uid, &path, Some(&data)).await?;
-        }
-        if index(uid).await? != base {
-            continue;
+        for batch in changes.chunks(CHUNK_CONCURRENCY) {
+            let promises = js_sys::Array::new();
+            for (path, data) in batch {
+                let uid_owned = uid.to_string();
+                let path_owned = path.clone();
+                let data_owned = data.clone();
+                let p = wasm_bindgen_futures::future_to_promise(async move {
+                    match object(&uid_owned, &path_owned, Some(&data_owned)).await {
+                        Ok(_) => Ok(JsValue::UNDEFINED),
+                        Err(e) => Err(JsValue::from_str(&e)),
+                    }
+                });
+                promises.push(&p);
+            }
+            JsFuture::from(js_sys::Promise::all(&promises))
+                .await
+                .map_err(|e| {
+                    e.as_string()
+                        .unwrap_or_else(|| "Failed to upload notebook page chunks".into())
+                })?;
         }
         let new_etag = tag(&m)?;
         if base.as_ref() != Some(&m) {
+            if index(uid).await? != base {
+                continue;
+            }
             let data = gzip(&serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
             object(uid, INDEX, Some(&data)).await?;
             notify_whiteboard_realtime(uid, m.updated_at, Some(&new_etag));

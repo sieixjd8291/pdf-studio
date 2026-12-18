@@ -159,6 +159,66 @@ impl Default for StylusSettings {
     }
 }
 
+pub fn pointer_button_label_from_event(btn: i16, mask: u16) -> Option<&'static str> {
+    if btn == 5 || (mask & 32) != 0 {
+        Some("PointerButton:5")
+    } else if btn == 2 || (mask & 2) != 0 {
+        Some("PointerButton:2")
+    } else if btn == 1 || (mask & 4) != 0 {
+        Some("PointerButton:1")
+    } else if btn == 3 || (mask & 8) != 0 {
+        Some("PointerButton:3")
+    } else if btn == 4 || (mask & 16) != 0 {
+        Some("PointerButton:4")
+    } else {
+        None
+    }
+}
+
+impl StylusSettings {
+    pub fn resolve_key_action(&self, key: &str, code: &str) -> Option<StylusButtonAction> {
+        if self.tablet_pass_through {
+            return None;
+        }
+        let matches = |bound: Option<&str>| -> bool {
+            let Some(b) = bound else { return false };
+            if b.starts_with("PointerButton:") {
+                return false;
+            }
+            b == key || (!code.is_empty() && b == code)
+        };
+        if matches(self.primary_key.as_deref()) && self.primary_action != StylusButtonAction::None {
+            return Some(self.primary_action);
+        }
+        if matches(self.secondary_key.as_deref())
+            && self.secondary_action != StylusButtonAction::None
+        {
+            return Some(self.secondary_action);
+        }
+        None
+    }
+
+    pub fn resolve_pointer_button_action(&self, btn: i16, mask: u16) -> Option<StylusButtonAction> {
+        if self.tablet_pass_through {
+            return None;
+        }
+        let label = pointer_button_label_from_event(btn, mask)?;
+        if self.primary_key.as_deref() == Some(label) {
+            return (self.primary_action != StylusButtonAction::None).then_some(self.primary_action);
+        }
+        if self.secondary_key.as_deref() == Some(label) {
+            return (self.secondary_action != StylusButtonAction::None)
+                .then_some(self.secondary_action);
+        }
+        let fallback = match label {
+            "PointerButton:5" => self.secondary_action,
+            "PointerButton:2" => self.primary_action,
+            _ => StylusButtonAction::None,
+        };
+        (fallback != StylusButtonAction::None).then_some(fallback)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ManualPenSetup {
     #[default]
@@ -537,55 +597,115 @@ pub fn PenSettingsModal(
             move |ev: web_sys::KeyboardEvent| {
                 ev.prevent_default();
                 ev.stop_propagation();
-                let key = ev.key();
-                if key == "Escape" {
+                let raw_key = ev.key();
+                if raw_key == "Escape" {
                     let _ = capturing_slot.try_set(None);
                     return;
                 }
+                let captured = if raw_key.is_empty() || raw_key == "Unidentified" {
+                    let code = ev.code();
+                    if code.is_empty() {
+                        return;
+                    }
+                    code
+                } else {
+                    raw_key
+                };
                 let _ = settings.try_update(|s| match slot {
-                    CaptureSlot::Primary => s.primary_key = Some(key),
-                    CaptureSlot::Secondary => s.secondary_key = Some(key),
+                    CaptureSlot::Primary => s.primary_key = Some(captured),
+                    CaptureSlot::Secondary => s.secondary_key = Some(captured),
                 });
                 let _ = capturing_slot.try_set(None);
             },
         );
 
-        let on_ptr = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+        let on_ptr_down = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
             move |ev: web_sys::PointerEvent| {
-                let btn = ev.button();
-                let mask = ev.buttons();
-                if btn == 2 || btn == 5 || (mask & 2) != 0 || (mask & 32) != 0 {
+                if let Some(label) = pointer_button_label_from_event(ev.button(), ev.buttons()) {
                     ev.prevent_default();
                     ev.stop_propagation();
-                    let label = if btn == 5 || (mask & 32) != 0 {
-                        "PointerButton:5".to_string()
-                    } else {
-                        "PointerButton:2".to_string()
-                    };
                     let _ = settings.try_update(|s| match slot {
-                        CaptureSlot::Primary => s.primary_key = Some(label),
-                        CaptureSlot::Secondary => s.secondary_key = Some(label),
+                        CaptureSlot::Primary => s.primary_key = Some(label.to_string()),
+                        CaptureSlot::Secondary => s.secondary_key = Some(label.to_string()),
                     });
                     let _ = capturing_slot.try_set(None);
                 }
             },
         );
 
-        let _ = win.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
-        let _ =
-            win.add_event_listener_with_callback("pointerdown", on_ptr.as_ref().unchecked_ref());
+        let on_ptr_move = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+            move |ev: web_sys::PointerEvent| {
+                let mask = ev.buttons();
+                if (mask & 62) == 0 {
+                    return;
+                }
+                if let Some(label) = pointer_button_label_from_event(-1, mask) {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    let _ = settings.try_update(|s| match slot {
+                        CaptureSlot::Primary => s.primary_key = Some(label.to_string()),
+                        CaptureSlot::Secondary => s.secondary_key = Some(label.to_string()),
+                    });
+                    let _ = capturing_slot.try_set(None);
+                }
+            },
+        );
 
-        let listeners = StoredValue::new_local((on_key, on_ptr));
+        let on_auxclick = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(
+            move |ev: web_sys::MouseEvent| {
+                if let Some(label) = pointer_button_label_from_event(ev.button(), ev.buttons()) {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    let _ = settings.try_update(|s| match slot {
+                        CaptureSlot::Primary => s.primary_key = Some(label.to_string()),
+                        CaptureSlot::Secondary => s.secondary_key = Some(label.to_string()),
+                    });
+                    let _ = capturing_slot.try_set(None);
+                }
+            },
+        );
+
+        let on_ctx = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(
+            move |ev: web_sys::MouseEvent| {
+                ev.prevent_default();
+                ev.stop_propagation();
+            },
+        );
+
+        let _ = win.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
+        let _ = win
+            .add_event_listener_with_callback("pointerdown", on_ptr_down.as_ref().unchecked_ref());
+        let _ = win
+            .add_event_listener_with_callback("pointermove", on_ptr_move.as_ref().unchecked_ref());
+        let _ = win
+            .add_event_listener_with_callback("auxclick", on_auxclick.as_ref().unchecked_ref());
+        let _ =
+            win.add_event_listener_with_callback("contextmenu", on_ctx.as_ref().unchecked_ref());
+
+        let listeners =
+            StoredValue::new_local((on_key, on_ptr_down, on_ptr_move, on_auxclick, on_ctx));
         on_cleanup(move || {
             if let Some(w) = web_sys::window() {
-                listeners.with_value(|(on_key, on_ptr)| {
+                listeners.with_value(|(on_key, on_ptr_down, on_ptr_move, on_auxclick, on_ctx)| {
                     let _ = w.remove_event_listener_with_callback(
                         "keydown",
                         on_key.as_ref().unchecked_ref(),
                     );
                     let _ = w.remove_event_listener_with_callback(
                         "pointerdown",
-                        on_ptr.as_ref().unchecked_ref(),
+                        on_ptr_down.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "pointermove",
+                        on_ptr_move.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "auxclick",
+                        on_auxclick.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "contextmenu",
+                        on_ctx.as_ref().unchecked_ref(),
                     );
                 });
             }
