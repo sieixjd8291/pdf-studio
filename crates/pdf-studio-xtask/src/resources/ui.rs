@@ -717,7 +717,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   flex-shrink: 0;
 }
 .modal-heading h2 { font-size: 16.5px; font-weight: 600; letter-spacing: -0.02em; margin-top: 2px; }
-.modal-header-actions { display: flex; align-items: center; gap: 6px; }
+.modal-header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .modal-body { padding: 20px; overflow-y: auto; min-height: 0; flex: 1; }
 .modal-footer {
   display: flex;
@@ -1320,6 +1320,48 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .sidebar-tab > span { font-size: 10.5px; font-weight: 600; letter-spacing: 0.07em; text-transform: uppercase; writing-mode: vertical-lr; }
 
 /* Inspector modal */
+.inspector-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--muted) 65%, var(--surface));
+}
+.inspector-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color var(--t), color var(--t);
+}
+.inspector-pager-btn:hover:not(:disabled) {
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+}
+.inspector-pager-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.inspector-pager-pos {
+  min-width: 56px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--secondary);
+  text-align: center;
+  white-space: nowrap;
+  user-select: none;
+}
 .inspector-body { display: flex; min-height: 0; flex: 1; padding: 0; overflow: hidden; }
 .inspector-canvas { flex: 1; min-width: 0; background: var(--canvas); display: flex; align-items: center; justify-content: center; padding: 20px; overflow: auto; }
 .inspector-canvas .page-frame { max-width: 100%; border: 1px solid var(--line); border-radius: var(--r-sm); overflow: hidden; background: white; box-shadow: var(--shadow-md); }
@@ -7502,16 +7544,18 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   flex: 1;
   min-width: 0;
 }
-.wb-brush-num {
-  width: 44px;
+input[type="number"].wb-brush-num {
+  width: 40px;
+  min-height: 0;
   height: 24px;
-  padding: 0 5px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
-  background: color-mix(in srgb, var(--muted) 72%, var(--surface));
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
   color: var(--ink);
+  box-shadow: none;
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
@@ -7522,18 +7566,19 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   appearance: textfield;
   transition: border-color var(--t), background-color var(--t), box-shadow var(--t);
 }
-.wb-brush-num:hover {
+input[type="number"].wb-brush-num:hover {
   border-color: var(--line-strong);
   background: var(--surface);
 }
-.wb-brush-num:focus {
+input[type="number"].wb-brush-num:focus,
+input[type="number"].wb-brush-num:focus-visible {
   outline: none;
   border-color: var(--accent);
   background: var(--surface);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
 }
-.wb-brush-num::-webkit-inner-spin-button,
-.wb-brush-num::-webkit-outer-spin-button {
+input[type="number"].wb-brush-num::-webkit-inner-spin-button,
+input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   -webkit-appearance: none;
   margin: 0;
 }
@@ -8720,15 +8765,17 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     border: 2.5px solid var(--surface);
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
   }
-  .wb-props .wb-brush-num {
-    width: 42px;
-    height: 26px;
-    border-radius: 7px;
-    font-size: 11.5px;
+  .wb-props input[type="number"].wb-brush-num {
+    width: 38px;
+    min-height: 0;
+    height: 24px;
+    border-radius: 6px;
+    font-size: 11px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     text-align: center;
     padding: 0 4px;
+    box-shadow: none;
     flex-shrink: 0;
   }
   /* Eraser mode bar: matching floating capsule with roomy touch targets */
@@ -8983,10 +9030,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .wb-props input[type="range"] {
     width: 64px;
   }
-  .wb-props .wb-brush-num {
-    width: 38px;
-    height: 24px;
-    font-size: 11px;
+  .wb-props input[type="number"].wb-brush-num {
+    width: 34px;
+    min-height: 0;
+    height: 22px;
+    border-radius: 5px;
+    font-size: 10.5px;
     padding: 0 3px;
   }
   .wb-sidebar {

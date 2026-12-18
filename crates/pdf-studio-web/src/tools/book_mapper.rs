@@ -1554,6 +1554,8 @@ pub fn BookChapterMapperView(
                         .map(|(i, c)| (i, c.chapter_index, c.chapter_title.clone(), c.start_page))
                 });
                 let can_end = open_ch_idx.as_ref().map(|(_, _, _, sp)| pnum >= *sp).unwrap_or(false);
+                let at_first = pnum <= 1;
+                let at_last = pnum >= tot;
                 let inspector_scale = Signal::derive(|| 1.2);
 
                 view! {
@@ -1569,24 +1571,29 @@ pub fn BookChapterMapperView(
                         body_class="inspector-body"
                         mobile_panes=("Page preview", "Chapter mapping", inspector_controls)
                         header_actions=Box::new(move || view! {
-                            <button
-                                type="button"
-                                class="icon-button bordered"
-                                aria-label="Previous page"
-                                disabled=pnum <= 1
-                                on:click=move |_| inspected_page.set(Some(pnum.saturating_sub(1).max(1)))
-                            >
-                                <Icon kind=IconKind::ChevronLeft size=16 />
-                            </button>
-                            <button
-                                type="button"
-                                class="icon-button bordered"
-                                aria-label="Next page"
-                                disabled=pnum >= tot
-                                on:click=move |_| inspected_page.set(Some((pnum + 1).min(tot)))
-                            >
-                                <Icon kind=IconKind::ChevronRight size=16 />
-                            </button>
+                            <div class="inspector-pager" role="group" aria-label="Page navigation">
+                                <button
+                                    type="button"
+                                    class="inspector-pager-btn"
+                                    title="Previous page"
+                                    aria-label="Previous page"
+                                    disabled=at_first
+                                    on:click=move |_| inspected_page.set(Some(pnum.saturating_sub(1).max(1)))
+                                >
+                                    <Icon kind=IconKind::ChevronLeft size=15 />
+                                </button>
+                                <span class="inspector-pager-pos">{format!("{pnum} / {tot}")}</span>
+                                <button
+                                    type="button"
+                                    class="inspector-pager-btn"
+                                    title="Next page"
+                                    aria-label="Next page"
+                                    disabled=at_last
+                                    on:click=move |_| inspected_page.set(Some((pnum + 1).min(tot)))
+                                >
+                                    <Icon kind=IconKind::ChevronRight size=15 />
+                                </button>
+                            </div>
                         }.into_any())
                     >
                         <div class="inspector-canvas">
