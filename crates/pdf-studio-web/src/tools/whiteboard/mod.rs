@@ -1487,7 +1487,8 @@ pub fn WhiteboardView() -> impl IntoView {
     let file_input_ref = NodeRef::<leptos::html::Input>::new();
     let text_editor_ref = NodeRef::<leptos::html::Textarea>::new();
     let cloud_status = RwSignal::new(if auth.user.get_untracked().is_some() {
-        "synced"
+        // Honest initial state: nothing has contacted the cloud yet this session.
+        "syncing"
     } else {
         "local"
     });
@@ -1577,6 +1578,9 @@ pub fn WhiteboardView() -> impl IntoView {
 
     let upload_in_flight = StoredValue::new(false);
     let upload_started_ms = StoredValue::new(0_u64);
+    // Timestamp of the last pull that applied remote state locally; used to skip a
+    // stale `merged_remote` snapshot when a pull ran during the upload.
+    let last_remote_apply_ms = StoredValue::new(0_u64);
     let inflight_image_assets: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let inflight_pdf_pages: Arc<Mutex<HashSet<(String, usize)>>> =
         Arc::new(Mutex::new(HashSet::new()));
@@ -1836,6 +1840,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     if !is_drawing_freehand.get_value()
                                         && editing_text.try_get_untracked().flatten().is_none()
                                         && local_dirty_rev.get_value() == expected_rev
+                                        // Skip a stale snapshot if a pull applied newer remote
+                                        // state while this upload was in flight.
+                                        && last_remote_apply_ms.get_value() <= upload_started_ms.get_value()
                                     {
                                         // Preserve local viewport cameras & active page so background
                                         // sync never snaps zoom/pan back or drops local view state.
@@ -1897,9 +1904,19 @@ pub fn WhiteboardView() -> impl IntoView {
                             Err(err) => {
                                 upload_in_flight.set_value(false);
                                 local_dirty.set_value(true);
-                                let _ = cloud_status.try_set("error");
-                                if show_error_toast {
-                                    toast.error(err);
+                                // A CAS conflict ("Notebook changed during sync;
+                                // retrying later") self-heals on the next flush —
+                                // surface it as syncing, not an error.
+                                let is_conflict_retry =
+                                    err.contains("changed during sync") || err.contains("retrying later");
+                                if is_conflict_retry {
+                                    let _ = cloud_status.try_set("syncing");
+                                    pending_remote_pull.set_value(true);
+                                } else {
+                                    let _ = cloud_status.try_set("error");
+                                    if show_error_toast {
+                                        toast.error(err);
+                                    }
                                 }
                             }
                         }
@@ -1969,7 +1986,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = 700;
+                let debounce_ms = 250;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -2035,19 +2052,19 @@ pub fn WhiteboardView() -> impl IntoView {
             let pull_started_ms = pull_started_ms.clone();
             let schedule_repush = schedule_persist.clone();
             Rc::new(move |show_syncing: bool| {
-                if restoring.get_value()
-                    || local_dirty.get_value()
-                    || upload_in_flight.get_value()
-                {
+                // A slow/stuck upload must NOT starve background pulls for minutes.
+                // Pulling while an upload is in flight is safe when nothing is pending
+                // locally: the upload path re-merges remote state before its CAS write.
+                if restoring.get_value() || local_dirty.get_value() {
                     if !show_syncing {
                         pending_remote_pull.set_value(true);
                     }
                     return;
                 }
                 if pull_in_flight.get() {
-                    // Recover if an earlier pull stalled past 90s
+                    // Recover if an earlier pull stalled past 30s
                     if pull_started_ms.get() > 0
-                        && now_ms().saturating_sub(pull_started_ms.get()) > 90_000
+                        && now_ms().saturating_sub(pull_started_ms.get()) > 30_000
                     {
                         pull_in_flight.set(false);
                         pull_started_ms.set(0);
@@ -2059,6 +2076,9 @@ pub fn WhiteboardView() -> impl IntoView {
                     return;
                 };
                 if is_cloud_push_active(&u.uid) {
+                    // Don't lose the remote update: schedule a pull for after the
+                    // push finishes (the 2s watchdog drains `pending_remote_pull`).
+                    pending_remote_pull.set_value(true);
                     return;
                 }
                 if let Some(win) = web_sys::window() {
@@ -2217,6 +2237,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
                                         *local = merged;
+                                        last_remote_apply_ms.set_value(now_ms());
                                         changed = true;
                                     }
                                 });
@@ -2436,7 +2457,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 if visible {
                     if upload_in_flight.get_value()
                         && upload_started_ms.get_value() > 0
-                        && now_ms().saturating_sub(upload_started_ms.get_value()) > 120_000
+                        && now_ms().saturating_sub(upload_started_ms.get_value()) > 30_000
                     {
                         upload_in_flight.set_value(false);
                         upload_started_ms.set_value(0);
@@ -2451,8 +2472,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = cloud_status.try_set("error");
                     }
                     let pointer_busy = is_drawing_freehand.get_value()
-                        || !matches!(&*drag_interval.borrow(), DragAction::None)
-                        || now_ms().saturating_sub(last_pointer_activity_ms.get_value()) < 1_000;
+                        || !matches!(&*drag_interval.borrow(), DragAction::None);
                     if pointer_busy {
                         return;
                     }
@@ -2490,7 +2510,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let interval_id = win
                 .set_interval_with_callback_and_timeout_and_arguments_0(
                     interval_cb.as_ref().unchecked_ref(),
-                    8_000,
+                    2_000,
                 )
                 .ok();
 

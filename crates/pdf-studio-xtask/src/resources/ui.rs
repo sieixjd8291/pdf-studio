@@ -1379,7 +1379,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     justify-content: center;
     gap: 5px;
     padding: 0 12px;
-    min-height: 42px;
+    min-height: 44px;
     border: 1px solid var(--line);
     border-radius: var(--r-sm);
     background: var(--surface);
@@ -1400,7 +1400,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     align-items: center;
     justify-content: center;
     gap: 7px;
-    min-height: 42px;
+    min-height: 44px;
     border: 1px solid var(--line);
     border-radius: var(--r-sm);
     background: var(--surface);
@@ -1414,11 +1414,14 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     color: var(--accent);
     border-color: color-mix(in srgb, var(--accent) 35%, transparent);
   }
+  .ws-toolbar .ws-panel-toggle { display: none; }
   .ws-pane-pages:not(.pane-active) { display: none; }
   .ws-pane-chapters { display: none; }
   .ws-pane-chapters.pane-active {
     display: flex;
     width: 100% !important;
+    min-width: 0;
+    max-width: 100%;
     flex: 1;
     max-height: none;
     border-top: 1px solid var(--line);
@@ -1432,6 +1435,13 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 
 @media (max-width: 767px) {
+  .ws-toolbar { padding: 10px 12px; gap: 8px; }
+  .ws-actions { width: 100%; gap: 6px; }
+  .ws-actions .jump-form { flex: 1 1 120px; min-width: 0; }
+  .ws-actions .btn { min-height: 40px; }
+  .sidebar-head { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .sidebar-head-actions { flex-wrap: wrap; width: 100%; gap: 6px; }
+  .sidebar-head-actions .btn { flex: 1 1 auto; min-height: 38px; justify-content: center; }
   .inspector-body { flex-direction: column; overflow-y: auto; }
   .inspector-canvas { padding: 12px; }
   .inspector-rail { width: 100%; border-left: 0; border-top: 1px solid var(--line); }

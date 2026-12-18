@@ -2,7 +2,11 @@ pub(super) mod orientation;
 pub(super) mod pdf;
 
 use js_sys::{Function, Object, Promise, Reflect};
-use std::{cell::RefCell, future::Future, thread::LocalKey};
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+    thread::LocalKey,
+};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
@@ -113,6 +117,40 @@ extern "C" {
 
 pub(crate) async fn yield_to_main() {
     let _ = JsFuture::from(yield_to_main_promise()).await;
+}
+
+thread_local! {
+    static FRAME_THROTTLE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` on the next animation frame, coalescing rapid repeat calls (e.g.
+/// pointer-drag resizes) to at most one invocation per frame. Calls that arrive
+/// while a frame is already scheduled are dropped.
+pub(crate) fn throttle_frame(f: impl FnOnce() + 'static) {
+    let already = FRAME_THROTTLE_PENDING.with(|cell| {
+        if cell.get() {
+            true
+        } else {
+            cell.set(true);
+            false
+        }
+    });
+    if already {
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        FRAME_THROTTLE_PENDING.with(|cell| cell.set(false));
+        return;
+    };
+    let cb = Closure::once(move || {
+        FRAME_THROTTLE_PENDING.with(|cell| cell.set(false));
+        f();
+    });
+    let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+    // `Closure::once` must outlive the frame it is registered for; the pending
+    // gate above bounds the number of leaked closures to one per frame while a
+    // drag is active.
+    cb.forget();
 }
 
 thread_local! {

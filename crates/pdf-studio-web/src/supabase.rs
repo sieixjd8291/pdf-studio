@@ -401,6 +401,7 @@ pub fn provide_auth_context() -> AuthContext {
                     if let Ok(Some(app_user)) = refresh_supabase_session().await {
                         persist_user_session(Some(&app_user));
                         user.set(Some(app_user));
+                        reconnect_whiteboard_realtime();
                     }
                 });
             }
@@ -1183,7 +1184,6 @@ pub struct CloudNotebookSaveOutcome {
 
 thread_local! {
     static LAST_NOTEBOOK_ETAG: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    static LAST_PUSHED_UPDATED_AT: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     static SYNC_PUSH_ACTIVE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static CLIENT_SESSION_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     static WHITEBOARD_RT_STATE: RefCell<Option<(String, wasm_bindgen::JsValue, Option<i32>)>> =
@@ -1277,27 +1277,27 @@ fn get_client_session_id() -> String {
 }
 
 pub fn get_last_notebook_etag(uid: &str) -> Option<String> {
+    // Session-scoped persistence: survives a tab reload without forcing a full
+    // re-download, but never leaks across browser sessions.
+    if let Some(win) = web_sys::window() {
+        if let Ok(Some(stored)) = win.session_storage().and_then(|s| s.get_item(&format!("pdf-studio-wb-etag:{uid}"))) {
+            if !stored.is_empty() {
+                return Some(stored);
+            }
+        }
+    }
     LAST_NOTEBOOK_ETAG.with(|m| m.borrow().get(uid).cloned())
 }
 
 pub fn set_last_notebook_etag(uid: &str, etag: String) {
     LAST_NOTEBOOK_ETAG.with(|m| {
-        m.borrow_mut().insert(uid.to_owned(), etag);
+        m.borrow_mut().insert(uid.to_owned(), etag.clone());
     });
-}
-
-pub(crate) fn get_last_pushed_updated_at(uid: &str) -> Option<u64> {
-    LAST_PUSHED_UPDATED_AT.with(|m| m.borrow().get(uid).copied())
-}
-
-pub(crate) fn set_last_pushed_updated_at(uid: &str, updated_at: u64) {
-    LAST_PUSHED_UPDATED_AT.with(|m| {
-        let mut map = m.borrow_mut();
-        let entry = map.entry(uid.to_owned()).or_insert(0);
-        if updated_at > *entry {
-            *entry = updated_at;
+    if let Some(win) = web_sys::window() {
+        if let Ok(Some(s)) = win.session_storage() {
+            let _ = s.set_item(&format!("pdf-studio-wb-etag:{uid}"), &etag);
         }
-    });
+    }
 }
 
 pub fn is_cloud_push_active(uid: &str) -> bool {
@@ -2158,6 +2158,27 @@ pub fn notify_whiteboard_realtime(uid: &str, updated_at: u64, etag: Option<&str>
     });
 }
 
+thread_local! {
+    static RT_CALLBACK: RefCell<Option<std::rc::Rc<dyn Fn()>>> = RefCell::new(None);
+}
+
+/// Re-joins the whiteboard realtime socket with a fresh access token. Called
+/// after the 45-min background session refresh so remote broadcasts are never
+/// silently lost to an expired JWT (the socket's join token is otherwise
+/// never renewed until the dead-socket watchdog kicks in).
+pub fn reconnect_whiteboard_realtime() {
+    let active = WHITEBOARD_RT_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|(uid, _, _)| uid.clone())
+    });
+    if let Some(uid) = active {
+        if let Some(cb) = RT_CALLBACK.with(|slot| slot.borrow().clone()) {
+            connect_whiteboard_realtime_inner(uid, cb);
+        }
+    }
+}
+
 /// Lightweight Supabase Realtime Broadcast listener over native browser `WebSocket`
 /// (zero extra `web-sys` features or DB tables) for near-instant multi-device sync.
 pub fn connect_whiteboard_realtime<F>(uid: String, on_remote_update: F)
@@ -2165,6 +2186,7 @@ where
     F: Fn() + 'static,
 {
     let cb: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(on_remote_update);
+    RT_CALLBACK.with(|slot| *slot.borrow_mut() = Some(cb.clone()));
     connect_whiteboard_realtime_inner(uid, cb);
 }
 
@@ -2232,9 +2254,13 @@ fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<
     let onmsg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
         RT_LAST_INCOMING_MS.with(|s| *s.borrow_mut() = now_ms());
         if let Some(txt) = ev.data().as_string() {
-            if txt.contains("\"notebook_updated\"") && txt.contains("\"broadcast\"") {
+            if txt.contains("\"notebook_updated\"") {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                    let inner = &val["payload"]["payload"];
+                    let inner = if val["payload"]["payload"].is_object() {
+                        &val["payload"]["payload"]
+                    } else {
+                        &val["payload"]
+                    };
                     if inner["sender"].as_str() == Some(my_sender.as_str()) {
                         return;
                     }
@@ -2312,6 +2338,10 @@ fn connect_whiteboard_realtime_inner(uid: String, on_remote_update: std::rc::Rc<
                         active_uid == &uid_hb && js_sys::Object::is(active_ws, &ws_hb)
                     })
             });
+            if still_active {
+                // Immediately pull any updates missed while the socket was stale
+                cb_hb();
+            }
             if still_active && is_online() {
                 let uid_next = uid_hb.clone();
                 let cb_next = cb_hb.clone();

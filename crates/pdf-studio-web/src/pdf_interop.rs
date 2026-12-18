@@ -694,14 +694,12 @@ pub fn format_book_mapping_to_json(mapping: &BookMappingResult) -> String {
     serde_json::to_string_pretty(mapping).unwrap_or_else(|_| "{}".to_string())
 }
 
-pub async fn run_book_mapping_on_pdf(
-    book_title: &str,
-    info: &OpenedPdfInfo,
-    mut on_progress: impl FnMut(u32, u32, String),
-) -> BookMappingResult {
+/// Phase 1 (instant): build the mapping from built-in PDF outline bookmarks only,
+/// so the mapper UI opens without any page-by-page scanning. Returns an empty
+/// chapter list (never a full-document range) when no outline exists.
+pub fn run_book_mapping_outline_phase(book_title: &str, info: &OpenedPdfInfo) -> BookMappingResult {
     let total_pages = info.num_pages.max(1);
 
-    // Tier 1: Built-in PDF Outline Bookmarks
     if info.outlines.len() >= 2 {
         let mut sorted = info.outlines.clone();
         sorted.sort_by_key(|o| o.page_number);
@@ -735,7 +733,27 @@ pub async fn run_book_mapping_on_pdf(
         };
     }
 
-    // Tier 2 & 3: Scan Front-Matter TOC + Full-Book Heading Openers in Pure Rust
+    BookMappingResult {
+        book_title: book_title.to_string(),
+        total_discovered_chapters: 0,
+        chapters: Vec::new(),
+        total_pages: Some(total_pages),
+        detection_method: Some("none".to_string()),
+        execution_time_ms: None,
+    }
+}
+
+/// Phase 2 (background): scan front-matter TOC + full-book heading openers in
+/// pure Rust, yielding to the UI between pages so a 1,500-page document never
+/// blocks interaction. Returns `None` when nothing could be detected (the user
+/// then adds chapters manually). Never creates a full-document fallback range.
+pub async fn run_book_mapping_scan_phase(
+    book_title: &str,
+    info: &OpenedPdfInfo,
+    mut on_progress: impl FnMut(u32, u32, String),
+) -> Option<BookMappingResult> {
+    let total_pages = info.num_pages.max(1);
+
     let mut toc_hits: Vec<TocLineHit> = Vec::new();
     let mut opener_pages: Vec<(u32, String)> = Vec::new();
     let mut in_toc_window = 0u32;
@@ -748,6 +766,9 @@ pub async fn run_book_mapping_on_pdf(
                 scan_limit,
                 format!("Scanning page {p} of {scan_limit} for TOC & chapter headings…"),
             );
+        }
+        if p % 4 == 0 {
+            yield_to_ui().await;
         }
         let Ok(page_text) = extract_pdf_page_text(info.handle, p, 1.0).await else {
             continue;
@@ -829,14 +850,14 @@ pub async fn run_book_mapping_on_pdf(
             })
             .collect();
         if !chapters.is_empty() {
-            return BookMappingResult {
+            return Some(BookMappingResult {
                 book_title: book_title.to_string(),
                 total_discovered_chapters: chapters.len(),
                 chapters,
                 total_pages: Some(total_pages),
                 detection_method: Some("toc".to_string()),
                 execution_time_ms: None,
-            };
+            });
         }
     }
 
@@ -859,34 +880,19 @@ pub async fn run_book_mapping_on_pdf(
                 source: Some(ChapterSource::Heading),
             });
         }
-        return BookMappingResult {
+        return Some(BookMappingResult {
             book_title: book_title.to_string(),
             total_discovered_chapters: chapters.len(),
             chapters,
             total_pages: Some(total_pages),
             detection_method: Some("heading".to_string()),
             execution_time_ms: None,
-        };
+        });
     }
 
-    // Fallback: single editable range covering the document so user can split/inspect immediately
-    BookMappingResult {
-        book_title: book_title.to_string(),
-        total_discovered_chapters: 1,
-        chapters: vec![BookChapter {
-            chapter_index: 1,
-            chapter_title: "Chapter 1".to_string(),
-            start_page: 1,
-            end_page: total_pages,
-            page_count: Some(total_pages),
-            first_page_preview: None,
-            last_page_preview: None,
-            source: Some(ChapterSource::Manual),
-        }],
-        total_pages: Some(total_pages),
-        detection_method: Some("manual".to_string()),
-        execution_time_ms: None,
-    }
+    // No fallback chapter range: detection found nothing, so the mapper opens
+    // with an empty chapter list and the user adds ranges manually.
+    None
 }
 
 pub async fn detect_chapter_title_on_pdf_page(handle: u32, page_number: u32) -> Option<String> {

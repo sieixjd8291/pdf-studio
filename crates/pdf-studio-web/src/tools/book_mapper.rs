@@ -13,7 +13,11 @@ use leptos::prelude::*;
 use pdf_studio_core::book_pagination::parse_imported_book_mapping_json;
 use pdf_studio_core::types::{AppMode, BookChapter, BookMappingResult, ChapterSource};
 use pdf_studio_export::zip_writer::StoredZipWriter;
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::Arc,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -23,6 +27,91 @@ struct ChapterColorInfo {
     chapter_index: i32,
     color_slot: usize, // 1..=8
     is_start: bool,
+}
+
+/// Contiguous chapter span used for O(log n) page → chapter lookups
+/// (replaces the previous O(total_pages) HashMap rebuilt per keystroke).
+#[derive(Clone)]
+struct ChapterSpan {
+    start: u32,
+    end: u32,
+    chapter_index: i32,
+    slot: usize,
+    title: Arc<str>,
+}
+
+/* --------------------------------------------------------------------------
+   Shared thumbnail render queue — every visible canvas request goes through a
+   FIFO with bounded concurrency so scrolling a 1,500-page grid never launches
+   thousands of simultaneous PDF.js renders. Jobs are generation-tagged: a
+   scale/handle change bumps the generation and drains stale jobs.
+   -------------------------------------------------------------------------- */
+
+struct ThumbJob {
+    page: u32,
+    handle: u32,
+    scale: f64,
+    gen: u64,
+    canvas: web_sys::HtmlCanvasElement,
+    done: Box<dyn FnOnce(bool)>,
+}
+
+thread_local! {
+    static THUMB_QUEUE: RefCell<VecDeque<ThumbJob>> = const { RefCell::new(VecDeque::new()) };
+    static THUMB_GEN: Cell<u64> = const { Cell::new(0) };
+    static THUMB_ACTIVE: Cell<u32> = const { Cell::new(0) };
+}
+
+const THUMB_MAX_CONCURRENT: u32 = 2;
+
+fn bump_thumb_generation() {
+    THUMB_GEN.set(THUMB_GEN.get() + 1);
+    THUMB_QUEUE.with(|q| q.borrow_mut().clear());
+}
+
+fn enqueue_thumb_render(
+    page: u32,
+    handle: u32,
+    scale: f64,
+    canvas: web_sys::HtmlCanvasElement,
+    done: Box<dyn FnOnce(bool)>,
+) {
+    let gen = THUMB_GEN.get();
+    THUMB_QUEUE.with(|q| {
+        q.borrow_mut().push_back(ThumbJob {
+            page,
+            handle,
+            scale,
+            gen,
+            canvas,
+            done,
+        })
+    });
+    pump_thumb_queue();
+}
+
+fn pump_thumb_queue() {
+    loop {
+        if THUMB_ACTIVE.get() >= THUMB_MAX_CONCURRENT {
+            return;
+        }
+        let job = THUMB_QUEUE.with(|q| q.borrow_mut().pop_front());
+        let Some(job) = job else {
+            return;
+        };
+        if job.gen != THUMB_GEN.get() {
+            continue; // stale: superseded by a newer scale/handle
+        }
+        THUMB_ACTIVE.set(THUMB_ACTIVE.get() + 1);
+        wasm_bindgen_futures::spawn_local(async move {
+            let ok = render_pdf_page_to_canvas(job.handle, job.page, job.scale, &job.canvas)
+                .await
+                .is_ok();
+            (job.done)(ok);
+            THUMB_ACTIVE.set(THUMB_ACTIVE.get().saturating_sub(1));
+            pump_thumb_queue();
+        });
+    }
 }
 
 #[component]
@@ -43,15 +132,12 @@ fn PdfPageThumbCanvas(
             return;
         };
         is_rendered.set(false);
-        wasm_bindgen_futures::spawn_local(async move {
-            let web_canvas: &web_sys::HtmlCanvasElement = &canvas;
-            if render_pdf_page_to_canvas(handle, page_number, s, web_canvas)
-                .await
-                .is_ok()
-            {
+        let done = move |ok: bool| {
+            if ok {
                 is_rendered.set(true);
             }
-        });
+        };
+        enqueue_thumb_render(page_number, handle, s, canvas.unchecked_ref().clone(), Box::new(done));
     });
 
     view! {
@@ -79,6 +165,7 @@ fn PdfPageThumbCanvas(
 pub fn BookChapterMapperView(
     mapping_result: RwSignal<Option<BookMappingResult>>,
     pdf_handle: RwSignal<Option<u32>>,
+    user_edited: RwSignal<bool>,
     on_change_mode: Callback<AppMode>,
 ) -> impl IntoView {
     let toast = use_toast();
@@ -108,35 +195,49 @@ pub fn BookChapterMapperView(
             .max(1)
     });
 
-    let page_map = Signal::derive(move || {
-        let mut map: HashMap<u32, (ChapterColorInfo, String)> = HashMap::new();
+    // Sorted, non-overlapping chapter spans; page lookups binary-search this
+    // instead of rebuilding a full O(pages) map on every keystroke.
+    let chapter_spans = Memo::new(move |_| {
+        let mut spans: Vec<ChapterSpan> = Vec::new();
         if let Some(m) = mapping_result.get() {
             for (idx, ch) in m.chapters.iter().enumerate() {
                 if ch.start_page > 0 && ch.end_page >= ch.start_page {
-                    let slot = (idx % 8) + 1;
-                    for p in ch.start_page..=ch.end_page {
-                        map.insert(
-                            p,
-                            (
-                                ChapterColorInfo {
-                                    chapter_index: ch.chapter_index,
-                                    color_slot: slot,
-                                    is_start: p == ch.start_page,
-                                },
-                                ch.chapter_title.clone(),
-                            ),
-                        );
-                    }
+                    spans.push(ChapterSpan {
+                        start: ch.start_page,
+                        end: ch.end_page,
+                        chapter_index: ch.chapter_index,
+                        slot: (idx % 8) + 1,
+                        title: Arc::from(ch.chapter_title.as_str()),
+                    });
                 }
             }
         }
-        map
+        spans.sort_by_key(|s| s.start);
+        spans
     });
+
+    let page_info = move |p: u32| -> Option<(ChapterColorInfo, String)> {
+        let spans = chapter_spans.get();
+        let at = spans.partition_point(|s| s.end < p);
+        let s = spans.get(at)?;
+        if p < s.start {
+            return None;
+        }
+        Some((
+            ChapterColorInfo {
+                chapter_index: s.chapter_index,
+                color_slot: s.slot,
+                is_start: p == s.start,
+            },
+            s.title.to_string(),
+        ))
+    };
 
     let update_chapter = move |row_idx: usize,
                                new_title: Option<String>,
                                new_start: Option<u32>,
                                new_end: Option<u32>| {
+        user_edited.set(true);
         mapping_result.update(|opt| {
             let Some(ref mut m) = opt else {
                 return;
@@ -162,6 +263,7 @@ pub fn BookChapterMapperView(
     };
 
     let handle_add_chapter = move |_| {
+        user_edited.set(true);
         mapping_result.update(|opt| {
             let Some(ref mut m) = opt else {
                 return;
@@ -188,6 +290,7 @@ pub fn BookChapterMapperView(
     };
 
     let handle_auto_balance = move |_| {
+        user_edited.set(true);
         let Some(mut curr) = mapping_result.get_untracked() else {
             return;
         };
@@ -292,6 +395,7 @@ pub fn BookChapterMapperView(
                         })
                         .collect();
                     let n = imported_chapters.len();
+                    user_edited.set(true);
                     mapping_result.update(|opt| {
                         if let Some(ref mut m) = opt {
                             if !parsed.book_title.trim().is_empty() {
@@ -447,6 +551,125 @@ pub fn BookChapterMapperView(
     });
     let pdf_handle_sig = Signal::derive(move || pdf_handle.get());
 
+    /* ---- Virtualized page grid: only the visible window (± overscan) mounts
+       canvases; spacer heights keep the scrollbar stable. ---- */
+    let grid_scroll_ref = NodeRef::<leptos::html::Div>::new();
+    let grid_width = RwSignal::new(900.0f64);
+    let viewport_h = RwSignal::new(600.0f64);
+    let scroll_top = RwSignal::new(0.0f64);
+
+    let effective_cols = Memo::new(move |_| {
+        let w = grid_width.get();
+        let pref = column_count.get();
+        if w >= 1024.0 {
+            pref as u32
+        } else if w >= 768.0 {
+            if pref == 8 {
+                6
+            } else {
+                8
+            }
+        } else if w >= 640.0 {
+            if pref == 8 {
+                4
+            } else {
+                5
+            }
+        } else {
+            2
+        }
+    });
+    let thumb_gap = Memo::new(move |_| match effective_cols.get() {
+        10 => 8.0,
+        8 => 12.0,
+        _ => 10.0,
+    });
+    let row_height = Memo::new(move |_| {
+        let cols = effective_cols.get().max(1) as f64;
+        let gap = thumb_gap.get();
+        let thumb_w = ((grid_width.get() - gap * (cols - 1.0)).max(60.0)) / cols;
+        thumb_w * 1.3 + 26.0 + gap
+    });
+    let grid_window = Memo::new(move |_| {
+        let tot = total_pages.get();
+        let cols = effective_cols.get().max(1);
+        let rows = tot.div_ceil(cols);
+        let rh = row_height.get().max(1.0);
+        let st = scroll_top.get();
+        let vh = viewport_h.get().max(1.0);
+        let first_row = (st / rh).max(0.0).floor() as u32;
+        let first_row = first_row.saturating_sub(2);
+        let last_row = (((st + vh) / rh).ceil() as u32).saturating_add(2).min(rows.saturating_sub(1));
+        let start_page = first_row.saturating_mul(cols).saturating_add(1).min(tot);
+        let end_page = ((last_row.saturating_add(1)).saturating_mul(cols)).min(tot).max(start_page);
+        (rows, first_row, start_page, end_page)
+    });
+
+    // Invalidate queued thumbnail renders whenever the handle or scale changes.
+    Effect::new(move |_| {
+        pdf_handle_sig.track();
+        thumb_scale.track();
+        bump_thumb_generation();
+    });
+
+    // Observe the scroll container so column math follows the live layout
+    // (sidebar drag, device rotation, window resize) — via browser ResizeObserver
+    // through js_sys Reflect, avoiding new web-sys features/Cargo.lock changes.
+    let ro_holder: StoredValue<
+        Option<(JsValue, Closure<dyn FnMut(JsValue)>)>,
+        leptos::prelude::LocalStorage,
+    > = StoredValue::new_local(None);
+    Effect::new(move |_| {
+        let Some(scroll_el) = grid_scroll_ref.get() else {
+            return;
+        };
+        if ro_holder.with_value(|v| v.is_some()) {
+            return;
+        }
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let measure = {
+            let el = scroll_el.clone();
+            move || {
+                let cw = el.client_width() as f64;
+                grid_width.set(cw - if cw < 640.0 { 24.0 } else { 32.0 });
+                viewport_h.set(el.client_height() as f64);
+            }
+        };
+        measure();
+        let m_cb = measure;
+        let cb = Closure::<dyn FnMut(JsValue)>::new(move |_entries: JsValue| {
+            m_cb();
+        });
+        let args = js_sys::Array::of1(cb.as_ref().unchecked_ref());
+        let ctor = js_sys::Reflect::get(&win, &JsValue::from_str("ResizeObserver"))
+            .ok()
+            .unwrap_or(JsValue::undefined());
+        let ctor_fn = ctor.dyn_ref::<js_sys::Function>().cloned();
+        let observer = ctor_fn.and_then(|f| js_sys::Reflect::construct(&f, &args).ok());
+        if let Some(observer) = observer {
+            if let Ok(obs_fn) = js_sys::Reflect::get(&observer, &JsValue::from_str("observe"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                let _ = obs_fn.call1(&observer, scroll_el.as_ref());
+                ro_holder.set_value(Some((observer, cb)));
+            }
+        }
+    });
+    on_cleanup(move || {
+        ro_holder.update_value(|slot| {
+            if let Some((observer, _cb)) = slot.take() {
+                if let Ok(disc_fn) =
+                    js_sys::Reflect::get(&observer, &JsValue::from_str("disconnect"))
+                        .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    let _ = disc_fn.call0(&observer);
+                }
+            }
+        });
+    });
+
     view! {
         <div
             class="chapter-workspace"
@@ -454,17 +677,23 @@ pub fn BookChapterMapperView(
                 if !is_dragging_divider.get_untracked() {
                     return;
                 }
-                if let Some(win) = web_sys::window() {
-                    let ww = win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0) as i32;
-                    let new_w = ww - ev.client_x();
-                    let max_w = 800.min(((ww as f64) * 0.7) as i32);
-                    if new_w < 180 {
-                        is_table_collapsed.set(true);
-                    } else {
-                        is_table_collapsed.set(false);
-                        sidebar_width.set(new_w.clamp(280, max_w.max(280)));
+                let client_x = ev.client_x();
+                crate::browser::throttle_frame(move || {
+                    if !is_dragging_divider.get_untracked() {
+                        return;
                     }
-                }
+                    if let Some(win) = web_sys::window() {
+                        let ww = win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0) as i32;
+                        let new_w = ww - client_x;
+                        let max_w = 800.min(((ww as f64) * 0.7) as i32);
+                        if new_w < 180 {
+                            is_table_collapsed.set(true);
+                        } else {
+                            is_table_collapsed.set(false);
+                            sidebar_width.set(new_w.clamp(280, max_w.max(280)));
+                        }
+                    }
+                });
             }
             on:pointerup=move |_| is_dragging_divider.set(false)
         >
@@ -500,11 +729,15 @@ pub fn BookChapterMapperView(
                             match jump_page_input.get_untracked().trim().parse::<u32>() {
                                 Ok(p) if p >= 1 && p <= tot => {
                                     inspected_page.set(Some(p));
-                                    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-                                        if let Some(el) = doc.get_element_by_id(&format!("page-thumb-{p}")) {
-                                            el.scroll_into_view();
-                                        }
+                                    // Virtualized grid: scroll mathematically to the
+                                    // page's row instead of relying on its DOM node.
+                                    let cols = effective_cols.get_untracked().max(1);
+                                    let rh = row_height.get_untracked().max(1.0);
+                                    let row = ((p - 1) / cols) as f64;
+                                    if let Some(el) = grid_scroll_ref.get_untracked() {
+                                        el.set_scroll_top(row * rh);
                                     }
+                                    scroll_top.set(row * rh);
                                 }
                                 _ => {
                                     toast.info(format!("Enter a page number between 1 and {tot}."));
@@ -689,92 +922,115 @@ pub fn BookChapterMapperView(
                         </div>
                     </div>
 
-                    <div class="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
-                        <div class=move || {
-                            if column_count.get() == 8 {
-                                "grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-3"
-                            } else {
-                                "grid grid-cols-2 sm:grid-cols-5 md:grid-cols-8 lg:grid-cols-10 gap-2"
+                    <div
+                        class="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4"
+                        node_ref=grid_scroll_ref
+                        on:scroll=move |ev| {
+                            if let Some(el) = ev
+                                .target()
+                                .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                            {
+                                scroll_top.set(el.scroll_top() as f64);
                             }
-                        }>
-                            <For
-                                each=move || 1..=total_pages.get()
-                                key=|p| *p
-                                children=move |page_num: u32| {
-                                    view! {
-                                        <div
-                                            id=format!("page-thumb-{page_num}")
-                                            class=move || {
-                                                let selected = inspected_page.get() == Some(page_num);
-                                                let filtered = highlighted_chapter_idx.get().is_some()
-                                                    && page_map.get().get(&page_num).map(|(ci, _)| ci.chapter_index) == highlighted_chapter_idx.get();
-                                                let mut cls = String::from("page-thumb");
-                                                if selected {
-                                                    cls.push_str(" selected");
-                                                }
-                                                if filtered {
-                                                    cls.push_str(" filtered");
-                                                }
-                                                cls
-                                            }
-                                            style=move || {
-                                                let selected = inspected_page.get() == Some(page_num);
-                                                let filtered = highlighted_chapter_idx.get().is_some()
-                                                    && page_map.get().get(&page_num).map(|(ci, _)| ci.chapter_index) == highlighted_chapter_idx.get();
-                                                if !selected && !filtered {
-                                                    if let Some((ci, _)) = page_map.get().get(&page_num) {
-                                                        return format!(
-                                                            "background: var(--ch-{}-bg); border-color: var(--ch-{}-border);",
-                                                            ci.color_slot, ci.color_slot
-                                                        );
-                                                    }
-                                                }
-                                                String::new()
-                                            }
-                                            on:click=move |_| inspected_page.set(Some(page_num))
-                                        >
-                                            <PdfPageThumbCanvas
-                                                pdf_handle=pdf_handle_sig
-                                                page_number=page_num
-                                                scale=thumb_scale
-                                            />
-                                            <div class="page-thumb-meta">
-                                                <span class="page-num">{format!("p.{page_num}")}</span>
-                                                {move || {
-                                                    page_map.get().get(&page_num).cloned().map(|(ci, ctitle)| {
-                                                        let style = if ci.is_start {
-                                                            "background: var(--accent-solid); border-color: transparent; color: #fff;".to_string()
-                                                        } else {
-                                                            format!(
-                                                                "background: transparent; border: 1px solid var(--ch-{}-border); color: var(--ch-{}-ink);",
-                                                                ci.color_slot, ci.color_slot
-                                                            )
-                                                        };
-                                                        let tag = if ci.is_start {
-                                                            format!("Ch.{} ▸", ci.chapter_index)
-                                                        } else {
-                                                            format!("Ch.{}", ci.chapter_index)
-                                                        };
-                                                        view! {
-                                                            <span
-                                                                class="page-thumb-tag"
-                                                                style=style
-                                                                title=format!("Ch.{}: {}", ci.chapter_index, ctitle)
-                                                            >
-                                                                {tag}
-                                                            </span>
+                        }
+                    >
+                        {move || {
+                            let (rows, first_row, start_page, end_page) = grid_window.get();
+                            let rh = row_height.get();
+                            let cols = effective_cols.get();
+                            let gap = thumb_gap.get();
+                            view! {
+                                <div style=format!("position: relative; height: {}px;", rows as f64 * rh)>
+                                    <div
+                                        class="grid"
+                                        style=format!(
+                                            "position: absolute; left: 0; right: 0; top: {}px; grid-template-columns: repeat({}, minmax(0, 1fr)); gap: {}px;",
+                                            first_row as f64 * rh,
+                                            cols,
+                                            gap
+                                        )
+                                    >
+                                        <For
+                                            each=move || (start_page..=end_page).collect::<Vec<u32>>()
+                                            key=|p| *p
+                                            children=move |page_num: u32| {
+                                                view! {
+                                                    <div
+                                                        id=format!("page-thumb-{page_num}")
+                                                        class=move || {
+                                                            let selected = inspected_page.get() == Some(page_num);
+                                                            let filtered = highlighted_chapter_idx.get().is_some()
+                                                                && page_info(page_num).map(|(ci, _)| ci.chapter_index) == highlighted_chapter_idx.get();
+                                                            let mut cls = String::from("page-thumb");
+                                                            if selected {
+                                                                cls.push_str(" selected");
+                                                            }
+                                                            if filtered {
+                                                                cls.push_str(" filtered");
+                                                            }
+                                                            cls
                                                         }
-                                                    })
-                                                }}
-                                            </div>
-                                            <div class="page-thumb-overlay">
-                                                <span><Icon kind=IconKind::Eye size=14 /></span>
-                                            </div>
-                                        </div>
-                                    }
-                                }
-                            />
-                        </div>
+                                                        style=move || {
+                                                            let selected = inspected_page.get() == Some(page_num);
+                                                            let filtered = highlighted_chapter_idx.get().is_some()
+                                                                && page_info(page_num).map(|(ci, _)| ci.chapter_index) == highlighted_chapter_idx.get();
+                                                            if !selected && !filtered {
+                                                                if let Some((ci, _)) = page_info(page_num) {
+                                                                    return format!(
+                                                                        "background: var(--ch-{}-bg); border-color: var(--ch-{}-border);",
+                                                                        ci.color_slot, ci.color_slot
+                                                                    );
+                                                                }
+                                                            }
+                                                            String::new()
+                                                        }
+                                                        on:click=move |_| inspected_page.set(Some(page_num))
+                                                    >
+                                                        <PdfPageThumbCanvas
+                                                            pdf_handle=pdf_handle_sig
+                                                            page_number=page_num
+                                                            scale=thumb_scale
+                                                        />
+                                                        <div class="page-thumb-meta">
+                                                            <span class="page-num">{format!("p.{page_num}")}</span>
+                                                            {move || {
+                                                                page_info(page_num).map(|(ci, ctitle)| {
+                                                                    let style = if ci.is_start {
+                                                                        "background: var(--accent-solid); border-color: transparent; color: #fff;".to_string()
+                                                                    } else {
+                                                                        format!(
+                                                                            "background: transparent; border: 1px solid var(--ch-{}-border); color: var(--ch-{}-ink);",
+                                                                            ci.color_slot, ci.color_slot
+                                                                        )
+                                                                    };
+                                                                    let tag = if ci.is_start {
+                                                                        format!("Ch.{} ▸", ci.chapter_index)
+                                                                    } else {
+                                                                        format!("Ch.{}", ci.chapter_index)
+                                                                    };
+                                                                    view! {
+                                                                        <span
+                                                                            class="page-thumb-tag"
+                                                                            style=style
+                                                                            title=format!("Ch.{}: {}", ci.chapter_index, ctitle)
+                                                                        >
+                                                                            {tag}
+                                                                        </span>
+                                                                    }
+                                                                })
+                                                            }}
+                                                        </div>
+                                                        <div class="page-thumb-overlay">
+                                                            <span><Icon kind=IconKind::Eye size=14 /></span>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            }
+                                        />
+                                    </div>
+                                </div>
+                            }
+                        }}
                     </div>
                 </div>
 
@@ -875,188 +1131,227 @@ pub fn BookChapterMapperView(
 
                     <div class="chapter-rows">
                         {move || {
-                            let chapters = mapping_result.get().map(|m| m.chapters).unwrap_or_default();
-                            if chapters.is_empty() {
-                                view! {
-                                    <div class="sidebar-empty">
-                                        <div class="icon"><Icon kind=IconKind::Plus size=18 /></div>
-                                        <h4>"No chapter ranges"</h4>
-                                        <p>"Add a chapter with custom start and end pages."</p>
-                                        <button type="button" class="btn primary btn-sm" on:click=handle_add_chapter>
-                                            <Icon kind=IconKind::Plus size=13 />
-                                            "Add chapter"
-                                        </button>
-                                    </div>
-                                }.into_any()
-                            } else {
-                                chapters.into_iter().enumerate().map(|(idx, ch)| {
-                                    let slot = (idx % 8) + 1;
-                                    let ch_idx = ch.chapter_index;
-                                    let is_filtered = highlighted_chapter_idx.get() == Some(ch_idx);
-                                    let start_str = if ch.start_page > 0 { ch.start_page.to_string() } else { String::new() };
-                                    let end_str = if ch.end_page > 0 { ch.end_page.to_string() } else { String::new() };
-                                    let count_label = if ch.start_page > 0 && ch.end_page >= ch.start_page {
-                                        format!("{} pages", ch.end_page - ch.start_page + 1)
-                                    } else {
-                                        "— pages".to_string()
-                                    };
-                                    let ch_for_dl = ch.clone();
-
-                                    view! {
-                                        <div class=if is_filtered { "chapter-row filtered" } else { "chapter-row" }>
-                                            <div class="chapter-row-top">
-                                                <span
-                                                    class="chapter-badge"
-                                                    style=format!("background: var(--ch-{slot}-bg); color: var(--ch-{slot}-ink);")
-                                                >
-                                                    {format!("#{ch_idx}")}
-                                                </span>
-                                                <input
-                                                    type="text"
-                                                    class="chapter-title-input"
-                                                    aria-label=format!("Title of chapter {ch_idx}")
-                                                    placeholder="Chapter title…"
-                                                    prop:value=ch.chapter_title.clone()
-                                                    on:input=move |ev| update_chapter(idx, Some(event_target_value(&ev)), None, None)
-                                                />
-                                                <button
-                                                    type="button"
-                                                    class="icon-btn-sm warning"
-                                                    disabled=move || detecting_row_idx.get() == Some(idx) || is_auto_detecting_all.get()
-                                                    aria-label=format!("Auto-detect title for chapter {ch_idx}")
-                                                    title="Auto-detect the title from opening page"
-                                                    on:click=move |_| {
-                                                        let Some(handle) = pdf_handle.get_untracked() else { return; };
-                                                        let s = mapping_result
-                                                            .get_untracked()
-                                                            .and_then(|m| m.chapters.get(idx).map(|c| c.start_page))
-                                                            .unwrap_or(0);
-                                                        if s == 0 {
-                                                            toast.error("Enter a start page first so the title can be detected.");
-                                                            return;
-                                                        }
-                                                        detecting_row_idx.set(Some(idx));
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            match detect_chapter_title_on_pdf_page(handle, s).await {
-                                                                Some(t) => update_chapter(idx, Some(t), None, None),
-                                                                None => toast.error("No title could be detected on that page."),
-                                                            }
-                                                            detecting_row_idx.set(None);
-                                                        });
-                                                    }
-                                                >
-                                                    <Icon
-                                                        kind=IconKind::Sparkles
-                                                        size=14
-                                                        class=if detecting_row_idx.get() == Some(idx) { "spinner" } else { "" }
-                                                    />
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class=if is_filtered { "icon-btn-sm active" } else { "icon-btn-sm" }
-                                                    aria-label=format!("Highlight chapter {ch_idx} in the page grid")
-                                                    title="Highlight this chapter in the page grid"
-                                                    on:click=move |_| {
-                                                        highlighted_chapter_idx.update(|curr| {
-                                                            *curr = if *curr == Some(ch_idx) { None } else { Some(ch_idx) };
-                                                        });
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::Eye size=14 />
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="icon-btn-sm accent"
-                                                    aria-label=format!("Download chapter {ch_idx} as PDF")
-                                                    title="Download this chapter as a PDF"
-                                                    on:click=move |_| {
-                                                        let Some(handle) = pdf_handle.get_untracked() else { return; };
-                                                        if ch_for_dl.start_page == 0 || ch_for_dl.end_page < ch_for_dl.start_page {
-                                                            toast.error("Enter valid start and end pages before downloading this chapter.");
-                                                            return;
-                                                        }
-                                                        let tot = total_pages.get_untracked();
-                                                        let ch_clone = ch_for_dl.clone();
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            match export_chapter_pdf_bytes(handle, &ch_clone, tot).await {
-                                                                Ok(bytes) => {
-                                                                    let fname = format!(
-                                                                        "{:02}_{}_pages_{}-{}.pdf",
-                                                                        ch_clone.chapter_index.max(1),
-                                                                        sanitize_export_stem(&ch_clone.chapter_title),
-                                                                        ch_clone.start_page,
-                                                                        ch_clone.end_page
-                                                                    );
-                                                                    let _ = download_bytes(&bytes, "application/pdf", &fname);
-                                                                }
-                                                                Err(e) => toast.error(format!("Could not extract chapter PDF: {e}")),
-                                                            }
-                                                        });
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::Download size=14 />
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="icon-btn-sm danger"
-                                                    aria-label=format!("Delete chapter {ch_idx}")
-                                                    title="Delete this chapter row"
-                                                    on:click=move |_| {
-                                                        mapping_result.update(|opt| {
-                                                            if let Some(ref mut m) = opt {
-                                                                if idx < m.chapters.len() {
-                                                                    m.chapters.remove(idx);
-                                                                    m.total_discovered_chapters = m.chapters.len();
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::Trash2 size=14 />
-                                                </button>
-                                            </div>
-
-                                            <div class="chapter-row-bottom">
-                                                <label>
-                                                    <span>"Start"</span>
-                                                    <input
-                                                        type="number"
-                                                        min="1"
-                                                        max=total_pages.get().to_string()
-                                                        prop:value=start_str
-                                                        aria-label=format!("Start page of chapter {ch_idx}")
-                                                        placeholder="—"
-                                                        class="page-field"
-                                                        on:input=move |ev| {
-                                                            let v = event_target_value(&ev).trim().parse::<u32>().unwrap_or(0);
-                                                            update_chapter(idx, None, Some(v), None);
-                                                        }
-                                                    />
-                                                </label>
-                                                <Icon kind=IconKind::ArrowRight size=12 />
-                                                <label>
-                                                    <span>"End"</span>
-                                                    <input
-                                                        type="number"
-                                                        min="1"
-                                                        max=total_pages.get().to_string()
-                                                        prop:value=end_str
-                                                        aria-label=format!("End page of chapter {ch_idx}")
-                                                        placeholder="—"
-                                                        class="page-field"
-                                                        on:input=move |ev| {
-                                                            let v = event_target_value(&ev).trim().parse::<u32>().unwrap_or(0);
-                                                            update_chapter(idx, None, None, Some(v));
-                                                        }
-                                                    />
-                                                </label>
-                                                <span class="page-count-pill">{count_label}</span>
-                                            </div>
-                                        </div>
-                                    }
-                                }).collect_view().into_any()
-                            }
+                            (mapping_result.get().map(|m| m.chapters.is_empty()).unwrap_or(true)).then(|| view! {
+                                <div class="sidebar-empty">
+                                    <div class="icon"><Icon kind=IconKind::Plus size=18 /></div>
+                                    <h4>"No chapter ranges"</h4>
+                                    <p>"Auto-detection runs in the background; add chapters manually anytime."</p>
+                                    <button type="button" class="btn primary btn-sm" on:click=handle_add_chapter>
+                                        <Icon kind=IconKind::Plus size=13 />
+                                        "Add chapter"
+                                    </button>
+                                </div>
+                            })
                         }}
+                        <For
+                            each=move || {
+                                mapping_result
+                                    .get()
+                                    .map(|m| {
+                                        m.chapters
+                                            .into_iter()
+                                            .enumerate()
+                                            .collect::<Vec<(usize, BookChapter)>>()
+                                    })
+                                    .unwrap_or_default()
+                            }
+                            key=|(idx, ch)| (*idx, ch.chapter_index)
+                            children=move |(idx, ch)| {
+                                let slot = (idx % 8) + 1;
+                                let ch_idx = ch.chapter_index;
+
+                                view! {
+                                    <div class=move || if highlighted_chapter_idx.get() == Some(ch_idx) { "chapter-row filtered" } else { "chapter-row" }>
+                                        <div class="chapter-row-top">
+                                            <span
+                                                class="chapter-badge"
+                                                style=format!("background: var(--ch-{slot}-bg); color: var(--ch-{slot}-ink);")
+                                            >
+                                                {format!("#{ch_idx}")}
+                                            </span>
+                                            <input
+                                                type="text"
+                                                class="chapter-title-input"
+                                                aria-label=format!("Title of chapter {ch_idx}")
+                                                placeholder="Chapter title…"
+                                                prop:value=move || {
+                                                    mapping_result
+                                                        .get()
+                                                        .and_then(|m| m.chapters.get(idx))
+                                                        .map(|c| c.chapter_title.clone())
+                                                        .unwrap_or_default()
+                                                }
+                                                on:input=move |ev| update_chapter(idx, Some(event_target_value(&ev)), None, None)
+                                            />
+                                            <button
+                                                type="button"
+                                                class="icon-btn-sm warning"
+                                                disabled=move || detecting_row_idx.get() == Some(idx) || is_auto_detecting_all.get()
+                                                aria-label=format!("Auto-detect title for chapter {ch_idx}")
+                                                title="Auto-detect the title from opening page"
+                                                on:click=move |_| {
+                                                    let Some(handle) = pdf_handle.get_untracked() else { return; };
+                                                    let s = mapping_result
+                                                        .get_untracked()
+                                                        .and_then(|m| m.chapters.get(idx).map(|c| c.start_page))
+                                                        .unwrap_or(0);
+                                                    if s == 0 {
+                                                        toast.error("Enter a start page first so the title can be detected.");
+                                                        return;
+                                                    }
+                                                    detecting_row_idx.set(Some(idx));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match detect_chapter_title_on_pdf_page(handle, s).await {
+                                                            Some(t) => update_chapter(idx, Some(t), None, None),
+                                                            None => toast.error("No title could be detected on that page."),
+                                                        }
+                                                        detecting_row_idx.set(None);
+                                                    });
+                                                }
+                                            >
+                                                <Icon
+                                                    kind=IconKind::Sparkles
+                                                    size=14
+                                                    class=move || if detecting_row_idx.get() == Some(idx) { "spinner" } else { "" }
+                                                />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if highlighted_chapter_idx.get() == Some(ch_idx) { "icon-btn-sm active" } else { "icon-btn-sm" }
+                                                aria-label=format!("Highlight chapter {ch_idx} in the page grid")
+                                                title="Highlight this chapter in the page grid"
+                                                on:click=move |_| {
+                                                    highlighted_chapter_idx.update(|curr| {
+                                                        *curr = if *curr == Some(ch_idx) { None } else { Some(ch_idx) };
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Eye size=14 />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="icon-btn-sm accent"
+                                                aria-label=format!("Download chapter {ch_idx} as PDF")
+                                                title="Download this chapter as a PDF"
+                                                on:click=move |_| {
+                                                    let Some(handle) = pdf_handle.get_untracked() else { return; };
+                                                    let Some(chv) = mapping_result
+                                                        .get_untracked()
+                                                        .and_then(|m| m.chapters.get(idx).cloned())
+                                                    else {
+                                                        return;
+                                                    };
+                                                    if chv.start_page == 0 || chv.end_page < chv.start_page {
+                                                        toast.error("Enter valid start and end pages before downloading this chapter.");
+                                                        return;
+                                                    }
+                                                    let tot = total_pages.get_untracked();
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match export_chapter_pdf_bytes(handle, &chv, tot).await {
+                                                            Ok(bytes) => {
+                                                                let fname = format!(
+                                                                    "{:02}_{}_pages_{}-{}.pdf",
+                                                                    chv.chapter_index.max(1),
+                                                                    sanitize_export_stem(&chv.chapter_title),
+                                                                    chv.start_page,
+                                                                    chv.end_page
+                                                                );
+                                                                let _ = download_bytes(&bytes, "application/pdf", &fname);
+                                                            }
+                                                            Err(e) => toast.error(format!("Could not extract chapter PDF: {e}")),
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Download size=14 />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="icon-btn-sm danger"
+                                                aria-label=format!("Delete chapter {ch_idx}")
+                                                title="Delete this chapter row"
+                                                on:click=move |_| {
+                                                    user_edited.set(true);
+                                                    mapping_result.update(|opt| {
+                                                        if let Some(ref mut m) = opt {
+                                                            if idx < m.chapters.len() {
+                                                                m.chapters.remove(idx);
+                                                                m.total_discovered_chapters = m.chapters.len();
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Trash2 size=14 />
+                                            </button>
+                                        </div>
+
+                                        <div class="chapter-row-bottom">
+                                            <label>
+                                                <span>"Start"</span>
+                                                <input
+                                                    type="number"
+                                                    min="1"
+                                                    max=move || total_pages.get().to_string()
+                                                    prop:value=move || {
+                                                        mapping_result
+                                                            .get()
+                                                            .and_then(|m| m.chapters.get(idx))
+                                                            .map(|c| if c.start_page > 0 { c.start_page.to_string() } else { String::new() })
+                                                            .unwrap_or_default()
+                                                    }
+                                                    aria-label=format!("Start page of chapter {ch_idx}")
+                                                    placeholder="—"
+                                                    class="page-field"
+                                                    on:input=move |ev| {
+                                                        let v = event_target_value(&ev).trim().parse::<u32>().unwrap_or(0);
+                                                        update_chapter(idx, None, Some(v), None);
+                                                    }
+                                                />
+                                            </label>
+                                            <Icon kind=IconKind::ArrowRight size=12 />
+                                            <label>
+                                                <span>"End"</span>
+                                                <input
+                                                    type="number"
+                                                    min="1"
+                                                    max=move || total_pages.get().to_string()
+                                                    prop:value=move || {
+                                                        mapping_result
+                                                            .get()
+                                                            .and_then(|m| m.chapters.get(idx))
+                                                            .map(|c| if c.end_page > 0 { c.end_page.to_string() } else { String::new() })
+                                                            .unwrap_or_default()
+                                                    }
+                                                    aria-label=format!("End page of chapter {ch_idx}")
+                                                    placeholder="—"
+                                                    class="page-field"
+                                                    on:input=move |ev| {
+                                                        let v = event_target_value(&ev).trim().parse::<u32>().unwrap_or(0);
+                                                        update_chapter(idx, None, None, Some(v));
+                                                    }
+                                                />
+                                            </label>
+                                            <span class="page-count-pill">
+                                                {move || {
+                                                mapping_result
+                                                    .get()
+                                                    .and_then(|m| m.chapters.get(idx).cloned())
+                                                    .map(|c| {
+                                                        if c.start_page > 0 && c.end_page >= c.start_page {
+                                                            format!("{} pages", c.end_page - c.start_page + 1)
+                                                        } else {
+                                                            "— pages".to_string()
+                                                        }
+                                                    })
+                                                    .unwrap_or_else(|| "— pages".to_string())
+                                            }}
+                                            </span>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                        />
                     </div>
                 </div>
 
@@ -1081,7 +1376,7 @@ pub fn BookChapterMapperView(
             {/* High-Resolution Page Inspector Modal */}
             {move || inspected_page.get().map(|pnum| {
                 let tot = total_pages.get();
-                let ch_info = page_map.get().get(&pnum).cloned();
+                let ch_info = page_info(pnum);
                 let open_ch_idx = mapping_result.get().and_then(|m| {
                     m.chapters
                         .iter()
@@ -1154,6 +1449,7 @@ pub fn BookChapterMapperView(
                                 type="button"
                                 class="btn primary"
                                 on:click=move |_| {
+                                    user_edited.set(true);
                                     mapping_result.update(|opt| {
                                         let Some(ref mut m) = opt else { return; };
                                         let next_i = m.chapters.iter().map(|c| c.chapter_index).max().unwrap_or(0) + 1;

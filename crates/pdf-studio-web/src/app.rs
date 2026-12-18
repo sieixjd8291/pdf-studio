@@ -15,7 +15,8 @@ use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     auto_orient_image_bytes_smart, close_pdf_document, crop_question_from_page_bytes,
     detect_questions_hybrid, encode_data_url, extract_pdf_page_text, open_pdf_document,
-    preload_orient_model, render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf, yield_to_ui,
+    preload_orient_model, render_pdf_page_jpeg_bytes, run_book_mapping_outline_phase,
+    run_book_mapping_scan_phase, yield_to_ui,
 };
 use crate::storage::{
     detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms,
@@ -202,6 +203,7 @@ pub fn App() -> impl IntoView {
     let notice = RwSignal::new(Option::<String>::None);
     let pdf_handle = RwSignal::new(Option::<u32>::None);
     let book_mapping_result = RwSignal::new(Option::<BookMappingResult>::None);
+    let book_mapping_user_edited = RwSignal::new(false);
     let pages = RwSignal::new(Vec::<PageData>::new());
     let questions = RwSignal::new(Vec::<QuestionDetection>::new());
 
@@ -227,6 +229,7 @@ pub fn App() -> impl IntoView {
         notice.set(None);
         file_name.set(None);
         book_mapping_result.set(None);
+        book_mapping_user_edited.set(false);
         pages.set(Vec::new());
         questions.set(Vec::new());
         is_processing.set(false);
@@ -293,20 +296,18 @@ pub fn App() -> impl IntoView {
                     Ok(info) => {
                         pdf_handle.set(Some(info.handle));
                         total_pages.set(info.num_pages.max(1));
-                        let stem = fname.trim_end_matches(".pdf").trim_end_matches(".PDF");
-                        let mut mapping = run_book_mapping_on_pdf(stem, &info, |curr, tot, msg| {
-                            current_page.set(curr);
-                            total_pages.set(tot);
-                            current_step.set(msg);
-                            progress_pct.set(15.0 + ((curr as f64) / (tot.max(1) as f64)) * 80.0);
-                        })
-                        .await;
+                        let stem =
+                            fname.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
+                        // Phase 1 (instant): outline tier only — open the mapper
+                        // immediately, never a full-document placeholder chapter.
+                        let mut mapping = run_book_mapping_outline_phase(&stem, &info);
+                        let outline_found = mapping.chapters.len() >= 2;
                         mapping.execution_time_ms = Some(now_ms().saturating_sub(started));
-                        let ch_count = mapping.chapters.len() as u32;
-                        let pg_count = info.num_pages;
+                        book_mapping_user_edited.set(false);
                         book_mapping_result.set(Some(mapping));
                         progress_pct.set(100.0);
                         is_processing.set(false);
+                        let pg_count = info.num_pages;
                         record_and_sync_activity(
                             ActivityEntry {
                                 id: next_uid("act"),
@@ -314,12 +315,44 @@ pub fn App() -> impl IntoView {
                                 file_name: fname,
                                 timestamp: now_ms(),
                                 page_count: Some(pg_count),
-                                item_count: Some(ch_count),
+                                item_count: Some(
+                                    book_mapping_result
+                                        .get_untracked()
+                                        .map(|m| m.chapters.len() as u32)
+                                        .unwrap_or(0),
+                                ),
                                 duration_ms: Some(now_ms().saturating_sub(started)),
                                 status: ActivityStatus::Success,
                             },
                             current_uid,
                         );
+                        // Phase 2 (background): TOC/heading scan yields to the UI
+                        // continuously; result applies only if no outline was
+                        // found, the user hasn't edited the mapping, and the same
+                        // document is still open.
+                        let doc_handle = info.handle;
+                        if !outline_found {
+                            wasm_bindgen_futures::spawn_local(async move {
+                            if let Some(updated) =
+                                run_book_mapping_scan_phase(&stem, &info, |curr, tot, msg| {
+                                    current_page.set(curr);
+                                    total_pages.set(tot);
+                                    current_step.set(msg);
+                                })
+                                .await
+                            {
+                                if !book_mapping_user_edited.get_untracked()
+                                    && pdf_handle.get_untracked() == Some(doc_handle)
+                                {
+                                    book_mapping_result.update(|opt| {
+                                        if let Some(m) = opt {
+                                            *m = updated;
+                                        }
+                                    });
+                                }
+                            }
+                            });
+                        }
                     }
                     Err(e) => {
                         notice.set(Some(format!("Could not load PDF: {e}")));
@@ -575,6 +608,7 @@ pub fn App() -> impl IntoView {
                                 <BookChapterMapperView
                                     mapping_result=book_mapping_result
                                     pdf_handle=pdf_handle
+                                    user_edited=book_mapping_user_edited
                                     on_change_mode=request_mode_change
                                 />
                             </div>
