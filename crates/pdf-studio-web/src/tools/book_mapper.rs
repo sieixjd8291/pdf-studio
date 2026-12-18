@@ -1069,10 +1069,6 @@ pub fn BookChapterMapperView(
                                     "10 cols"
                                 </button>
                             </div>
-                            <div class="legend-hint">
-                                <span />
-                                <span>"Click a page to inspect"</span>
-                            </div>
                         </div>
                     </div>
 

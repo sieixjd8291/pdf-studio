@@ -1151,7 +1151,7 @@ pub fn WhiteboardView() -> impl IntoView {
             });
             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
-                1_000,
+                2_000,
             );
         }
     };
@@ -10995,18 +10995,15 @@ pub fn WhiteboardView() -> impl IntoView {
                     });
                     (!zen_mode).then(|| {
                         let p_drawer = persist_for_sidebar.clone();
-                        let page_title = format!("Pages — {active_name} (Ctrl+B)");
-                        let page_aria = format!("Pages: {active_name}");
                         view! {
                             <div class="wb-top-left">
                                 <button
                                     type="button"
-                                    class="wb-pill-btn wb-top-icon-btn"
+                                    class="wb-pill-btn"
                                     title="Back to Notebook Library"
                                     aria-label="Back to Notebook Library"
                                     on:click=move |_| {
                                         let _ = editing_text.try_set(None);
-                                        let _ = active_tool_tip.try_set(None);
                                         let _ = show_menu.try_set(false);
                                         let _ = show_more_tools.try_set(false);
                                         let _ = show_zoom_menu.try_set(false);
@@ -11017,18 +11014,20 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 >
                                     <Icon kind=IconKind::ArrowLeft size=15 />
+                                    <span class="wb-pill-label">"Library"</span>
                                 </button>
                                 <button
                                     type="button"
-                                    class=move || if sidebar_open.get() { "wb-pill-btn wb-top-icon-btn active" } else { "wb-pill-btn wb-top-icon-btn" }
-                                    title=page_title
-                                    aria-label=page_aria
+                                    class=move || if sidebar_open.get() { "wb-pill-btn active" } else { "wb-pill-btn" }
+                                    title="Switch pages in this notebook (Ctrl+B)"
+                                    aria-label="Pages"
                                     aria-expanded=move || sidebar_open.get().to_string()
                                     on:click=move |_| {
                                         let _ = sidebar_open.try_update(|v| *v = !*v);
                                     }
                                 >
                                     <Icon kind=IconKind::FileText size=14 />
+                                    <span class="wb-pill-label">{active_name}</span>
                                 </button>
                                 {move || show_pages_drawer.get().then(|| view! {
                                     <EditorPagesPopover
@@ -11212,6 +11211,9 @@ pub fn WhiteboardView() -> impl IntoView {
                                     >
                                         <Icon kind=IconKind::MoreVertical size=16 />
                                     </button>
+                                    {move || active_tool_tip.get().map(|tip| view! {
+                                        <div class="wb-tool-toast" role="status" aria-live="polite">{tip}</div>
+                                    })}
                                 </div>
                             </div>
                         }
@@ -14101,25 +14103,6 @@ pub fn WhiteboardView() -> impl IntoView {
                         </button>
                     </div>
                 })}
-
-                // Stage-level Tool Feedback Toast (outside .wb-dock overflow-x:auto so never clipped or scrolling the dock)
-                {move || {
-                    let editable = !notebook.with(|nb| nb.view_mode);
-                    if !editable {
-                        return None;
-                    }
-                    active_tool_tip.get().map(|tip| {
-                        let has_subbar = active_tool.get() == WhiteboardTool::Eraser;
-                        let cls = if has_subbar {
-                            "wb-tool-toast has-subbar"
-                        } else {
-                            "wb-tool-toast"
-                        };
-                        view! {
-                            <div class=cls role="status" aria-live="polite">{tip}</div>
-                        }
-                    })
-                }}
 
                 // Stage-level More Tools Popover (outside .wb-dock overflow-x:auto / backdrop-filter so never clipped on touch/tablet)
                 {move || show_more_tools.get().then(|| view! {

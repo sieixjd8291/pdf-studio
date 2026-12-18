@@ -1061,11 +1061,21 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 .ws-title-meta { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; min-width: 0; }
 .ws-subtitle { display: none; }
-.ws-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.ws-actions .btn.btn-sm { min-height: 28px; height: 28px; padding: 0 9px; font-size: 12px; gap: 5px; white-space: nowrap; }
+.ws-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ws-actions .btn.btn-sm {
+  box-sizing: border-box;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  line-height: 1;
+  gap: 5px;
+  white-space: nowrap;
+  margin: 0;
+}
 .ws-btn-group {
   display: inline-flex;
-  align-items: stretch;
+  align-items: center;
   border-radius: var(--r-sm);
 }
 .ws-btn-group > .btn {
@@ -1092,10 +1102,28 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   pointer-events: none;
 }
 
-.jump-form { display: flex; align-items: stretch; }
-.jump-form input { width: 58px; height: 28px; min-height: 28px; padding: 0 7px; font-size: 12px; border-radius: var(--r-sm) 0 0 var(--r-sm); border-right: 0; }
-.jump-form input:focus { border-right-color: var(--accent); }
-.jump-form .btn { border-radius: 0 var(--r-sm) var(--r-sm) 0; padding: 0 8px; }
+.ws-toolbar .jump-form { display: inline-flex; align-items: center; height: 28px; margin: 0; }
+.ws-toolbar .jump-form input[type="number"] {
+  box-sizing: border-box;
+  width: 64px;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
+  margin: 0;
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 26px;
+  border-radius: var(--r-sm) 0 0 var(--r-sm);
+  border-right: 0;
+}
+.ws-toolbar .jump-form input[type="number"]:focus { border-right-color: var(--accent); }
+.ws-toolbar .jump-form .btn.btn-sm {
+  box-sizing: border-box;
+  height: 28px;
+  min-height: 28px;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  padding: 0 10px;
+}
 
 .grid-toolbar {
   display: flex;
@@ -1103,7 +1131,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 4px 12px;
+  padding: 5px 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
@@ -1112,9 +1140,18 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .grid-toolbar-label { display: flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
 .grid-toolbar-label svg { color: var(--accent); }
 .grid-toolbar-label small { font-weight: 400; color: var(--secondary); }
-.grid-toolbar-tools { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.legend-hint { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--secondary); white-space: nowrap; }
-.legend-hint > span:first-child { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+.grid-toolbar-tools { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.grid-toolbar .segmented { padding: 2px; gap: 2px; border-radius: var(--r-sm); }
+.grid-toolbar .segmented button {
+  box-sizing: border-box;
+  min-width: 56px;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  line-height: 1;
+  border-radius: calc(var(--r-sm) - 2px);
+}
 
 .page-thumb {
   position: relative;
@@ -6119,7 +6156,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   top: 60px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100vw - 24px);
   padding: 5px 11px;
   border-radius: 999px;
   background: var(--ink);
@@ -6127,11 +6163,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   pointer-events: none;
   box-shadow: var(--shadow-md);
-  z-index: 55;
+  z-index: 60;
 }
 
 /* Top-right controls */
@@ -6181,12 +6215,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 .wb-pill-btn.primary:hover {
   filter: brightness(1.06);
-}
-.wb-top-icon-btn {
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  justify-content: center;
 }
 
 .wb-menu-wrap {
@@ -7466,39 +7494,17 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   min-width: 0;
 }
 .wb-brush-num {
-  width: 44px;
+  width: 48px;
   height: 24px;
-  padding: 0 5px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
-  background: color-mix(in srgb, var(--muted) 72%, var(--surface));
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
   color: var(--ink);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.01em;
-  line-height: 1;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   text-align: center;
   flex-shrink: 0;
-  -moz-appearance: textfield;
-  appearance: textfield;
-  transition: border-color var(--t), background-color var(--t), box-shadow var(--t);
-}
-.wb-brush-num:hover {
-  border-color: var(--line-strong);
-  background: var(--surface);
-}
-.wb-brush-num:focus {
-  outline: none;
-  border-color: var(--accent);
-  background: var(--surface);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-.wb-brush-num::-webkit-inner-spin-button,
-.wb-brush-num::-webkit-outer-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
 }
 .wb-prop-label {
   display: flex;
@@ -8296,7 +8302,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     justify-content: safe center;
     padding: 4px 6px;
   }
-  .wb-dock-kbd {
+  .wb-dock-kbd,
+  .wb-pill-label {
     display: none;
   }
   .wb-pill-btn {
@@ -8346,6 +8353,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     justify-self: start;
     align-self: center;
     min-width: 0;
+    max-width: min(148px, 34vw);
     gap: 4px;
     z-index: 42;
     pointer-events: auto;
@@ -8365,6 +8373,15 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .wb-dock-kbd {
     display: none;
   }
+  .wb-pill-label {
+    display: inline-block;
+    max-width: clamp(56px, 20vw, 108px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 600;
+  }
   .wb-pill-btn,
   .wb-menu-icon-btn {
     height: 38px;
@@ -8374,10 +8391,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     justify-content: center;
     border-radius: 11px;
     flex-shrink: 0;
-  }
-  .wb-top-icon-btn {
-    width: 38px;
-    padding: 0;
   }
   /* Single centered auto-fit bottom tool dock (wraps tightly around tools, scrolls cleanly on phones) */
   .wb-dock {
@@ -8409,7 +8422,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .wb-bottom-left {
     top: 8px;
     bottom: auto;
-    left: 94px;
+    left: min(160px, calc(34vw + 14px));
     right: 54px;
     height: 42px;
     max-width: none;
@@ -8487,9 +8500,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     z-index: 36;
   }
   .wb-tool-toast {
-    top: auto;
-    bottom: calc(118px + env(safe-area-inset-bottom, 0px));
-    z-index: 55;
+    top: 116px;
+    z-index: 50;
   }
   .wb-pdf-float-bar {
     max-width: calc(100% - 20px);
@@ -8684,15 +8696,21 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
   }
   .wb-props .wb-brush-num {
-    width: 42px;
+    width: 36px;
     height: 26px;
-    border-radius: 7px;
+    border-radius: 8px;
     font-size: 11.5px;
-    font-weight: 500;
     font-variant-numeric: tabular-nums;
     text-align: center;
-    padding: 0 4px;
+    padding: 0 2px;
     flex-shrink: 0;
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+  .wb-props .wb-brush-num::-webkit-inner-spin-button,
+  .wb-props .wb-brush-num::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
   }
   /* Eraser mode bar: matching floating capsule with roomy touch targets */
   .wb-eraser-bar {
@@ -8793,29 +8811,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   }
   .wb-tool-toast {
     top: calc(110px + env(safe-area-inset-top, 0px));
-    bottom: auto;
-  }
-}
-
-/* Portrait Tablets (561px–1180px):
-   Place .wb-props directly below the top controls row while keeping the main
-   tool dock and Eraser mode bar at the bottom. */
-@media (orientation: portrait) and (min-width: 561px) and (max-width: 1180px) {
-  .wb-props {
-    top: calc(56px + env(safe-area-inset-top, 0px));
-    bottom: auto;
-  }
-  .wb-color-popover {
-    top: calc(108px + env(safe-area-inset-top, 0px));
-    bottom: auto;
-    max-height: min(52dvh, calc(100dvh - 188px));
-  }
-  .wb-tool-toast {
-    top: auto;
-    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
-  }
-  .wb-tool-toast.has-subbar {
-    bottom: calc(118px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -8844,6 +8839,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .wb-status-badge {
     display: none;
   }
+  .wb-pill-label {
+    display: none;
+  }
   .wb-topbar {
     inset: 8px 8px max(8px, env(safe-area-inset-bottom)) 8px;
     max-width: calc(100% - 16px);
@@ -8855,10 +8853,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     min-width: 36px;
     padding: 0 8px;
     border-radius: 10px;
-  }
-  .wb-top-icon-btn {
-    width: 36px;
-    padding: 0;
   }
   .wb-bottom-left {
     top: 8px;
@@ -8947,10 +8941,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     width: 64px;
   }
   .wb-props .wb-brush-num {
-    width: 38px;
+    width: 32px;
     height: 24px;
-    font-size: 11px;
-    padding: 0 3px;
   }
   .wb-sidebar {
     width: min(280px, calc(100% - 28px));
