@@ -18,8 +18,7 @@ use std::{
     collections::VecDeque,
     sync::Arc,
 };
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 #[derive(Clone, Copy)]
@@ -65,7 +64,7 @@ thread_local! {
 const THUMB_MAX_CONCURRENT: u32 = 2;
 
 fn bump_thumb_generation() {
-    THUMB_GEN.set(THUMB_GEN.get() + 1);
+    THUMB_GEN.with(|c| c.set(c.get() + 1));
     THUMB_QUEUE.with(|q| q.borrow_mut().clear());
 }
 
@@ -76,7 +75,7 @@ fn enqueue_thumb_render(
     canvas: web_sys::HtmlCanvasElement,
     done: Box<dyn FnOnce(bool)>,
 ) {
-    let gen = THUMB_GEN.get();
+    let gen = THUMB_GEN.with(|c| c.get());
     THUMB_QUEUE.with(|q| {
         q.borrow_mut().push_back(ThumbJob {
             page,
@@ -92,23 +91,23 @@ fn enqueue_thumb_render(
 
 fn pump_thumb_queue() {
     loop {
-        if THUMB_ACTIVE.get() >= THUMB_MAX_CONCURRENT {
+        if THUMB_ACTIVE.with(|c| c.get()) >= THUMB_MAX_CONCURRENT {
             return;
         }
         let job = THUMB_QUEUE.with(|q| q.borrow_mut().pop_front());
         let Some(job) = job else {
             return;
         };
-        if job.gen != THUMB_GEN.get() {
+        if job.gen != THUMB_GEN.with(|c| c.get()) {
             continue; // stale: superseded by a newer scale/handle
         }
-        THUMB_ACTIVE.set(THUMB_ACTIVE.get() + 1);
+        THUMB_ACTIVE.with(|c| c.set(c.get() + 1));
         wasm_bindgen_futures::spawn_local(async move {
             let ok = render_pdf_page_to_canvas(job.handle, job.page, job.scale, &job.canvas)
                 .await
                 .is_ok();
             (job.done)(ok);
-            THUMB_ACTIVE.set(THUMB_ACTIVE.get().saturating_sub(1));
+            THUMB_ACTIVE.with(|c| c.set(c.get().saturating_sub(1)));
             pump_thumb_queue();
         });
     }
@@ -735,7 +734,7 @@ pub fn BookChapterMapperView(
                                     let rh = row_height.get_untracked().max(1.0);
                                     let row = ((p - 1) / cols) as f64;
                                     if let Some(el) = grid_scroll_ref.get_untracked() {
-                                        el.set_scroll_top(row * rh);
+                                        el.set_scroll_top((row * rh) as i32);
                                     }
                                     scroll_top.set(row * rh);
                                 }
@@ -951,7 +950,7 @@ pub fn BookChapterMapperView(
                                         )
                                     >
                                         <For
-                                            each=move || (start_page..=end_page).collect::<Vec<u32>>()
+                                            each=move || { (start_page..=end_page).collect::<Vec<u32>>() }
                                             key=|p| *p
                                             children=move |page_num: u32| {
                                                 view! {
@@ -1212,7 +1211,7 @@ pub fn BookChapterMapperView(
                                                 <Icon
                                                     kind=IconKind::Sparkles
                                                     size=14
-                                                    class=move || if detecting_row_idx.get() == Some(idx) { "spinner" } else { "" }
+                                                    class=if detecting_row_idx.get() == Some(idx) { "spinner" } else { "" }
                                                 />
                                             </button>
                                             <button

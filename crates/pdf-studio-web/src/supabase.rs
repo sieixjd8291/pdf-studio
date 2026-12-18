@@ -1280,7 +1280,12 @@ pub fn get_last_notebook_etag(uid: &str) -> Option<String> {
     // Session-scoped persistence: survives a tab reload without forcing a full
     // re-download, but never leaks across browser sessions.
     if let Some(win) = web_sys::window() {
-        if let Ok(Some(stored)) = win.session_storage().and_then(|s| s.get_item(&format!("pdf-studio-wb-etag:{uid}"))) {
+        if let Some(stored) = win
+            .session_storage()
+            .ok()
+            .flatten()
+            .and_then(|s| s.get_item(&format!("pdf-studio-wb-etag:{uid}")).ok().flatten())
+        {
             if !stored.is_empty() {
                 return Some(stored);
             }
