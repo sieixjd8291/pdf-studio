@@ -983,7 +983,9 @@ pub fn render_page_to_canvas(
                     is_editing,
                 );
             }
-            ctx.restore();
+            if needs_clip {
+                ctx.restore();
+            }
         }
     } else {
         for el in &visible {
@@ -1053,9 +1055,7 @@ pub fn render_page_to_canvas(
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, full_x, full_y, full_w, full_h,
                         );
-            if needs_clip {
-                ctx.restore();
-            }
+                        ctx.restore();
                         // Re-draw crisp cropped area on top of the ghosted full frame
                         let nw = img.natural_width() as f64;
                         let nh = img.natural_height() as f64;
