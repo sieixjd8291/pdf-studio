@@ -7568,7 +7568,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     let due = !ev_ts.is_finite()
                                         || a.last_live_draw_ms == 0.0
-                                        || (ev_ts - a.last_live_draw_ms) >= 3.5;
+                                        || (ev_ts - a.last_live_draw_ms) >= 1.5;
                                     if due && ev_ts.is_finite() {
                                         a.last_live_draw_ms = ev_ts;
                                     }
@@ -9970,7 +9970,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 <canvas
                     node_ref=overlay_canvas_ref
                     class="wb-canvas wb-overlay-canvas"
-                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
+                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; will-change: transform; transform: translateZ(0);"
                 />
                 <div
                     node_ref=cursor_dom_ref

@@ -1474,16 +1474,29 @@ pub fn render_single_element_overlay(
     }
 }
 
-/// Acquires a standard alpha 2D context for overlay canvases without `desynchronized: true`
-/// (which causes compositor readback stalls and mid-stroke stuttering on stacked canvases).
+/// Acquires a cached standard alpha 2D context for overlay canvases without `desynchronized: true`
+/// (avoiding repeated `get_context("2d")` + `dyn_into` JS interop on every stylus move).
 fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
-    let raw = canvas.get_context("2d").ok().flatten()?;
-    raw.dyn_into::<CanvasRenderingContext2d>().ok()
+    OVERLAY_CTX_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some((ref cached_canvas, ref cached_ctx)) = *guard {
+            if cached_canvas.is_same_node(Some(canvas.as_ref())) {
+                return Some(cached_ctx.clone());
+            }
+        }
+        let raw = canvas.get_context("2d").ok().flatten()?;
+        let ctx = raw.dyn_into::<CanvasRenderingContext2d>().ok()?;
+        *guard = Some((canvas.clone(), ctx.clone()));
+        Some(ctx)
+    })
 }
 
 thread_local! {
     static CURSOR_DAMAGE: RefCell<Option<(f64, f64, f64)>> = const { RefCell::new(None) };
     static OVERLAY_DIRTY_RECT: RefCell<Option<(f64, f64, f64, f64)>> = const { RefCell::new(None) };
+    static OVERLAY_CTX_CACHE: RefCell<Option<(HtmlCanvasElement, CanvasRenderingContext2d)>> = const { RefCell::new(None) };
+    static LIVE_PTS_SCRATCH: RefCell<Vec<[f64; 2]>> = const { RefCell::new(Vec::new()) };
+    static LIVE_PRESSURES_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 fn reset_overlay_progress(_canvas: &HtmlCanvasElement) {
@@ -4009,39 +4022,55 @@ fn draw_live_freehand(
         return;
     }
 
-    let combined_pts;
-    let combined_pressures;
-    let (draw_pts, draw_pressures): (&[[f64; 2]], &[f64]) = if !predicted_points.is_empty() {
-        combined_pts = {
-            let mut v = Vec::with_capacity(n + predicted_points.len());
-            v.extend_from_slice(points);
-            v.extend_from_slice(predicted_points);
-            v
-        };
+    if !predicted_points.is_empty() {
         let tail_p = pressures.last().copied().unwrap_or(0.5);
-        combined_pressures = {
-            let mut v = Vec::with_capacity(pressures.len() + predicted_points.len());
-            v.extend_from_slice(pressures);
-            for _ in 0..predicted_points.len() {
-                v.push(tail_p);
-            }
-            v
-        };
-        (&combined_pts, &combined_pressures)
-    } else {
-        (points, pressures)
-    };
+        let rendered_with_pred = LIVE_PTS_SCRATCH.with(|pts_cell| {
+            LIVE_PRESSURES_SCRATCH.with(|pr_cell| {
+                let mut draw_pts = pts_cell.borrow_mut();
+                let mut draw_pressures = pr_cell.borrow_mut();
+                draw_pts.clear();
+                draw_pts.extend_from_slice(points);
+                draw_pts.extend_from_slice(predicted_points);
+                draw_pressures.clear();
+                draw_pressures.extend_from_slice(pressures);
+                for _ in 0..predicted_points.len() {
+                    draw_pressures.push(tail_p);
+                }
+                if matches!(el.style.stroke_style, StrokeStyle::Solid) {
+                    let enable_thinning = el.style.simulate_pressure;
+                    let outline = get_perfect_freehand_outline(
+                        &draw_pts,
+                        &draw_pressures,
+                        base_w,
+                        enable_thinning,
+                        false,
+                    );
+                    if outline.len() >= 3 {
+                        draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
+                        return true;
+                    }
+                }
+                let smooth = smooth_freehand_points(&draw_pts, &draw_pressures);
+                let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
+                draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
+                true
+            })
+        });
+        if rendered_with_pred {
+            return;
+        }
+    }
 
     if matches!(el.style.stroke_style, StrokeStyle::Solid) {
         let enable_thinning = el.style.simulate_pressure;
-        let outline = get_perfect_freehand_outline(draw_pts, draw_pressures, base_w, enable_thinning, false);
+        let outline = get_perfect_freehand_outline(points, pressures, base_w, enable_thinning, false);
         if outline.len() >= 3 {
             draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
             return;
         }
     }
 
-    let smooth = smooth_freehand_points(draw_pts, draw_pressures);
+    let smooth = smooth_freehand_points(points, pressures);
     let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
     draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
 }
