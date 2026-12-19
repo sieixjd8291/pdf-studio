@@ -189,9 +189,47 @@ struct ActiveFreehandStroke {
     smooth_pressure: f64,
     glide_x: f64,
     glide_y: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    predicted_pts: Vec<[f64; 2]>,
+    last_live_draw_ms: f64,
     hold_converted: bool,
     hold_anchor_sx: f64,
     hold_anchor_sy: f64,
+}
+
+/// Safely reads up to 2 browser-predicted stylus positions via Pointer Events Level 3
+/// `ev.getPredictedEvents()` without requiring extra `web-sys` feature flags.
+fn extract_predicted_pointer_samples(
+    ev: &web_sys::PointerEvent,
+    rect_left: f64,
+    rect_top: f64,
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let Ok(fn_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getPredictedEvents"))
+    else {
+        return out;
+    };
+    let Ok(func) = fn_val.dyn_into::<js_sys::Function>() else {
+        return out;
+    };
+    let Ok(res) = func.call0(ev.as_ref()) else {
+        return out;
+    };
+    let arr = js_sys::Array::from(&res);
+    let len = arr.length().min(2);
+    for i in 0..len {
+        let item = arr.get(i);
+        if let Ok(pe) = item.dyn_into::<web_sys::PointerEvent>() {
+            let (cx, cy) = pointer_client_xy(&pe);
+            if cx.is_finite() && cy.is_finite() {
+                out.push((cx - rect_left, cy - rect_top));
+            }
+        }
+    }
+    out
 }
 
 async fn measure_image_data_url(data_url: &str) -> Option<(u32, u32)> {
@@ -2819,18 +2857,32 @@ pub fn WhiteboardView() -> impl IntoView {
                         is_laser: false,
                         is_stylus: is_sty,
                     });
+                    let bounds_hint = if matches!(active_stroke.element.kind, ElementKind::Freehand { .. }) {
+                        Some((
+                            active_stroke.min_x,
+                            active_stroke.min_y,
+                            active_stroke.max_x,
+                            active_stroke.max_y,
+                        ))
+                    } else {
+                        None
+                    };
                     // Keep the in-progress preview separate from the committed scene.
                     render_active_stroke_to_overlay(
                         &overlay_canvas,
                         page,
                         &active_stroke.element,
+                        &active_stroke.predicted_pts,
+                        bounds_hint,
                         css_w,
                         css_h,
                         dpr,
                         None,
                         dark,
                     );
-                    update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
+                    if !active_stroke.is_pen || show_stylus_dot {
+                        update_dom_cursor(&cursor_dom_ref, &cursor_dot_ref, brush_cursor, dark);
+                    }
                 }
             });
         }
@@ -3438,10 +3490,25 @@ pub fn WhiteboardView() -> impl IntoView {
                         // render ONLY onto the dedicated transparent overlay canvas.
                         if let Some(active_stroke) = active_fh_inner.borrow().as_ref() {
                             if let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() {
+                                let bounds_hint = if matches!(
+                                    active_stroke.element.kind,
+                                    ElementKind::Freehand { .. }
+                                ) {
+                                    Some((
+                                        active_stroke.min_x,
+                                        active_stroke.min_y,
+                                        active_stroke.max_x,
+                                        active_stroke.max_y,
+                                    ))
+                                } else {
+                                    None
+                                };
                                 render_active_stroke_to_overlay(
                                     &overlay_canvas,
                                     page,
                                     &active_stroke.element,
+                                    &active_stroke.predicted_pts,
+                                    bounds_hint,
                                     css_w,
                                     css_h,
                                     dpr,
@@ -5913,6 +5980,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         smooth_pressure: init_p,
                         glide_x: 0.0,
                         glide_y: 0.0,
+                        min_x: 0.0,
+                        min_y: 0.0,
+                        max_x: 0.0,
+                        max_y: 0.0,
+                        predicted_pts: Vec::new(),
+                        last_live_draw_ms: start_ts,
                         hold_converted: false,
                         hold_anchor_sx: sx,
                         hold_anchor_sy: sy,
@@ -6612,6 +6685,12 @@ pub fn WhiteboardView() -> impl IntoView {
                     smooth_pressure: init_p,
                     glide_x: 0.0,
                     glide_y: 0.0,
+                    min_x: 0.0,
+                    min_y: 0.0,
+                    max_x: 0.0,
+                    max_y: 0.0,
+                    predicted_pts: Vec::new(),
+                    last_live_draw_ms: start_ts,
                     hold_converted: false,
                     hold_anchor_sx: sx,
                     hold_anchor_sy: sy,
@@ -6810,6 +6889,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     active.element.width = width;
                     active.element.height = height;
                     normalize_element_bounds(&mut active.element);
+                    active.predicted_pts.clear();
                     active.hold_converted = true;
                     // Snapshot the as-converted geometry so continued holding can drag
                     // (move) the shape or stretch Line/Arrow endpoints until release.
@@ -6819,6 +6899,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 draw();
             })
         };
+        let draw_active_now = draw_active_stroke_now.clone();
         let draw_active_raf = schedule_active_stroke_draw.clone();
         let draw_hover_raf = schedule_hover_cursor_draw.clone();
         let draw_eraser_now = draw_eraser_overlay_now.clone();
@@ -7419,7 +7500,31 @@ pub fn WhiteboardView() -> impl IntoView {
                                             };
                                             points.push([rx, ry]);
                                             pressures.push(p_val);
+                                            active.min_x = active.min_x.min(rx);
+                                            active.min_y = active.min_y.min(ry);
+                                            active.max_x = active.max_x.max(rx);
+                                            active.max_y = active.max_y.max(ry);
                                             changed = true;
+                                        }
+                                    }
+                                }
+                                active.predicted_pts.clear();
+                                if is_pen {
+                                    if let Some(last_pt) = points.last().copied() {
+                                        let max_pred_jump = 80.0 / cam.zoom.max(0.25);
+                                        for (pred_sx, pred_sy) in extract_predicted_pointer_samples(&ev, rect_left, rect_top) {
+                                            let (mut pw_x, mut pw_y) = screen_to_world(&cam, pred_sx, pred_sy);
+                                            if let Some(sidx) = nb_sheet_idx {
+                                                let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(sidx, pw_x, pw_y);
+                                                pw_x = cx;
+                                                pw_y = cy;
+                                            }
+                                            let prx = pw_x - origin_x;
+                                            let pry = pw_y - origin_y;
+                                            let jump = (prx - last_pt[0]).hypot(pry - last_pt[1]);
+                                            if jump > 0.5 && jump <= max_pred_jump {
+                                                active.predicted_pts.push([prx, pry]);
+                                            }
                                         }
                                     }
                                 }
@@ -7455,7 +7560,25 @@ pub fn WhiteboardView() -> impl IntoView {
                             renderer::note_ink_input(ev.time_stamp());
                         }
                         if changed || ptype != "touch" {
-                            draw_active_raf();
+                            let ev_ts = ev.time_stamp();
+                            let paint_sync = changed
+                                && active_fh_rc.borrow_mut().as_mut().is_some_and(|a| {
+                                    if !a.is_pen {
+                                        return false;
+                                    }
+                                    let due = !ev_ts.is_finite()
+                                        || a.last_live_draw_ms == 0.0
+                                        || (ev_ts - a.last_live_draw_ms) >= 1.5;
+                                    if due && ev_ts.is_finite() {
+                                        a.last_live_draw_ms = ev_ts;
+                                    }
+                                    due
+                                });
+                            if paint_sync {
+                                draw_active_now();
+                            } else {
+                                draw_active_raf();
+                            }
                         }
                     }
                 }
@@ -9847,7 +9970,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 <canvas
                     node_ref=overlay_canvas_ref
                     class="wb-canvas wb-overlay-canvas"
-                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none;"
+                    style="pointer-events: none; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; will-change: transform; transform: translateZ(0);"
                 />
                 <div
                     node_ref=cursor_dom_ref
@@ -13056,12 +13179,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                             <span>{move || format!("{:.1}px", inspector_vals.get().stroke_width)}</span>
                                         </div>
                                         <div class="wb-seg wb-seg-3">
-                                            {[(1.5, "Thin", IconKind::StrokeThin), (2.5, "Bold", IconKind::StrokeBold), (4.5, "Extra bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
+                                            {[(1.5, "Thin", IconKind::StrokeThin), (2.0, "Medium", IconKind::StrokeBold), (3.0, "Bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
                                                 let u = u_sw.clone();
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if (inspector_vals.get().stroke_width - w).abs() < 0.3 { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                        class=move || if (inspector_vals.get().stroke_width - w).abs() < 0.2 { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         title=lbl
                                                         aria-label=lbl
                                                         on:click=move |_| {
