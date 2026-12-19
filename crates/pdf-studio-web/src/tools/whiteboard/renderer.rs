@@ -102,12 +102,42 @@ fn ctx_stroke_path2d(ctx: &CanvasRenderingContext2d, path: &JsValue) -> bool {
 
 struct FreehandCacheEntry {
     id: String,
-    updated_at: u64,
     point_len: usize,
     base_w_x100: u32,
     simulate_pressure: bool,
+    geometry_sig: u64,
     outline: CachedFreehandOutline,
     origin_offset: (f64, f64),
+}
+
+fn freehand_geometry_sig(points: &[[f64; 2]], pressures: &[f64]) -> u64 {
+    let n = points.len();
+    let mut h: u64 = 0x517cc1b727220a95 ^ (n as u64);
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    if let Some(p) = points.first() {
+        mix(&mut h, p[0].to_bits().rotate_left(7) ^ p[1].to_bits().rotate_right(11));
+    }
+    if n > 2 {
+        let mid = n / 2;
+        let p = points[mid];
+        mix(&mut h, p[0].to_bits().rotate_left(17) ^ p[1].to_bits().rotate_right(3));
+        if let Some(&pr) = pressures.get(mid) {
+            mix(&mut h, pr.to_bits().rotate_left(9));
+        }
+    }
+    if let Some(p) = points.last() {
+        mix(&mut h, p[0].to_bits().rotate_left(13) ^ p[1].to_bits().rotate_right(5));
+    }
+    if let Some(&pr) = pressures.first() {
+        mix(&mut h, pr.to_bits().rotate_left(3));
+    }
+    if let Some(&pr) = pressures.last() {
+        mix(&mut h, pr.to_bits());
+    }
+    h
 }
 
 /// Pre-seeds `FREEHAND_OUTLINE_CACHE` with the finalized (`is_complete = true`) outline
@@ -126,21 +156,21 @@ pub fn preseed_freehand_outline_cache(el: &WhiteboardElement) {
     let enable_thinning = el.style.simulate_pressure;
     let base_w_x100 = (base_w * 100.0).round() as u32;
     let cache_flag = is_solid && enable_thinning;
+    let geometry_sig = freehand_geometry_sig(points, pressures);
     let key = freehand_cache_hash(
         &el.id,
-        el.updated_at,
-        points,
-        pressures,
+        geometry_sig,
+        n,
         base_w_x100,
         cache_flag,
     );
     let already_cached = FREEHAND_OUTLINE_CACHE.with(|cache| {
         cache.borrow().get(&key).is_some_and(|entry| {
             entry.id == el.id
-                && entry.updated_at == el.updated_at
                 && entry.point_len == n
                 && entry.base_w_x100 == base_w_x100
                 && entry.simulate_pressure == cache_flag
+                && entry.geometry_sig == geometry_sig
         })
     });
     if already_cached {
@@ -182,10 +212,10 @@ pub fn preseed_freehand_outline_cache(el: &WhiteboardElement) {
             key,
             FreehandCacheEntry {
                 id: el.id.clone(),
-                updated_at: el.updated_at,
                 point_len: n,
                 base_w_x100,
                 simulate_pressure: cache_flag,
+                geometry_sig,
                 origin_offset: offset,
                 outline,
             },
@@ -193,33 +223,19 @@ pub fn preseed_freehand_outline_cache(el: &WhiteboardElement) {
     });
 }
 
-const MAX_FREEHAND_CACHE: usize = 2048;
+const MAX_FREEHAND_CACHE: usize = 8192;
 const MAX_CACHED_IMAGES: usize = 64;
 
 fn freehand_cache_hash(
     id: &str,
-    updated_at: u64,
-    points: &[[f64; 2]],
-    pressures: &[f64],
+    geometry_sig: u64,
+    point_len: usize,
     base_w_x100: u32,
     simulate_pressure: bool,
 ) -> u64 {
-    let point_len = points.len();
-    let mut h: u64 = 0xcbf29ce484222325 ^ updated_at ^ ((point_len as u64) << 16);
+    let mut h: u64 = 0xcbf29ce484222325 ^ geometry_sig ^ ((point_len as u64) << 16);
     for &b in id.as_bytes() {
         h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    if let Some(first) = points.first() {
-        h ^= first[0].to_bits().rotate_left(7) ^ first[1].to_bits().rotate_right(11);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    if let Some(last) = points.last() {
-        h ^= last[0].to_bits().rotate_left(13) ^ last[1].to_bits().rotate_right(5);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    if let Some(&lp) = pressures.last() {
-        h ^= lp.to_bits();
         h = h.wrapping_mul(0x100000001b3);
     }
     h ^= (base_w_x100 as u64) ^ if simulate_pressure { 0x9e37_79b9 } else { 0 };
@@ -648,6 +664,9 @@ pub struct RenderOverlay<'a> {
     pub editing_text_id: Option<&'a str>,
     pub cropping_image_id: Option<&'a str>,
     pub binding_highlight_id: Option<&'a str>,
+    /// Elements temporarily moved on the live drag layer so the cached static
+    /// background bitmap can be GPU-blitted in O(1) without redrawing other strokes.
+    pub excluded_ids: Option<&'a HashSet<String>>,
     pub is_dark: bool,
     pub on_image_loaded: Option<Rc<dyn Fn()>>,
     pub on_need_image_asset: Option<Rc<dyn Fn(String)>>,
@@ -753,6 +772,450 @@ pub fn interactive_canvas_dpr(css_w: f64, css_h: f64) -> f64 {
     raw.min(max_dpr).max(1.0)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct StaticSceneKey {
+    page_id: String,
+    target_w: u32,
+    target_h: u32,
+    snap_x_bits: u64,
+    snap_y_bits: u64,
+    zoom_bits: u64,
+    is_dark: bool,
+    notebook_mode: bool,
+    sheet_count: u32,
+    grid_enabled: bool,
+    grid_size_bits: u64,
+    bg_hash: u64,
+    editing_text_hash: u64,
+    excluded_hash: u64,
+    asset_gen: u64,
+    elements_sig: u64,
+}
+
+struct StaticSceneCache {
+    canvas: HtmlCanvasElement,
+    key: StaticSceneKey,
+    visible_sheet_ys: Vec<f64>,
+}
+
+thread_local! {
+    static STATIC_SCENE_CACHE: RefCell<Option<StaticSceneCache>> = const { RefCell::new(None) };
+    static SCENE_ASSET_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn bump_scene_asset_gen() {
+    SCENE_ASSET_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+fn fnv1a_str(h: &mut u64, s: &str) {
+    for &b in s.as_bytes() {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn hash_optional_str(opt: Option<&str>) -> u64 {
+    match opt {
+        Some(s) if !s.is_empty() => {
+            let mut h = 0xcbf29ce484222325u64;
+            fnv1a_str(&mut h, s);
+            h
+        }
+        _ => 0,
+    }
+}
+
+fn hash_id_set(set: Option<&HashSet<String>>) -> u64 {
+    let Some(ids) = set else {
+        return 0;
+    };
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut xor_sum = 0u64;
+    let mut add_sum = 0u64;
+    for id in ids {
+        let mut h = 0xcbf29ce484222325u64;
+        fnv1a_str(&mut h, id);
+        xor_sum ^= h;
+        add_sum = add_sum.wrapping_add(h.rotate_left(17));
+    }
+    xor_sum ^ add_sum ^ ((ids.len() as u64) << 40)
+}
+
+fn hash_static_element(h: &mut u64, el: &WhiteboardElement) {
+    fnv1a_str(h, &el.id);
+    for bits in [
+        el.x.to_bits(),
+        el.y.to_bits(),
+        el.width.to_bits(),
+        el.height.to_bits(),
+        el.angle.to_bits(),
+        el.z_index as u64,
+        el.updated_at,
+        el.seed as u64,
+        el.style.stroke_width.to_bits(),
+        el.style.opacity.to_bits(),
+        el.style.roundness.to_bits(),
+        el.style.roughness as u64,
+        u64::from(el.style.simulate_pressure),
+    ] {
+        *h ^= bits;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    fnv1a_str(h, &el.style.stroke_color);
+    fnv1a_str(h, &el.style.fill_color);
+    let style_tag = match el.style.stroke_style {
+        StrokeStyle::Solid => 1u64,
+        StrokeStyle::Dashed => 2,
+        StrokeStyle::Dotted => 3,
+    } | (match el.style.fill_style {
+        FillStyle::Solid => 1u64,
+        FillStyle::Hachure => 2,
+        FillStyle::CrossHatch => 3,
+    } << 4);
+    *h ^= style_tag;
+    *h = h.wrapping_mul(0x100000001b3);
+    let kind_sig = match &el.kind {
+        ElementKind::Rectangle => 1u64,
+        ElementKind::Diamond => 2,
+        ElementKind::Ellipse => 3,
+        ElementKind::Line { points } => (4u64 << 32) ^ points.len() as u64,
+        ElementKind::Arrow {
+            points,
+            routing,
+            start_head,
+            end_head,
+            ..
+        } => {
+            let rt = match routing {
+                ArrowRouting::Straight => 1u64,
+                ArrowRouting::Curved => 2,
+                ArrowRouting::Elbow => 3,
+            };
+            (5u64 << 32)
+                ^ points.len() as u64
+                ^ (rt << 20)
+                ^ ((*start_head as u64) << 24)
+                ^ ((*end_head as u64) << 28)
+        }
+        ElementKind::Freehand { points, .. } => (6u64 << 32) ^ points.len() as u64,
+        ElementKind::Text {
+            text,
+            font_size,
+            font_family,
+            align,
+            wrap_width,
+        } => {
+            fnv1a_str(h, text);
+            let ff = match font_family {
+                FontFamily::Hand => 1u64,
+                FontFamily::Sans => 2,
+                FontFamily::Mono => 3,
+            };
+            let al = match align {
+                TextAlign::Left => 1u64,
+                TextAlign::Center => 2,
+                TextAlign::Right => 3,
+            };
+            (7u64 << 32)
+                ^ font_size.to_bits()
+                ^ wrap_width.map_or(0, f64::to_bits).rotate_left(13)
+                ^ (ff << 16)
+                ^ (al << 20)
+        }
+        ElementKind::StickyNote {
+            text,
+            font_size,
+            font_family,
+            align,
+        } => {
+            fnv1a_str(h, text);
+            let ff = match font_family {
+                FontFamily::Hand => 1u64,
+                FontFamily::Sans => 2,
+                FontFamily::Mono => 3,
+            };
+            let al = match align {
+                TextAlign::Left => 1u64,
+                TextAlign::Center => 2,
+                TextAlign::Right => 3,
+            };
+            (8u64 << 32) ^ font_size.to_bits() ^ (ff << 16) ^ (al << 20)
+        }
+        ElementKind::Image {
+            data_url,
+            crop,
+            asset_id,
+            ..
+        } => {
+            let crop_sig = crop.as_ref().map_or(0u64, |c| {
+                c.x.to_bits()
+                    ^ c.y.to_bits().rotate_left(7)
+                    ^ c.width.to_bits().rotate_left(13)
+                    ^ c.height.to_bits().rotate_left(21)
+            });
+            (9u64 << 32)
+                ^ data_url.len() as u64
+                ^ hash_optional_str(asset_id.as_deref())
+                ^ crop_sig
+        }
+        ElementKind::PdfDocument {
+            filename,
+            current_page,
+            total_pages,
+            ..
+        } => {
+            fnv1a_str(h, filename);
+            (10u64 << 32) ^ ((*current_page as u64) << 12) ^ (*total_pages as u64)
+        }
+        ElementKind::Frame {
+            label,
+            clip_content,
+        } => {
+            fnv1a_str(h, label);
+            (11u64 << 32) ^ u64::from(*clip_content)
+        }
+        ElementKind::FileCard { filename, .. } => {
+            fnv1a_str(h, filename);
+            12u64 << 32
+        }
+        ElementKind::Custom(_) => 13u64 << 32,
+    };
+    *h ^= kind_sig;
+    *h = h.wrapping_mul(0x100000001b3);
+}
+
+fn compute_static_elements_sig(
+    elements: &[WhiteboardElement],
+    excluded: Option<&HashSet<String>>,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mut count = 0u64;
+    for el in elements {
+        if excluded.is_some_and(|ex| ex.contains(&el.id)) {
+            continue;
+        }
+        count += 1;
+        hash_static_element(&mut h, el);
+    }
+    h ^ (count << 48)
+}
+
+fn compute_static_elements_sig_with_extra(
+    elements: &[WhiteboardElement],
+    extra: &WhiteboardElement,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mut count = 0u64;
+    for el in elements {
+        count += 1;
+        hash_static_element(&mut h, el);
+    }
+    count += 1;
+    hash_static_element(&mut h, extra);
+    h ^ (count << 48)
+}
+
+fn ensure_static_scene_canvas(
+    existing: &mut Option<StaticSceneCache>,
+    target_w: u32,
+    target_h: u32,
+) -> Option<HtmlCanvasElement> {
+    let off = if let Some(cache) = existing.as_ref() {
+        cache.canvas.clone()
+    } else {
+        let doc = web_sys::window()?.document()?;
+        doc.create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok()?
+    };
+    if off.width() != target_w {
+        off.set_width(target_w);
+    }
+    if off.height() != target_h {
+        off.set_height(target_h);
+    }
+    Some(off)
+}
+
+fn draw_notebook_sheet_clip_and_elements(
+    ctx: &CanvasRenderingContext2d,
+    visible_sheet_ys: &[f64],
+    els: &[&WhiteboardElement],
+    is_dark: bool,
+    on_image_loaded: Option<&Rc<dyn Fn()>>,
+    on_need_image_asset: Option<&Rc<dyn Fn(String)>>,
+    on_need_pdf_page: Option<&Rc<dyn Fn(String, usize, Option<String>, Option<String>)>>,
+    editing_text_id: Option<&str>,
+) {
+    if visible_sheet_ys.is_empty() || els.is_empty() {
+        return;
+    }
+    let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+    let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+    let needs_clip = els.iter().any(|el| {
+        let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+            el.bounds()
+        } else {
+            rotated_aabb(el)
+        };
+        ex1 < 0.0
+            || ex2 > sheet_w
+            || !visible_sheet_ys
+                .iter()
+                .any(|&sy| ey1 >= sy && ey2 <= sy + sheet_h)
+    });
+    if needs_clip {
+        ctx.save();
+        ctx.begin_path();
+        for &sy in visible_sheet_ys {
+            ctx.rect(0.0, sy, sheet_w, sheet_h);
+        }
+        ctx.clip();
+    }
+    for el in els {
+        let is_editing = editing_text_id == Some(el.id.as_str());
+        draw_element(
+            ctx,
+            el,
+            is_dark,
+            on_image_loaded,
+            on_need_image_asset,
+            on_need_pdf_page,
+            is_editing,
+        );
+    }
+    if needs_clip {
+        ctx.restore();
+    }
+}
+
+pub fn stamp_element_on_static_cache(
+    page: &WhiteboardPage,
+    el: &WhiteboardElement,
+    target_w: u32,
+    target_h: u32,
+    dpr: f64,
+    is_dark: bool,
+) {
+    let snap_x = (page.camera.x * dpr).round() / dpr;
+    let snap_y = (page.camera.y * dpr).round() / dpr;
+    let zoom_bits = page.camera.zoom.to_bits();
+    let asset_gen = SCENE_ASSET_GEN.with(|g| g.get());
+    STATIC_SCENE_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(cache) = guard.as_mut() else {
+            return;
+        };
+        if cache.key.page_id != page.id
+            || cache.key.target_w != target_w
+            || cache.key.target_h != target_h
+            || cache.key.snap_x_bits != snap_x.to_bits()
+            || cache.key.snap_y_bits != snap_y.to_bits()
+            || cache.key.zoom_bits != zoom_bits
+            || cache.key.is_dark != is_dark
+            || cache.key.notebook_mode != page.is_notebook_mode()
+            || cache.key.sheet_count != page.sheet_count.max(1)
+            || cache.key.excluded_hash != 0
+            || cache.key.asset_gen != asset_gen
+        {
+            return;
+        }
+        render_single_element_overlay(&cache.canvas, page, el, dpr, None, is_dark);
+        cache.key.elements_sig = compute_static_elements_sig_with_extra(&page.elements, el);
+    });
+}
+
+pub fn render_camera_gesture_from_static_cache(
+    canvas: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    overlay: &RenderOverlay<'_>,
+) -> bool {
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    let asset_gen = SCENE_ASSET_GEN.with(|g| g.get());
+    let editing_hash = hash_optional_str(overlay.editing_text_id);
+    let bg_hash = hash_optional_str(page.background_color.as_deref());
+    let elements_sig = compute_static_elements_sig(&page.elements, None);
+
+    let blitted = STATIC_SCENE_CACHE.with(|cell| {
+        let guard = cell.borrow();
+        let cache = guard.as_ref()?;
+        if cache.key.page_id != page.id
+            || cache.key.target_w != target_w
+            || cache.key.target_h != target_h
+            || cache.key.is_dark != overlay.is_dark
+            || cache.key.notebook_mode != page.is_notebook_mode()
+            || cache.key.sheet_count != page.sheet_count.max(1)
+            || cache.key.grid_enabled != page.grid_enabled
+            || cache.key.grid_size_bits != page.grid_size.to_bits()
+            || cache.key.bg_hash != bg_hash
+            || cache.key.editing_text_hash != editing_hash
+            || cache.key.excluded_hash != 0
+            || cache.key.asset_gen != asset_gen
+            || cache.key.elements_sig != elements_sig
+        {
+            return None;
+        }
+        let orig_x = f64::from_bits(cache.key.snap_x_bits);
+        let orig_y = f64::from_bits(cache.key.snap_y_bits);
+        let orig_zoom = f64::from_bits(cache.key.zoom_bits);
+        let ratio = page.camera.zoom / orig_zoom.max(1e-4);
+        let dx = (page.camera.x - ratio * orig_x).abs();
+        let dy = (page.camera.y - ratio * orig_y).abs();
+        if !(0.55..=1.85).contains(&ratio) || dx > css_w * 0.48 || dy > css_h * 0.48 {
+            return None;
+        }
+        let ok = render_camera_gesture_preview_from_cache(
+            canvas,
+            &cache.canvas,
+            page,
+            orig_x,
+            orig_y,
+            orig_zoom,
+            css_w,
+            css_h,
+            dpr,
+            overlay.is_dark,
+        );
+        if ok {
+            Some(())
+        } else {
+            None
+        }
+    });
+    if blitted.is_none() {
+        return false;
+    }
+    if !overlay.selected_ids.is_empty() {
+        let hide_for_text_edit = overlay.editing_text_id.is_some_and(|edit_id| {
+            overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(edit_id)
+        });
+        if !hide_for_text_edit {
+            if let Ok(Some(raw_ctx)) = canvas.get_context("2d") {
+                if let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() {
+                    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+                    ctx.save();
+                    let snap_x = (page.camera.x * dpr).round() / dpr;
+                    let snap_y = (page.camera.y * dpr).round() / dpr;
+                    let _ = ctx.translate(snap_x, snap_y);
+                    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+                    let selected_els: Vec<&WhiteboardElement> = page
+                        .elements
+                        .iter()
+                        .filter(|e| overlay.selected_ids.contains(&e.id))
+                        .collect();
+                    draw_selection_chrome(&ctx, &selected_els, overlay.selected_ids, page.camera.zoom);
+                    ctx.restore();
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn render_page_to_canvas(
     canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
@@ -777,46 +1240,8 @@ pub fn render_page_to_canvas(
         return;
     };
 
-    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
-    ctx.set_image_smoothing_enabled(true);
-    let _ = js_sys::Reflect::set(
-        ctx.as_ref(),
-        &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("medium"),
-    );
-
-    // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
-    let bg = match (page.background_color.as_deref(), overlay.is_dark) {
-        (Some(c), false) if !c.is_empty() => c,
-        (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
-        (Some("#f5faff"), true) => "#0a1018",
-        (Some("#fffce8"), true) => "#14120a",
-        (Some("#fdf8f6"), true) => "#140d0d",
-        (Some(c), true) if !c.is_empty() => c,
-        (_, true) => "#000000",
-        (_, false) => "#ffffff",
-    };
-    if page.is_notebook_mode() {
-        let desk_bg = if overlay.is_dark { "#0d1016" } else { "#e8edf3" };
-        ctx.set_fill_style_str(desk_bg);
-        ctx.fill_rect(0.0, 0.0, css_w, css_h);
-    } else {
-        ctx.set_fill_style_str(bg);
-        ctx.fill_rect(0.0, 0.0, css_w, css_h);
-        // Optional infinite grid
-        if page.grid_enabled {
-            draw_grid(&ctx, page, css_w, css_h, overlay.is_dark);
-        }
-    }
-
-    // Apply device-pixel-snapped camera world transform to eliminate pan shimmer/jitter
-    ctx.save();
     let snap_x = (page.camera.x * dpr).round() / dpr;
     let snap_y = (page.camera.y * dpr).round() / dpr;
-    let _ = ctx.translate(snap_x, snap_y);
-    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
-
-    // Viewport bounds (computed early so both notebook sheets and elements are viewport-culled)
     let z = page.camera.zoom.max(0.05);
     let margin = 120.0 / z;
     let vis_x1 = -page.camera.x / z - margin;
@@ -824,154 +1249,270 @@ pub fn render_page_to_canvas(
     let vis_x2 = (css_w - page.camera.x) / z + margin;
     let vis_y2 = (css_h - page.camera.y) / z + margin;
 
-    let mut visible_sheet_ys: Vec<f64> = Vec::new();
-    if page.is_notebook_mode() {
-        let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
-        let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
-        let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
-        let count = page.sheet_count.max(1);
-        let border_col = if overlay.is_dark { "#2a3140" } else { "#cbd5e1" };
-        let shadow_outer = if overlay.is_dark {
-            "rgba(0,0,0,0.28)"
-        } else {
-            "rgba(15,23,42,0.06)"
-        };
-        let shadow_inner = if overlay.is_dark {
-            "rgba(0,0,0,0.36)"
-        } else {
-            "rgba(15,23,42,0.09)"
-        };
-        let grid_col = if overlay.is_dark {
-            "rgba(255,255,255,0.08)"
-        } else {
-            "rgba(15,23,42,0.08)"
-        };
-        let num_col = if overlay.is_dark {
-            "rgba(148,163,184,0.65)"
-        } else {
-            "rgba(100,116,139,0.75)"
-        };
-        let step = page.grid_size.max(8.0);
-        let stride = sheet_h + sheet_gap;
-        let start_idx = if vis_y1 <= sheet_h {
-            0
-        } else {
-            ((vis_y1 - sheet_h) / stride).floor().max(0.0) as u32
-        };
-        let end_idx = if vis_y2 < 0.0 {
-            0
-        } else {
-            ((vis_y2 / stride).floor().max(0.0) as u32)
-                .saturating_add(1)
-                .min(count)
-        };
-        for idx in start_idx.min(count)..end_idx {
-            let sy = idx as f64 * stride;
-            if sy + sheet_h < vis_y1 || sy > vis_y2 {
-                continue;
-            }
-            visible_sheet_ys.push(sy);
+    let excluded_non_empty = overlay.excluded_ids.filter(|s| !s.is_empty());
+    let static_key = StaticSceneKey {
+        page_id: page.id.clone(),
+        target_w,
+        target_h,
+        snap_x_bits: snap_x.to_bits(),
+        snap_y_bits: snap_y.to_bits(),
+        zoom_bits: page.camera.zoom.to_bits(),
+        is_dark: overlay.is_dark,
+        notebook_mode: page.is_notebook_mode(),
+        sheet_count: page.sheet_count.max(1),
+        grid_enabled: page.grid_enabled,
+        grid_size_bits: page.grid_size.to_bits(),
+        bg_hash: hash_optional_str(page.background_color.as_deref()),
+        editing_text_hash: hash_optional_str(overlay.editing_text_id),
+        excluded_hash: hash_id_set(excluded_non_empty),
+        asset_gen: SCENE_ASSET_GEN.with(|g| g.get()),
+        elements_sig: compute_static_elements_sig(&page.elements, excluded_non_empty),
+    };
 
-            // Fast flat layered paper elevation (skip at far zoom where invisible)
-            if z >= 0.35 {
-                ctx.set_fill_style_str(shadow_outer);
-                ctx.fill_rect(3.0, sy + 5.0, sheet_w, sheet_h);
-                ctx.set_fill_style_str(shadow_inner);
-                ctx.fill_rect(1.0, sy + 2.0, sheet_w, sheet_h);
-            }
-
-            ctx.set_fill_style_str(bg);
-            ctx.fill_rect(0.0, sy, sheet_w, sheet_h);
-
-            ctx.set_stroke_style_str(border_col);
-            ctx.set_line_width(1.0 / page.camera.zoom.max(0.25));
-            ctx.stroke_rect(0.0, sy, sheet_w, sheet_h);
-
-            if page.grid_enabled && step * z >= 6.0 {
-                ctx.save();
-                ctx.set_stroke_style_str(grid_col);
-                ctx.set_line_width(0.8 / page.camera.zoom.max(0.25));
-                ctx.begin_path();
-                let mut gx = step;
-                while gx < sheet_w {
-                    ctx.move_to(gx, sy);
-                    ctx.line_to(gx, sy + sheet_h);
-                    gx += step;
-                }
-                let mut gy = step;
-                while gy < sheet_h {
-                    ctx.move_to(0.0, sy + gy);
-                    ctx.line_to(sheet_w, sy + gy);
-                    gy += step;
-                }
-                ctx.stroke();
-                ctx.restore();
-            }
-
-            if 11.0 * z >= 4.5 {
-                ctx.save();
-                ctx.set_fill_style_str(num_col);
-                ctx.set_font("500 11px Inter, system-ui, sans-serif");
-                ctx.set_text_align("right");
-                ctx.set_text_baseline("bottom");
-                let _ = ctx.fill_text(&format!("Page {}", idx + 1), sheet_w - 18.0, sy + sheet_h - 12.0);
-                ctx.restore();
+    let visible_sheet_ys: Vec<f64> = STATIC_SCENE_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(cache) = guard.as_ref() {
+            if cache.key == static_key {
+                let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                let _ = ctx.draw_image_with_html_canvas_element(&cache.canvas, 0.0, 0.0);
+                return cache.visible_sheet_ys.clone();
             }
         }
-    }
 
-    let mut visible: Vec<&WhiteboardElement> = Vec::with_capacity(page.elements.len().min(256));
-    for el in &page.elements {
-        let is_editing = overlay.editing_text_id == Some(el.id.as_str());
-        if is_editing && matches!(el.kind, ElementKind::Text { .. }) {
-            continue;
-        }
-        let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
-            el.bounds()
-        } else {
-            rotated_aabb(el)
+        let Some(base_canvas) = ensure_static_scene_canvas(&mut guard, target_w, target_h) else {
+            return Vec::new();
         };
-        if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
-            continue;
-        }
-        let stroke_px = (el.style.stroke_width * z).max(0.0);
-        let min_vis_px = if z < 0.65 { 1.15 } else { 0.6 };
-        if ((ex2 - ex1) * z + stroke_px) < min_vis_px
-            && ((ey2 - ey1) * z + stroke_px) < min_vis_px
-            && !overlay.selected_ids.contains(&el.id)
-        {
-            continue;
-        }
-        visible.push(el);
-    }
-    visible.sort_by_key(|e| e.z_index);
+        let Ok(Some(raw_bctx)) = base_canvas.get_context("2d") else {
+            return Vec::new();
+        };
+        let Ok(bctx) = raw_bctx.dyn_into::<CanvasRenderingContext2d>() else {
+            return Vec::new();
+        };
 
-    CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
-    if page.is_notebook_mode() {
-        if !visible_sheet_ys.is_empty() {
+        let _ = bctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+        bctx.set_image_smoothing_enabled(true);
+        let _ = js_sys::Reflect::set(
+            bctx.as_ref(),
+            &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
+            &wasm_bindgen::JsValue::from_str("medium"),
+        );
+
+        let bg = match (page.background_color.as_deref(), overlay.is_dark) {
+            (Some(c), false) if !c.is_empty() => c,
+            (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+            (Some("#f5faff"), true) => "#0a1018",
+            (Some("#fffce8"), true) => "#14120a",
+            (Some("#fdf8f6"), true) => "#140d0d",
+            (Some(c), true) if !c.is_empty() => c,
+            (_, true) => "#000000",
+            (_, false) => "#ffffff",
+        };
+        if page.is_notebook_mode() {
+            let desk_bg = if overlay.is_dark { "#0d1016" } else { "#e8edf3" };
+            bctx.set_fill_style_str(desk_bg);
+            bctx.fill_rect(0.0, 0.0, css_w, css_h);
+        } else {
+            bctx.set_fill_style_str(bg);
+            bctx.fill_rect(0.0, 0.0, css_w, css_h);
+            if page.grid_enabled {
+                draw_grid(&bctx, page, css_w, css_h, overlay.is_dark);
+            }
+        }
+
+        bctx.save();
+        let _ = bctx.translate(snap_x, snap_y);
+        let _ = bctx.scale(page.camera.zoom, page.camera.zoom);
+
+        let mut sheet_ys: Vec<f64> = Vec::new();
+        if page.is_notebook_mode() {
             let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
             let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
-            let needs_clip = visible.iter().any(|el| {
-                let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
-                    el.bounds()
-                } else {
-                    rotated_aabb(el)
-                };
-                ex1 < 0.0
-                    || ex2 > sheet_w
-                    || !visible_sheet_ys
-                        .iter()
-                        .any(|&sy| ey1 >= sy && ey2 <= sy + sheet_h)
-            });
-            if needs_clip {
-                ctx.save();
-                ctx.begin_path();
-                for &sy in &visible_sheet_ys {
-                    ctx.rect(0.0, sy, sheet_w, sheet_h);
+            let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+            let count = page.sheet_count.max(1);
+            let border_col = if overlay.is_dark { "#2a3140" } else { "#cbd5e1" };
+            let shadow_outer = if overlay.is_dark {
+                "rgba(0,0,0,0.28)"
+            } else {
+                "rgba(15,23,42,0.06)"
+            };
+            let shadow_inner = if overlay.is_dark {
+                "rgba(0,0,0,0.36)"
+            } else {
+                "rgba(15,23,42,0.09)"
+            };
+            let grid_col = if overlay.is_dark {
+                "rgba(255,255,255,0.08)"
+            } else {
+                "rgba(15,23,42,0.08)"
+            };
+            let num_col = if overlay.is_dark {
+                "rgba(148,163,184,0.65)"
+            } else {
+                "rgba(100,116,139,0.75)"
+            };
+            let step = page.grid_size.max(8.0);
+            let stride = sheet_h + sheet_gap;
+            let start_idx = if vis_y1 <= sheet_h {
+                0
+            } else {
+                ((vis_y1 - sheet_h) / stride).floor().max(0.0) as u32
+            };
+            let end_idx = if vis_y2 < 0.0 {
+                0
+            } else {
+                ((vis_y2 / stride).floor().max(0.0) as u32)
+                    .saturating_add(1)
+                    .min(count)
+            };
+            for idx in start_idx.min(count)..end_idx {
+                let sy = idx as f64 * stride;
+                if sy + sheet_h < vis_y1 || sy > vis_y2 {
+                    continue;
                 }
-                ctx.clip();
+                sheet_ys.push(sy);
+
+                if z >= 0.35 {
+                    bctx.set_fill_style_str(shadow_outer);
+                    bctx.fill_rect(3.0, sy + 5.0, sheet_w, sheet_h);
+                    bctx.set_fill_style_str(shadow_inner);
+                    bctx.fill_rect(1.0, sy + 2.0, sheet_w, sheet_h);
+                }
+
+                bctx.set_fill_style_str(bg);
+                bctx.fill_rect(0.0, sy, sheet_w, sheet_h);
+
+                bctx.set_stroke_style_str(border_col);
+                bctx.set_line_width(1.0 / page.camera.zoom.max(0.25));
+                bctx.stroke_rect(0.0, sy, sheet_w, sheet_h);
+
+                if page.grid_enabled && step * z >= 6.0 {
+                    bctx.save();
+                    bctx.set_stroke_style_str(grid_col);
+                    bctx.set_line_width(0.8 / page.camera.zoom.max(0.25));
+                    bctx.begin_path();
+                    let mut gx = step;
+                    while gx < sheet_w {
+                        bctx.move_to(gx, sy);
+                        bctx.line_to(gx, sy + sheet_h);
+                        gx += step;
+                    }
+                    let mut gy = step;
+                    while gy < sheet_h {
+                        bctx.move_to(0.0, sy + gy);
+                        bctx.line_to(sheet_w, sy + gy);
+                        gy += step;
+                    }
+                    bctx.stroke();
+                    bctx.restore();
+                }
+
+                if 11.0 * z >= 4.5 {
+                    bctx.save();
+                    bctx.set_fill_style_str(num_col);
+                    bctx.set_font("500 11px Inter, system-ui, sans-serif");
+                    bctx.set_text_align("right");
+                    bctx.set_text_baseline("bottom");
+                    let _ = bctx.fill_text(&format!("Page {}", idx + 1), sheet_w - 18.0, sy + sheet_h - 12.0);
+                    bctx.restore();
+                }
             }
+        }
+
+        let mut visible: Vec<&WhiteboardElement> = Vec::with_capacity(page.elements.len().min(256));
+        for el in &page.elements {
+            if excluded_non_empty.is_some_and(|ex| ex.contains(&el.id)) {
+                continue;
+            }
+            let is_editing = overlay.editing_text_id == Some(el.id.as_str());
+            if is_editing && matches!(el.kind, ElementKind::Text { .. }) {
+                continue;
+            }
+            let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                el.bounds()
+            } else {
+                rotated_aabb(el)
+            };
+            if ex2 < vis_x1 || ex1 > vis_x2 || ey2 < vis_y1 || ey1 > vis_y2 {
+                continue;
+            }
+            let stroke_px = (el.style.stroke_width * z).max(0.0);
+            let min_vis_px = if z < 0.65 { 1.15 } else { 0.6 };
+            if ((ex2 - ex1) * z + stroke_px) < min_vis_px
+                && ((ey2 - ey1) * z + stroke_px) < min_vis_px
+            {
+                continue;
+            }
+            visible.push(el);
+        }
+        visible.sort_by_key(|e| e.z_index);
+
+        CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
+        if page.is_notebook_mode() {
+            draw_notebook_sheet_clip_and_elements(
+                &bctx,
+                &sheet_ys,
+                &visible,
+                overlay.is_dark,
+                overlay.on_image_loaded.as_ref(),
+                overlay.on_need_image_asset.as_ref(),
+                overlay.on_need_pdf_page.as_ref(),
+                overlay.editing_text_id,
+            );
+        } else {
             for el in &visible {
+                let is_editing = overlay.editing_text_id == Some(el.id.as_str());
+                draw_element(
+                    &bctx,
+                    el,
+                    overlay.is_dark,
+                    overlay.on_image_loaded.as_ref(),
+                    overlay.on_need_image_asset.as_ref(),
+                    overlay.on_need_pdf_page.as_ref(),
+                    is_editing,
+                );
+            }
+        }
+        CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
+        bctx.restore();
+
+        let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let _ = ctx.draw_image_with_html_canvas_element(&base_canvas, 0.0, 0.0);
+
+        *guard = Some(StaticSceneCache {
+            canvas: base_canvas,
+            key: static_key,
+            visible_sheet_ys: sheet_ys.clone(),
+        });
+        sheet_ys
+    });
+
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    ctx.set_image_smoothing_enabled(true);
+    ctx.save();
+    let _ = ctx.translate(snap_x, snap_y);
+    let _ = ctx.scale(page.camera.zoom, page.camera.zoom);
+
+    if let Some(ex) = excluded_non_empty {
+        let mut moving: Vec<&WhiteboardElement> = page
+            .elements
+            .iter()
+            .filter(|el| ex.contains(&el.id))
+            .collect();
+        moving.sort_by_key(|e| e.z_index);
+        CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
+        if page.is_notebook_mode() {
+            draw_notebook_sheet_clip_and_elements(
+                &ctx,
+                &visible_sheet_ys,
+                &moving,
+                overlay.is_dark,
+                overlay.on_image_loaded.as_ref(),
+                overlay.on_need_image_asset.as_ref(),
+                overlay.on_need_pdf_page.as_ref(),
+                overlay.editing_text_id,
+            );
+        } else {
+            for el in &moving {
                 let is_editing = overlay.editing_text_id == Some(el.id.as_str());
                 draw_element(
                     &ctx,
@@ -983,25 +1524,9 @@ pub fn render_page_to_canvas(
                     is_editing,
                 );
             }
-            if needs_clip {
-                ctx.restore();
-            }
         }
-    } else {
-        for el in &visible {
-            let is_editing = overlay.editing_text_id == Some(el.id.as_str());
-            draw_element(
-                &ctx,
-                el,
-                overlay.is_dark,
-                overlay.on_image_loaded.as_ref(),
-                overlay.on_need_image_asset.as_ref(),
-                overlay.on_need_pdf_page.as_ref(),
-                is_editing,
-            );
-        }
+        CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
     }
-    CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
 
     // Selection chrome (hidden while inline text editor is active for the selected text element)
     if !overlay.selected_ids.is_empty() {
@@ -1170,11 +1695,19 @@ pub fn render_page_to_canvas(
             ctx.set_fill_style_str("rgba(99, 102, 241, 0.12)");
             ctx.set_line_width(1.6 * inv);
             set_stroke_dash(&ctx, StrokeStyle::Dashed, 1.4 * inv);
-            for el in &visible {
+            for el in &page.elements {
                 if !cands.contains(&el.id) {
                     continue;
                 }
                 let (x1, y1, x2, y2) = el.bounds();
+                let (ax1, ay1, ax2, ay2) = if el.angle.abs() <= 1e-4 {
+                    (x1, y1, x2, y2)
+                } else {
+                    rotated_aabb(el)
+                };
+                if ax2 < vis_x1 || ax1 > vis_x2 || ay2 < vis_y1 || ay1 > vis_y2 {
+                    continue;
+                }
                 let cx = (x1 + x2) * 0.5;
                 let cy = (y1 + y2) * 0.5;
                 ctx.save();
@@ -1542,10 +2075,23 @@ pub fn render_single_element_overlay(
         let sheet_gap = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
         let (_, ey1, _, ey2) = active_el.bounds();
         let count = page.sheet_count.max(1);
+        let stride = sheet_h + sheet_gap;
+        let start_idx = if ey1 <= sheet_h {
+            0
+        } else {
+            ((ey1 - sheet_h) / stride).floor().max(0.0) as u32
+        };
+        let end_idx = if ey2 < 0.0 {
+            0
+        } else {
+            ((ey2 / stride).floor().max(0.0) as u32)
+                .saturating_add(1)
+                .min(count)
+        };
         ctx.begin_path();
         let mut clipped = false;
-        for idx in 0..count {
-            let sy = idx as f64 * (sheet_h + sheet_gap);
+        for idx in start_idx.min(count)..end_idx {
+            let sy = idx as f64 * stride;
             if sy + sheet_h >= ey1 && sy <= ey2 {
                 ctx.rect(0.0, sy, sheet_w, sheet_h);
                 clipped = true;
@@ -4213,11 +4759,11 @@ fn draw_smooth_freehand(
     let enable_thinning = el.style.simulate_pressure;
     let base_w_x100 = (base_w * 100.0).round() as u32;
     let cache_flag = is_solid && enable_thinning;
+    let geometry_sig = freehand_geometry_sig(points, pressures);
     let key = freehand_cache_hash(
         &el.id,
-        el.updated_at,
-        points,
-        pressures,
+        geometry_sig,
+        n,
         base_w_x100,
         cache_flag,
     );
@@ -4225,10 +4771,10 @@ fn draw_smooth_freehand(
         let map = cache.borrow();
         if let Some(entry) = map.get(&key) {
             if entry.id == el.id
-                && entry.updated_at == el.updated_at
                 && entry.point_len == n
                 && entry.base_w_x100 == base_w_x100
                 && entry.simulate_pressure == cache_flag
+                && entry.geometry_sig == geometry_sig
             {
                 let (ox, oy) = (el.x + entry.origin_offset.0, el.y + entry.origin_offset.1);
                 match &entry.outline {
@@ -4309,11 +4855,11 @@ fn draw_smooth_freehand(
                 key,
                 FreehandCacheEntry {
                     id: el.id.clone(),
-                    updated_at: el.updated_at,
                     point_len: n,
                     base_w_x100,
                     simulate_pressure: cache_flag,
-                origin_offset: offset,
+                    geometry_sig,
+                    origin_offset: offset,
                     outline: CachedFreehandOutline::Centerline { pts, path2d },
                 },
             );
@@ -4344,10 +4890,10 @@ fn draw_smooth_freehand(
             key,
             FreehandCacheEntry {
                 id: el.id.clone(),
-                updated_at: el.updated_at,
                 point_len: n,
                 base_w_x100,
                 simulate_pressure: cache_flag,
+                geometry_sig,
                 origin_offset: offset,
                 outline: CachedFreehandOutline::Polygon { pts: outline, path2d },
             },

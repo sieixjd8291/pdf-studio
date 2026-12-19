@@ -58,11 +58,12 @@ use pdf_studio_core::whiteboard::{
     WhiteboardTool,
 };
 use renderer::{
-    clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
+    bump_scene_asset_gen, clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
     pan_snapshot_covers_viewport, preload_whiteboard_image, render_active_stroke_to_overlay,
-    render_eraser_overlay, render_laser_overlay, render_minimap,
-    render_camera_gesture_preview_from_cache, render_page_to_canvas, render_pan_preview_from_cache, render_single_element_overlay,
-    snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
+    render_camera_gesture_from_static_cache, render_camera_gesture_preview_from_cache,
+    render_eraser_overlay, render_laser_overlay, render_minimap, render_page_to_canvas,
+    render_pan_preview_from_cache, render_single_element_overlay, snapshot_canvas_to_cache,
+    stamp_element_on_static_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
     LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
 use std::cell::RefCell;
@@ -3473,7 +3474,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         } else {
                             None
                         };
-                        let (marquee, lasso_snap, lasso_cands, binding_hi) =
+                        let (marquee, lasso_snap, lasso_cands, binding_hi, moving_ids) =
                             match &*drag_inner.borrow() {
                                 DragAction::Marquee {
                                     start_wx,
@@ -3482,6 +3483,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     curr_wy,
                                 } => (
                                     Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
+                                    None,
                                     None,
                                     None,
                                     None,
@@ -3509,25 +3511,56 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 None
                                             }
                                         });
-                                    (text_preview, None, None, binding_highlight.clone())
+                                    (text_preview, None, None, binding_highlight.clone(), None)
                                 }
                                 DragAction::EditLinearPoint {
                                     binding_highlight, ..
-                                } => (None, None, None, binding_highlight.clone()),
+                                } => (None, None, None, binding_highlight.clone(), None),
                                 DragAction::Move {
-                                    pending_arrow_snap, ..
-                                } => (
-                                    None,
-                                    None,
-                                    None,
-                                    pending_arrow_snap
-                                        .as_ref()
-                                        .map(|(_, _, cand)| cand.element_id.clone()),
-                                ),
+                                    originals,
+                                    pending_arrow_snap,
+                                    ..
+                                } => {
+                                    let mut ids: HashSet<String> =
+                                        originals.iter().map(|(id, _, _)| id.clone()).collect();
+                                    for el in &page.elements {
+                                        if let ElementKind::Arrow {
+                                            start_binding,
+                                            end_binding,
+                                            ..
+                                        } = &el.kind
+                                        {
+                                            let bound_start = start_binding
+                                                .as_ref()
+                                                .is_some_and(|b| ids.contains(&b.element_id));
+                                            let bound_end = end_binding
+                                                .as_ref()
+                                                .is_some_and(|b| ids.contains(&b.element_id));
+                                            if bound_start || bound_end {
+                                                ids.insert(el.id.clone());
+                                            }
+                                        }
+                                    }
+                                    (
+                                        None,
+                                        None,
+                                        None,
+                                        pending_arrow_snap
+                                            .as_ref()
+                                            .map(|(_, _, cand)| cand.element_id.clone()),
+                                        Some(ids),
+                                    )
+                                }
                                 DragAction::Lasso {
                                     points, candidates, ..
-                                } => (None, Some(points.clone()), Some(candidates.clone()), None),
-                                _ => (None, None, None, None),
+                                } => (
+                                    None,
+                                    Some(points.clone()),
+                                    Some(candidates.clone()),
+                                    None,
+                                    None,
+                                ),
+                                _ => (None, None, None, None, None),
                             };
 
                         let canvas_el: &HtmlCanvasElement = &canvas;
@@ -3601,8 +3634,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 editing_text_id: edit_id.as_deref(),
                 cropping_image_id: crop_id.as_deref(),
                 binding_highlight_id: binding_hi.as_deref(),
+                excluded_ids: moving_ids.as_ref(),
                             is_dark: dark,
                             on_image_loaded: Some(Rc::new(move || {
+                                bump_scene_asset_gen();
                                 scene_cache_sig.set_value(None);
                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                             })),
@@ -3624,28 +3659,35 @@ pub fn WhiteboardView() -> impl IntoView {
                         let in_wheel_gesture = wheel_sync_timer.get_value().is_some();
                         let nb_camera_gesture = page.is_notebook_mode()
                             && (in_pan_or_pinch || in_wheel_gesture)
-                            && sel.is_empty()
                             && laser_snap.is_empty()
                             && eraser_snap.is_empty()
                             && edit_id.is_none()
                             && crop_id.is_none();
                         let blitted_pan = if nb_camera_gesture {
-                            if let Some((orig_x, orig_y, orig_zoom)) = pan_cache_origin.get_value() {
-                                let ratio = page.camera.zoom / orig_zoom.max(1e-4);
-                                let dx = (page.camera.x - ratio * orig_x).abs();
-                                let dy = (page.camera.y - ratio * orig_y).abs();
-                                if (0.55..=1.85).contains(&ratio)
-                                    && dx <= css_w * 0.48
-                                    && dy <= css_h * 0.48
-                                {
-                                    pan_cache_canvas.with_value(|cache_opt| {
-                                        cache_opt.as_ref().is_some_and(|cache| {
-                                            render_camera_gesture_preview_from_cache(
-                                                canvas_el, cache, page, orig_x, orig_y, orig_zoom,
-                                                css_w, css_h, dpr, dark,
-                                            )
+                            if render_camera_gesture_from_static_cache(
+                                canvas_el, page, css_w, css_h, dpr, &overlay,
+                            ) {
+                                true
+                            } else if sel.is_empty() {
+                                if let Some((orig_x, orig_y, orig_zoom)) = pan_cache_origin.get_value() {
+                                    let ratio = page.camera.zoom / orig_zoom.max(1e-4);
+                                    let dx = (page.camera.x - ratio * orig_x).abs();
+                                    let dy = (page.camera.y - ratio * orig_y).abs();
+                                    if (0.55..=1.85).contains(&ratio)
+                                        && dx <= css_w * 0.48
+                                        && dy <= css_h * 0.48
+                                    {
+                                        pan_cache_canvas.with_value(|cache_opt| {
+                                            cache_opt.as_ref().is_some_and(|cache| {
+                                                render_camera_gesture_preview_from_cache(
+                                                    canvas_el, cache, page, orig_x, orig_y, orig_zoom,
+                                                    css_w, css_h, dpr, dark,
+                                                )
+                                            })
                                         })
-                                    })
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
                                 }
@@ -3686,7 +3728,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
                         if !blitted_pan {
                             render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                            if nb_camera_gesture {
+                            if nb_camera_gesture && sel.is_empty() {
                                 pan_cache_canvas.update_value(|cache| {
                                     snapshot_canvas_to_cache(canvas_el, cache);
                                 });
@@ -7970,14 +8012,16 @@ pub fn WhiteboardView() -> impl IntoView {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
+                            let orig_map: HashMap<&str, (f64, f64)> = originals
+                                .iter()
+                                .map(|(id, ox, oy)| (id.as_str(), (*ox, *oy)))
+                                .collect();
                             let mut moved_ids = HashSet::with_capacity(originals.len());
-                            let move_ts = now_ms();
-                            for (id, ox, oy) in &originals {
-                                if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
+                            for el in &mut p.elements {
+                                if let Some(&(ox, oy)) = orig_map.get(el.id.as_str()) {
                                     el.x = snap_coord(ox + dx, p.snap_to_grid, p.grid_size);
                                     el.y = snap_coord(oy + dy, p.snap_to_grid, p.grid_size);
-                                    el.updated_at = move_ts;
-                                    moved_ids.insert(id.clone());
+                                    moved_ids.insert(el.id.clone());
                                 }
                             }
                             update_bound_arrows(&mut p.elements, &moved_ids);
@@ -8775,6 +8819,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                             None,
                                             dark,
                                         );
+                                        stamp_element_on_static_cache(
+                                            p,
+                                            &el,
+                                            main_canvas.width(),
+                                            main_canvas.height(),
+                                            dpr,
+                                            dark,
+                                        );
                                         let cur_sig = (
                                             p.id.clone(),
                                             (p.camera.x * 100.0).round() as i64,
@@ -9015,11 +9067,35 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Move {
-                    pending_arrow_snap, ..
+                    originals,
+                    pending_arrow_snap,
+                    ..
                 } => {
                     let mut did_update = false;
+                    let move_ts = now_ms();
+                    let moved_ids: HashSet<String> =
+                        originals.iter().map(|(id, _, _)| id.clone()).collect();
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
+                            for el in &mut p.elements {
+                                let is_moved = moved_ids.contains(&el.id);
+                                let is_bound_arrow = matches!(
+                                    &el.kind,
+                                    ElementKind::Arrow {
+                                        start_binding,
+                                        end_binding,
+                                        ..
+                                    } if start_binding
+                                        .as_ref()
+                                        .is_some_and(|b| moved_ids.contains(&b.element_id))
+                                        || end_binding
+                                            .as_ref()
+                                            .is_some_and(|b| moved_ids.contains(&b.element_id))
+                                );
+                                if is_moved || is_bound_arrow {
+                                    el.updated_at = move_ts;
+                                }
+                            }
                             if let Some((arrow_id, is_start, cand)) = pending_arrow_snap {
                                 if let Some(arrow) =
                                     p.elements.iter_mut().find(|e| e.id == arrow_id)
