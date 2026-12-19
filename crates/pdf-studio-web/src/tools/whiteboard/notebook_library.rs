@@ -28,7 +28,6 @@ pub enum WhiteboardViewMode {
 enum LibDragKind {
     Folder,
     Book,
-    Note,
 }
 
 const RECENT_NOTEBOOKS_STORAGE_KEY: &str = "pdf_studio_recent_notebooks_v1";
