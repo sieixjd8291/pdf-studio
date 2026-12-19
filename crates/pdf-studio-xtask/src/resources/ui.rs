@@ -6932,11 +6932,23 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 .wb-lib-header > .wb-lib-breadcrumbs::-webkit-scrollbar { display: none; }
 .wb-lib-header > .wb-lib-subbar-note { order: 3; }
+.wb-lib-search-wrap { order: 4; position: relative; flex-shrink: 0; }
+.wb-lib-search-wrap > .wb-lib-btn { width: 30px; padding: 0; justify-content: center; }
+.wb-lib-search-wrap > .wb-lib-btn.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.wb-lib-search-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(320px, calc(100vw - 24px));
+  max-width: none;
+  z-index: 60;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+}
 .wb-lib-search { order: 4; }
-.wb-lib-header > .wb-lib-btn { order: 5; width: 30px; padding: 0; justify-content: center; }
-.wb-lib-header > .wb-sidebar-io-wrap { order: 6; }
+.wb-lib-header > .wb-lib-btn { order: 5; width: 30px; padding: 0; justify-content: center; flex-shrink: 0; }
+.wb-lib-header > .wb-sidebar-io-wrap { order: 6; flex-shrink: 0; }
 .wb-lib-header > .wb-sidebar-io-wrap > .wb-lib-btn { width: 30px; padding: 0; justify-content: center; }
-.wb-lib-header > .wb-lib-header-actions { order: 7; }
+.wb-lib-header > .wb-lib-header-actions { order: 7; flex-shrink: 0; }
 .wb-lib-brand {
   display: flex;
   align-items: center;
@@ -7309,14 +7321,20 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     row-gap: 8px;
   }
   .wb-lib-brand { order: 1; margin-right: auto; }
-  .wb-lib-header > .wb-lib-btn { order: 2; }
-  .wb-lib-header > .wb-sidebar-io-wrap { order: 3; }
-  .wb-lib-tabs { order: 4; flex: 0 0 100%; }
-  .wb-lib-tabs .wb-lib-tab { flex: 1 1 0; justify-content: center; min-width: 0; height: 30px; }
+  .wb-lib-search-wrap { order: 2; }
+  .wb-lib-header > .wb-lib-btn { order: 3; }
+  .wb-lib-header > .wb-sidebar-io-wrap { order: 4; display: inline-flex; flex-shrink: 0; }
+  .wb-lib-tabs { order: 5; flex: 0 0 100%; overflow-x: auto; scrollbar-width: none; }
+  .wb-lib-tabs::-webkit-scrollbar { display: none; }
+  .wb-lib-tabs .wb-lib-tab { flex: 1 1 0; justify-content: center; min-width: 0; height: 30px; white-space: nowrap; }
   .wb-lib-search { order: 5; flex: 0 0 100%; max-width: none; min-width: 0; height: 36px; margin-left: 0; }
+  .wb-lib-search-wrap > .wb-lib-btn,
   .wb-lib-btn { min-height: 36px; }
+  .wb-lib-search-wrap > .wb-lib-btn,
   .wb-lib-header > .wb-lib-btn,
   .wb-lib-header > .wb-sidebar-io-wrap > .wb-lib-btn { width: 36px; height: 36px; }
+  .wb-lib-search-popover { position: fixed; top: auto; left: 12px; right: 12px; width: auto; max-width: none; margin-top: 6px; }
+  .wb-lib-header .wb-sidebar-io-menu { right: 0; left: auto; max-width: calc(100vw - 24px); }
   .wb-lib-header > .wb-lib-header-actions {
     order: 6;
     flex: 0 0 100%;
