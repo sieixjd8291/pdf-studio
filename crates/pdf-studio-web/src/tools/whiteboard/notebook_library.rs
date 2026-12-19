@@ -30,6 +30,35 @@ enum LibDragKind {
     Book,
 }
 
+const RECENT_NOTEBOOKS_STORAGE_KEY: &str = "pdf_studio_recent_notebooks_v1";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct RecentNotebookEntry {
+    notebook_id: String,
+    #[serde(default)]
+    last_page_id: Option<String>,
+    open_count: u32,
+    last_opened_ms: u64,
+}
+
+fn load_recent_notebooks() -> Vec<RecentNotebookEntry> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|st| st.get_item(RECENT_NOTEBOOKS_STORAGE_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<Vec<RecentNotebookEntry>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_recent_notebooks(entries: &[RecentNotebookEntry]) {
+    if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        if entries.is_empty() {
+            let _ = st.remove_item(RECENT_NOTEBOOKS_STORAGE_KEY);
+        } else if let Ok(json) = serde_json::to_string(entries) {
+            let _ = st.set_item(RECENT_NOTEBOOKS_STORAGE_KEY, &json);
+        }
+    }
+}
+
 #[derive(Clone)]
 enum LibUndoPayload {
     Page {
@@ -211,6 +240,7 @@ pub fn NotebookLibrary(
     let active_tab = RwSignal::new(SidebarTab::Explorer);
     let current_folder_id = RwSignal::new(Option::<String>::None);
     let search = RwSignal::new(String::new());
+    let recent_books = RwSignal::new(load_recent_notebooks());
     let editing = RwSignal::new(Option::<(LibDragKind, String)>::None);
     let draft = RwSignal::new(String::new());
     let empty_book_prompt = RwSignal::new(Option::<String>::None);
@@ -369,8 +399,10 @@ pub fn NotebookLibrary(
             search.set(String::new());
             view_mode.set(WhiteboardViewMode::Editor);
             let mut changed = false;
+            let mut opened_book_id: Option<String> = None;
             notebook.update(|nb| {
-                if nb.pages.iter().any(|p| p.id == page_id) {
+                if let Some(pg) = nb.pages.iter().find(|p| p.id == page_id) {
+                    opened_book_id = pg.notebook_id.clone();
                     if nb.active_page_id.as_deref() != Some(page_id.as_str()) {
                         nb.active_page_id = Some(page_id.clone());
                         nb.updated_at = now_ms();
@@ -378,6 +410,30 @@ pub fn NotebookLibrary(
                     }
                 }
             });
+            if let Some(bid) = opened_book_id {
+                let ts = now_ms();
+                recent_books.update(|list| {
+                    if let Some(existing) = list.iter_mut().find(|e| e.notebook_id == bid) {
+                        existing.open_count = existing.open_count.saturating_add(1);
+                        existing.last_opened_ms = ts;
+                        existing.last_page_id = Some(page_id.clone());
+                    } else {
+                        list.push(RecentNotebookEntry {
+                            notebook_id: bid,
+                            last_page_id: Some(page_id.clone()),
+                            open_count: 1,
+                            last_opened_ms: ts,
+                        });
+                    }
+                    list.sort_by(|a, b| {
+                        b.open_count
+                            .cmp(&a.open_count)
+                            .then_with(|| b.last_opened_ms.cmp(&a.last_opened_ms))
+                    });
+                    list.truncate(24);
+                    save_recent_notebooks(list);
+                });
+            }
             if changed {
                 notebook.with_untracked(|nb| persist(nb));
             }
@@ -1062,6 +1118,44 @@ pub fn NotebookLibrary(
                                 Vec::new()
                             };
 
+                            let recent_items: Vec<(WhiteboardNotebook, u32, Option<String>, usize)> = if cur_fid.is_none() {
+                                let mut entries = recent_books.get();
+                                entries.sort_by(|a, b| {
+                                    b.open_count
+                                        .cmp(&a.open_count)
+                                        .then_with(|| b.last_opened_ms.cmp(&a.last_opened_ms))
+                                });
+                                entries
+                                    .into_iter()
+                                    .filter_map(|e| {
+                                        let book = nb.notebooks.iter().find(|b| b.id == e.notebook_id)?.clone();
+                                        let page_count = nb
+                                            .pages
+                                            .iter()
+                                            .filter(|p| p.notebook_id.as_deref() == Some(book.id.as_str()))
+                                            .count();
+                                        let target_page = e
+                                            .last_page_id
+                                            .filter(|pid| {
+                                                nb.pages.iter().any(|p| {
+                                                    p.id == *pid
+                                                        && p.notebook_id.as_deref() == Some(book.id.as_str())
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                nb.pages
+                                                    .iter()
+                                                    .find(|p| p.notebook_id.as_deref() == Some(book.id.as_str()))
+                                                    .map(|p| p.id.clone())
+                                            });
+                                        Some((book, e.open_count, target_page, page_count))
+                                    })
+                                    .take(6)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+
                             view! {
                                 <div class="wb-lib-browser">
                                     {if folders.is_empty() && books.is_empty() && loose_pages.is_empty() {
@@ -1075,6 +1169,57 @@ pub fn NotebookLibrary(
                                     } else {
                                         view! {
                                             <div class="wb-lib-sections">
+                                                {(!recent_items.is_empty()).then(|| {
+                                                    let open_recent = open_pg.clone();
+                                                    view! {
+                                                        <section class="wb-lib-section">
+                                                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;">
+                                                                <h2 class="wb-lib-section-title" style="margin: 0;">"Recent"</h2>
+                                                                <button
+                                                                    type="button"
+                                                                    class="wb-lib-btn"
+                                                                    style="padding: 3px 9px; font-size: 11px;"
+                                                                    title="Clear recent notebooks"
+                                                                    on:click=move |_| {
+                                                                        recent_books.set(Vec::new());
+                                                                        save_recent_notebooks(&[]);
+                                                                    }
+                                                                >
+                                                                    <span>"Clear"</span>
+                                                                </button>
+                                                            </div>
+                                                            <div class="wb-lib-grid">
+                                                                {recent_items.into_iter().map(|(book, count, target_pid, page_count)| {
+                                                                    let open_fn = open_recent.clone();
+                                                                    let bid = book.id.clone();
+                                                                    let meta = format!(
+                                                                        "{page_count} page{} · Opened {count}×",
+                                                                        if page_count == 1 { "" } else { "s" }
+                                                                    );
+                                                                    view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="wb-lib-card"
+                                                                            on:click=move |_| {
+                                                                                if let Some(pid) = target_pid.clone() {
+                                                                                    open_fn(pid);
+                                                                                } else {
+                                                                                    empty_book_prompt.set(Some(bid.clone()));
+                                                                                }
+                                                                            }
+                                                                        >
+                                                                            <div class="wb-lib-card-head">
+                                                                                <Icon kind=IconKind::BookOpen size=18 />
+                                                                                <span class="wb-lib-card-name">{book.name}</span>
+                                                                            </div>
+                                                                            <span class="wb-lib-card-meta">{meta}</span>
+                                                                        </button>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </div>
+                                                        </section>
+                                                    }
+                                                })}
                                                 {(!folders.is_empty()).then(|| view! {
                                                     <section class="wb-lib-section">
                                                         <h2 class="wb-lib-section-title">"Folders"</h2>
