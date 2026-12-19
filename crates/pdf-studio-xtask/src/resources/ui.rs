@@ -6410,6 +6410,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   z-index: 96;
   font-size: 12px;
 }
+.wb-menu-flyout.wb-menu-flyout-export {
+  top: var(--flyout-top, calc(100% + 6px));
+}
 .wb-menu-flyout-back {
   display: none;
   align-items: center;
@@ -8925,7 +8928,8 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   .wb-menu-wrap.flyout-open > .wb-menu {
     display: none;
   }
-  .wb-menu-flyout {
+  .wb-menu-flyout,
+  .wb-menu-flyout.wb-menu-flyout-export {
     position: absolute;
     top: calc(100% + 6px);
     right: 0;

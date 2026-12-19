@@ -2033,28 +2033,9 @@ pub fn try_recognize_drawn_shape(
     let end = points[points.len() - 1];
     let end_dist = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
 
-    // Nearly straight line
-    if end_dist > diag * 0.78 && path_len <= end_dist * 1.32 {
-        let mut max_dev = 0.0_f64;
-        for p in points {
-            max_dev = max_dev.max(dist_to_segment(
-                p[0], p[1], start[0], start[1], end[0], end[1],
-            ));
-        }
-        if max_dev <= (diag * 0.15).max(14.0) {
-            return Some((
-                ElementKind::Line {
-                    points: vec![[0.0, 0.0], [end[0] - start[0], end[1] - start[1]]],
-                },
-                origin_x + start[0],
-                origin_y + start[1],
-                end[0] - start[0],
-                end[1] - start[1],
-            ));
-        }
-    }
-
-    // Rough single-stroke Arrow: straight shaft from start to farthest tip, followed by a hooked arrowhead barb
+    // 1. Single-stroke Arrow (checked BEFORE straight Line so hooked/V-head arrows
+    //    are not swallowed by the straight-line detector):
+    //    straight/gentle shaft from start to farthest tip, followed by a reversing barb/V-wing.
     if points.len() >= 5 {
         let mut tip_idx = 0usize;
         let mut max_d = 0.0_f64;
@@ -2065,8 +2046,12 @@ pub fn try_recognize_drawn_shape(
                 tip_idx = i;
             }
         }
-        if tip_idx >= 2 && tip_idx + 1 < points.len() && max_d > diag * 0.68 {
+        if tip_idx >= 2 && tip_idx + 1 < points.len() && max_d > diag * 0.62 && max_d >= 20.0 {
             let tip = points[tip_idx];
+            let shaft_dx = tip[0] - start[0];
+            let shaft_dy = tip[1] - start[1];
+            let shaft_ux = shaft_dx / max_d;
+            let shaft_uy = shaft_dy / max_d;
             let barb_len: f64 = points[tip_idx..]
                 .windows(2)
                 .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
@@ -2081,17 +2066,34 @@ pub fn try_recognize_drawn_shape(
                     p[0], p[1], start[0], start[1], tip[0], tip[1],
                 ));
             }
-            let end_to_tip = (end[0] - tip[0]).hypot(end[1] - tip[1]);
-            if shaft_len <= max_d * 1.35
-                && shaft_dev <= (max_d * 0.16).max(15.0)
-                && barb_len >= 8.0
-                && barb_len <= max_d * 0.85
-                && end_to_tip >= 6.0
-                && end_to_tip <= max_d * 0.55
+            // Measure how far the barb hooks back along -shaft and flares off-axis
+            let mut max_back_proj = 0.0_f64;
+            let mut max_perp_flare = 0.0_f64;
+            for p in &points[tip_idx + 1..] {
+                let bdx = p[0] - tip[0];
+                let bdy = p[1] - tip[1];
+                let back = -(bdx * shaft_ux + bdy * shaft_uy);
+                let perp = (bdx * shaft_uy - bdy * shaft_ux).abs();
+                if back > max_back_proj {
+                    max_back_proj = back;
+                }
+                if perp > max_perp_flare {
+                    max_perp_flare = perp;
+                }
+            }
+            let min_barb = (max_d * 0.08).clamp(8.0, 22.0);
+            let min_flare = (max_d * 0.045).clamp(4.5, 16.0);
+            if shaft_len <= max_d * 1.40
+                && shaft_dev <= (max_d * 0.17).max(16.0)
+                && barb_len >= min_barb
+                && barb_len <= max_d * 1.15
+                && max_back_proj >= (min_barb * 0.65).max(5.5)
+                && max_perp_flare >= min_flare
+                && max_back_proj <= max_d * 0.65
             {
                 return Some((
                     ElementKind::Arrow {
-                        points: vec![[0.0, 0.0], [tip[0] - start[0], tip[1] - start[1]]],
+                        points: vec![[0.0, 0.0], [shaft_dx, shaft_dy]],
                         routing: ArrowRouting::Straight,
                         start_head: Arrowhead::None,
                         end_head: Arrowhead::Arrow,
@@ -2100,10 +2102,31 @@ pub fn try_recognize_drawn_shape(
                     },
                     origin_x + start[0],
                     origin_y + start[1],
-                    tip[0] - start[0],
-                    tip[1] - start[1],
+                    shaft_dx,
+                    shaft_dy,
                 ));
             }
+        }
+    }
+
+    // 2. Nearly straight Line
+    if end_dist > diag * 0.72 && path_len <= end_dist * 1.38 {
+        let mut max_dev = 0.0_f64;
+        for p in points {
+            max_dev = max_dev.max(dist_to_segment(
+                p[0], p[1], start[0], start[1], end[0], end[1],
+            ));
+        }
+        if max_dev <= (diag * 0.16).max(16.0) {
+            return Some((
+                ElementKind::Line {
+                    points: vec![[0.0, 0.0], [end[0] - start[0], end[1] - start[1]]],
+                },
+                origin_x + start[0],
+                origin_y + start[1],
+                end[0] - start[0],
+                end[1] - start[1],
+            ));
         }
     }
 
@@ -2423,7 +2446,7 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
 
     // Count back-and-forth oscillation passes along the dominant axis with hysteresis
     let first = points[0];
-    let min_swing = (u_span * 0.24).max(10.0);
+    let min_swing = (u_span * 0.18).max(9.0);
     let mut passes: Vec<(f64, f64, f64)> = Vec::new();
     let mut dir_sign: i8 = 0;
     let mut extreme_u = first[0] * ux + first[1] * uy;
@@ -2486,56 +2509,11 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
             pass_v_sum / (pass_v_cnt as f64),
         ));
     }
-    // Need at least 3 deliberate back-and-forth passes (2 reversals)
-    if passes.len() < 3 {
-        return false;
-    }
-    let avg_swing =
-        passes.iter().map(|&(a, b, _)| b - a).sum::<f64>() / (passes.len() as f64);
-    if avg_swing < u_span * 0.44 {
-        return false;
-    }
 
-    // Measure consecutive-pass overlap along the oscillation axis and perpendicular progression
-    let mut overlap_sum = 0.0;
-    let mut overlap_pairs = 0usize;
-    let mut v_step_sum = 0.0;
-    for w in passes.windows(2) {
-        let (a0, a1, av) = w[0];
-        let (b0, b1, bv) = w[1];
-        let inter = (a1.min(b1) - a0.max(b0)).max(0.0);
-        let denom = (a1 - a0).min(b1 - b0).max(1.0);
-        overlap_sum += inter / denom;
-        overlap_pairs += 1;
-        v_step_sum += (bv - av).abs();
-    }
-    let avg_overlap = if overlap_pairs > 0 {
-        overlap_sum / (overlap_pairs as f64)
-    } else {
-        0.0
-    };
-    if avg_overlap < 0.52 {
-        return false;
-    }
-
-    // Hard handwriting/cursive rejection (applies regardless of loop self-crossings):
-    // Cursive words and wide-baseline handwriting ("hello", "minimum", "m", "w", loops)
-    // march monotonically along the perpendicular baseline `v` across a span comparable to
-    // or wider than the oscillation height `u_span`. Real scribbles either oscillate along
-    // their dominant/long axis (`v_span <= u_span * 0.85`) or repeatedly retrace along `v`.
-    let v_drift = (passes[passes.len() - 1].2 - passes[0].2).abs();
-    let v_monotonicity = v_drift / v_step_sum.max(1e-3);
-    if v_monotonicity > 0.62 && v_span > u_span * 0.80 {
-        return false;
-    }
-    // Also reject wide horizontal cursive words whose oscillations are strictly along the short axis
-    if v_span > u_span * 1.15 && v_monotonicity > 0.48 {
-        return false;
-    }
-
-    // Resample to compact chords for self-crossing / retrace check
-    let step = (diag * 0.07).clamp(4.0, 14.0);
-    let mut chords: Vec<[f64; 2]> = Vec::with_capacity(48);
+    // Resample to clean chords to measure sharp hairpin reversals, signed winding,
+    // and self-crossings / retraces.
+    let step = (diag * 0.055).clamp(3.5, 11.0);
+    let mut chords: Vec<[f64; 2]> = Vec::with_capacity(64);
     chords.push(first);
     let mut anchor = first;
     for &p in points.iter().skip(1) {
@@ -2553,8 +2531,103 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
         return false;
     }
 
+    // Measure turning sharpness & net signed winding:
+    // - Circles, ovals, spirals, and smooth cursive loops turn continuously in one
+    //   handedness with very few acute (>100 deg) hairpin reversals.
+    // - Deliberate back-and-forth scribbles have >= 2 sharp hairpin reversals and
+    //   alternating left/right turns (low net winding ratio).
+    let mut net_winding = 0.0_f64;
+    let mut total_abs_turn = 0.0_f64;
+    let mut sharp_reversals = 0usize;
+    let mut last_sharp_idx: isize = -3;
+    for i in 1..chords.len() - 1 {
+        let ax = chords[i][0] - chords[i - 1][0];
+        let ay = chords[i][1] - chords[i - 1][1];
+        let bx = chords[i + 1][0] - chords[i][0];
+        let by = chords[i + 1][1] - chords[i][1];
+        let la = ax.hypot(ay);
+        let lb = bx.hypot(by);
+        if la < 1e-3 || lb < 1e-3 {
+            continue;
+        }
+        let dot = (ax * bx + ay * by) / (la * lb);
+        let cross = (ax * by - ay * bx) / (la * lb);
+        let turn = cross.atan2(dot);
+        net_winding += turn;
+        total_abs_turn += turn.abs();
+
+        // Check both 1-chord sharp corner and 2-chord rounded hairpin (for fast stylus turns)
+        let mut is_sharp = dot < -0.22; // > ~103 deg turn
+        if !is_sharp && i >= 2 && i + 2 < chords.len() {
+            let ax2 = chords[i][0] - chords[i - 2][0];
+            let ay2 = chords[i][1] - chords[i - 2][1];
+            let bx2 = chords[i + 2][0] - chords[i][0];
+            let by2 = chords[i + 2][1] - chords[i][1];
+            let la2 = ax2.hypot(ay2);
+            let lb2 = bx2.hypot(by2);
+            if la2 > 1e-3 && lb2 > 1e-3 {
+                let dot2 = (ax2 * bx2 + ay2 * by2) / (la2 * lb2);
+                if dot2 < -0.35 {
+                    is_sharp = true;
+                }
+            }
+        }
+        if is_sharp && (i as isize - last_sharp_idx) >= 2 {
+            sharp_reversals += 1;
+            last_sharp_idx = i as isize;
+        }
+    }
+
+    // Hard rejection of circles, ovals, spirals, and smooth cursive letters/loops
+    if sharp_reversals < 2 {
+        return false;
+    }
+    let winding_ratio = net_winding.abs() / total_abs_turn.max(1e-3);
+    if net_winding.abs() > 4.0 && winding_ratio > 0.55 && sharp_reversals < 4 {
+        return false;
+    }
+
+    // Measure consecutive-pass overlap along the oscillation axis and perpendicular progression
+    let avg_swing = if passes.is_empty() {
+        0.0
+    } else {
+        passes.iter().map(|&(a, b, _)| b - a).sum::<f64>() / (passes.len() as f64)
+    };
+    let mut overlap_sum = 0.0;
+    let mut overlap_pairs = 0usize;
+    let mut v_step_sum = 0.0;
+    for w in passes.windows(2) {
+        let (a0, a1, av) = w[0];
+        let (b0, b1, bv) = w[1];
+        let inter = (a1.min(b1) - a0.max(b0)).max(0.0);
+        let denom = (a1 - a0).min(b1 - b0).max(1.0);
+        overlap_sum += inter / denom;
+        overlap_pairs += 1;
+        v_step_sum += (bv - av).abs();
+    }
+    let avg_overlap = if overlap_pairs > 0 {
+        overlap_sum / (overlap_pairs as f64)
+    } else {
+        0.0
+    };
+
+    // Hard cursive-word rejection: cursive words march monotonically along the baseline `v`
+    // with low back-and-forth hairpin count.
+    let v_drift = if passes.len() >= 2 {
+        (passes[passes.len() - 1].2 - passes[0].2).abs()
+    } else {
+        0.0
+    };
+    let v_monotonicity = v_drift / v_step_sum.max(1e-3);
+    if v_monotonicity > 0.68 && v_span > u_span * 0.90 && sharp_reversals < 4 {
+        return false;
+    }
+    if v_span > u_span * 1.25 && v_monotonicity > 0.55 && sharp_reversals < 5 {
+        return false;
+    }
+
     // Cap chord count so O(n^2) intersection check stays instant even on huge strokes
-    let max_chords = chords.len().min(64);
+    let max_chords = chords.len().min(72);
     let strict_cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| -> bool {
         let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
             (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
@@ -2565,7 +2638,7 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
         let o4 = orient(c, d, b);
         o1 * o2 < 0.0 && o3 * o4 < 0.0
     };
-    let close_band = (v_span * 0.24).clamp(4.0, 12.0);
+    let close_band = (v_span * 0.25).clamp(4.5, 13.0);
     let mut self_crossings = 0usize;
     let mut close_retraces = 0usize;
     for i in 0..max_chords.saturating_sub(1) {
@@ -2582,28 +2655,34 @@ pub fn is_scribble_erase_gesture(points: &[[f64; 2]]) -> bool {
         }
     }
 
-    // 1. Classic back-and-forth scratch-out (horizontal, diagonal, or vertical):
-    //    >= 4 overlapping passes along the dominant axis, compact perpendicular band
-    let standard_scratch = passes.len() >= 4
-        && avg_overlap >= 0.55
-        && v_span <= u_span * 0.85
-        && (density >= 2.35 || self_crossings >= 1 || close_retraces >= 2);
+    // 1. Classic back-and-forth scratch-out (horizontal, diagonal, or vertical)
+    let standard_scratch = sharp_reversals >= 3
+        && passes.len() >= 3
+        && avg_overlap >= 0.36
+        && density >= 2.15
+        && (self_crossings >= 1 || close_retraces >= 2 || passes.len() >= 4);
 
-    // 2. Quick tight 3-pass Z/back-and-forth scratch-out over a word or stroke
-    let tight_three_pass = passes.len() == 3
-        && avg_swing >= u_span * 0.58
-        && avg_overlap >= 0.65
-        && v_span <= u_span * 0.55
-        && density >= 2.45
-        && (self_crossings >= 1 || close_retraces >= 2 || density >= 2.75);
+    // 2. Quick tight 3-pass Z / back-and-forth scratch-out over a word or stroke
+    let tight_three_pass = sharp_reversals >= 2
+        && passes.len() >= 3
+        && avg_swing >= u_span * 0.45
+        && avg_overlap >= 0.54
+        && v_span <= u_span * 0.72
+        && density >= 2.30
+        && (self_crossings >= 1 || close_retraces >= 2 || density >= 2.65);
 
-    // 3. Dense chaotic/overlapping scribble patch (retracts over itself, low monotonic drift)
-    let dense_patch = passes.len() >= 4
-        && v_monotonicity <= 0.52
-        && self_crossings >= 3
-        && density >= 2.75;
+    // 3. Wide zigzag scratch-out across a word or line (many sharp reversals + dense ink)
+    let zigzag_scratch = sharp_reversals >= 4
+        && density >= 2.55
+        && (self_crossings >= 1 || close_retraces >= 3);
 
-    standard_scratch || tight_three_pass || dense_patch
+    // 4. Dense chaotic/overlapping scribble patch
+    let dense_patch = sharp_reversals >= 3
+        && v_monotonicity <= 0.58
+        && density >= 2.50
+        && (self_crossings >= 2 || close_retraces >= 3);
+
+    standard_scratch || tight_three_pass || zigzag_scratch || dense_patch
 }
 
 fn segments_intersect_2d(
