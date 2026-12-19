@@ -14422,7 +14422,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         <button
                                                             type="button"
                                                             class="wb-seg-btn"
-                                                            style="margin-top: 6px; width: 100%; justify-content: center; gap: 6px;"
                                                             title=label
                                                             aria-label=label
                                                             on:click=move |_| {
@@ -14430,12 +14429,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 spawn_download_media(media.clone(), uid_opt, ctx_toast);
                                                             }
                                                         >
-                                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                                                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                                                                 <polyline points="7 10 12 15 17 10" />
                                                                 <line x1="12" y1="15" x2="12" y2="3" />
                                                             </svg>
-                                                            <span>"Download"</span>
                                                         </button>
                                                     }
                                                 });

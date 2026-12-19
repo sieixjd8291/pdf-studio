@@ -245,6 +245,7 @@ pub fn NotebookLibrary(
     let draft = RwSignal::new(String::new());
     let empty_book_prompt = RwSignal::new(Option::<String>::None);
     let io_menu_open = RwSignal::new(false);
+    let search_open = RwSignal::new(false);
     let create_menu_open = RwSignal::new(false);
     let status_msg = RwSignal::new(Option::<String>::None);
     let status_seq = StoredValue::new(0u64);
@@ -648,24 +649,48 @@ pub fn NotebookLibrary(
                         </button>
                 </div>
 
-                <div class="wb-lib-search">
-                    <Icon kind=IconKind::Search size=14 />
-                    <input
-                        type="text"
-                        placeholder="Search folders, notebooks, pages…"
+                <div class="wb-lib-search-wrap">
+                    <button
+                        type="button"
+                        class=move || if search_open.get() || !search.get().is_empty() { "wb-lib-btn active" } else { "wb-lib-btn" }
+                        title="Search folders, notebooks, pages"
                         aria-label="Search library"
-                        prop:value=move || search.get()
-                        on:input=move |ev| search.set(event_target_value(&ev))
-                    />
-                    {move || (!search.get().is_empty()).then(|| view! {
-                        <button
-                            type="button"
-                            class="wb-tree-mini-btn"
-                            aria-label="Clear search"
-                            on:click=move |_| search.set(String::new())
-                        >
-                            <Icon kind=IconKind::X size=12 />
-                        </button>
+                        aria-expanded=move || search_open.get().to_string()
+                        on:click=move |_| {
+                            io_menu_open.set(false);
+                            create_menu_open.set(false);
+                            search_open.update(|v| *v = !*v);
+                        }
+                    >
+                        <Icon kind=IconKind::Search size=14 />
+                    </button>
+                    {move || search_open.get().then(|| view! {
+                        <div class="wb-lib-search wb-lib-search-popover">
+                            <Icon kind=IconKind::Search size=14 />
+                            <input
+                                type="text"
+                                placeholder="Search folders, notebooks, pages…"
+                                aria-label="Search library"
+                                autofocus=true
+                                prop:value=move || search.get()
+                                on:input=move |ev| search.set(event_target_value(&ev))
+                                on:keydown=move |ev| {
+                                    if ev.key() == "Escape" {
+                                        search_open.set(false);
+                                    }
+                                }
+                            />
+                            {move || (!search.get().is_empty()).then(|| view! {
+                                <button
+                                    type="button"
+                                    class="wb-tree-mini-btn"
+                                    aria-label="Clear search"
+                                    on:click=move |_| search.set(String::new())
+                                >
+                                    <Icon kind=IconKind::X size=12 />
+                                </button>
+                            })}
+                        </div>
                     })}
                 </div>
 
@@ -1703,7 +1728,6 @@ pub fn NotebookLibrary(
                                                         <Icon kind=IconKind::FileText size=16 />
                                                         <span class="wb-lib-card-name">{p.name}</span>
                                                     </div>
-                                                    <span class="wb-lib-card-meta">{format!("{} element(s)", p.elements.len())}</span>
                                                 </div>
                                                 <div class="wb-lib-card-actions">
                                                     <button type="button" class="wb-tree-mini-btn danger" title="Move to Bin" aria-label="Delete quick note" on:click=move |_| {

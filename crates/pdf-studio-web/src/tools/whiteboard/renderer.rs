@@ -782,7 +782,7 @@ pub fn render_page_to_canvas(
     let _ = js_sys::Reflect::set(
         ctx.as_ref(),
         &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
-        &wasm_bindgen::JsValue::from_str("high"),
+        &wasm_bindgen::JsValue::from_str("medium"),
     );
 
     // Background fill synced with PDF Studio theme (pure white / pure black) or explicit custom override
@@ -951,12 +951,26 @@ pub fn render_page_to_canvas(
         if !visible_sheet_ys.is_empty() {
             let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
             let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
-            ctx.save();
-            ctx.begin_path();
-            for &sy in &visible_sheet_ys {
-                ctx.rect(0.0, sy, sheet_w, sheet_h);
+            let needs_clip = visible.iter().any(|el| {
+                let (ex1, ey1, ex2, ey2) = if el.angle.abs() <= 1e-4 {
+                    el.bounds()
+                } else {
+                    rotated_aabb(el)
+                };
+                ex1 < 0.0
+                    || ex2 > sheet_w
+                    || !visible_sheet_ys
+                        .iter()
+                        .any(|&sy| ey1 >= sy && ey2 <= sy + sheet_h)
+            });
+            if needs_clip {
+                ctx.save();
+                ctx.begin_path();
+                for &sy in &visible_sheet_ys {
+                    ctx.rect(0.0, sy, sheet_w, sheet_h);
+                }
+                ctx.clip();
             }
-            ctx.clip();
             for el in &visible {
                 let is_editing = overlay.editing_text_id == Some(el.id.as_str());
                 draw_element(
@@ -1039,7 +1053,9 @@ pub fn render_page_to_canvas(
                         let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
                             &img, full_x, full_y, full_w, full_h,
                         );
-                        ctx.restore();
+            if needs_clip {
+                ctx.restore();
+            }
                         // Re-draw crisp cropped area on top of the ghosted full frame
                         let nw = img.natural_width() as f64;
                         let nh = img.natural_height() as f64;
