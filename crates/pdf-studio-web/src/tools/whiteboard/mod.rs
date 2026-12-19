@@ -187,6 +187,8 @@ struct ActiveFreehandStroke {
     has_hw_pressure: bool,
     last_sample_ms: f64,
     smooth_pressure: f64,
+    glide_x: f64,
+    glide_y: f64,
     hold_converted: bool,
     hold_anchor_sx: f64,
     hold_anchor_sy: f64,
@@ -579,6 +581,8 @@ struct TouchTracker {
     /// Sticky session flag: true once any dedicated stylus pointer has been observed.
     stylus_detected: bool,
     last_pen_ms: u64,
+    /// Kind of most recent pointerdown: 0=none, 1=mouse, 2=finger_touch, 3=stylus, 4=rejected_palm.
+    last_down_kind: u8,
     touch_start_ms: u64,
     touch_start_pos: (f64, f64),
     touch_moved: bool,
@@ -1317,6 +1321,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let is_panning_ui = RwSignal::new(false);
     let show_menu = RwSignal::new(false);
     let show_export_menu = RwSignal::new(false);
+    let export_flyout_top = RwSignal::new(Option::<f64>::None);
     let show_more_tools = RwSignal::new(false);
     let show_zoom_menu = RwSignal::new(false);
     let pen_menu_open = RwSignal::new(false);
@@ -5444,10 +5449,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     ts.saturating_sub(tracker_rc.borrow().last_pen_ms) < POST_PEN_TOUCH_GUARD_MS;
                 let is_palm_contact = is_palm_touch_event(&ev);
                 if pen_active_now || in_post_pen_guard || (pen_mode_now && is_palm_contact) {
-                    tracker_rc.borrow_mut().rejected_pointer_ids.insert(ev_pid);
+                    let mut tr = tracker_rc.borrow_mut();
+                    tr.rejected_pointer_ids.insert(ev_pid);
+                    tr.last_down_kind = 4;
                     return;
                 }
             }
+            tracker_rc.borrow_mut().last_down_kind = if is_stylus {
+                3
+            } else if eff_ptype == "touch" {
+                2
+            } else {
+                1
+            };
 
             // Record stylus detection, pen mode, and provisional touch takeover BEFORE
             // any barrel-button early return so pen presence always protects against palms.
@@ -5897,6 +5911,8 @@ pub fn WhiteboardView() -> impl IntoView {
                         has_hw_pressure,
                         last_sample_ms: start_ts,
                         smooth_pressure: init_p,
+                        glide_x: 0.0,
+                        glide_y: 0.0,
                         hold_converted: false,
                         hold_anchor_sx: sx,
                         hold_anchor_sy: sy,
@@ -6594,6 +6610,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     has_hw_pressure,
                     last_sample_ms: start_ts,
                     smooth_pressure: init_p,
+                    glide_x: 0.0,
+                    glide_y: 0.0,
                     hold_converted: false,
                     hold_anchor_sx: sx,
                     hold_anchor_sy: sy,
@@ -6873,6 +6891,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     let mut tr = tracker_rc.borrow_mut();
                     tr.pointers.remove(&ev_pid);
                     tr.rejected_pointer_ids.insert(ev_pid);
+                    tr.last_down_kind = 4;
                     let remaining = tr.touch_count();
                     match tr.two_finger {
                         TwoFingerState::PendingPair { .. } => {
@@ -7304,15 +7323,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                 return;
                             }
                             let is_pen = active.is_pen;
-                            // Preserve high-frequency coalesced coordinates for `perfect-freehand`
-                            // (`streamline: 0.45`, `smoothing: 0.5`, `thinning: 0.55`) without
-                            // double-smoothing or dropping fast stylus curve inflections.
+                            // Preserve high-frequency coalesced coordinates for stylus while giving
+                            // mouse/touch a velocity-adaptive glide stabilizer (OneNote/Excalidraw feel).
                             let min_screen_px = if is_pen {
                                 0.55_f64
                             } else if is_touch {
-                                1.1_f64
+                                1.35_f64
                             } else {
-                                0.75_f64
+                                1.55_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -7338,8 +7356,27 @@ pub fn WhiteboardView() -> impl IntoView {
                                         rw_x = cx;
                                         rw_y = cy;
                                     }
-                                    let rx = rw_x - origin_x;
-                                    let ry = rw_y - origin_y;
+                                    let raw_rx = rw_x - origin_x;
+                                    let raw_ry = rw_y - origin_y;
+                                    let (rx, ry) = if is_pen {
+                                        active.glide_x = raw_rx;
+                                        active.glide_y = raw_ry;
+                                        (raw_rx, raw_ry)
+                                    } else {
+                                        let raw_step_px = (raw_rx - active.glide_x)
+                                            .hypot(raw_ry - active.glide_y)
+                                            * cam.zoom.max(0.05);
+                                        let alpha = if is_touch {
+                                            (0.55 + (raw_step_px / 28.0).clamp(0.0, 0.23))
+                                                .clamp(0.55, 0.78)
+                                        } else {
+                                            (0.42 + (raw_step_px / 24.0).clamp(0.0, 0.26))
+                                                .clamp(0.42, 0.68)
+                                        };
+                                        active.glide_x += (raw_rx - active.glide_x) * alpha;
+                                        active.glide_y += (raw_ry - active.glide_y) * alpha;
+                                        (active.glide_x, active.glide_y)
+                                    };
                                     if let Some(last) = points.last().copied() {
                                         let world_dist = (rx - last[0]).hypot(ry - last[1]);
                                         let screen_dist = world_dist * cam.zoom.max(0.05);
@@ -7391,7 +7428,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if hold_enabled
                                     && points.len() >= 2
                                     && (hold_shape_timer.get_value().is_none()
-                                        || anchor_drift > 12.0)
+                                        || anchor_drift > 14.0)
                                 {
                                     active.hold_anchor_sx = sx;
                                     active.hold_anchor_sy = sy;
@@ -7408,7 +7445,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 *hold_stroke_id.borrow_mut() = Some(stroke_id);
                                 if let Ok(h) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                                     hold_callback.as_ref().unchecked_ref(),
-                                    1000,
+                                    600,
                                 ) {
                                     hold_shape_timer.set_value(Some(h));
                                 }
@@ -9693,11 +9730,32 @@ pub fn WhiteboardView() -> impl IntoView {
                     on:contextmenu={
                         let suppress_ctx_rc = suppress_next_context_menu.clone();
                         let drag_rc = drag_state.clone();
+                        let tracker_rc = touch_tracker.clone();
+                        let active_fh_ctx = active_freehand.clone();
                         move |ev: web_sys::MouseEvent| {
                             ev.prevent_default();
                             if *suppress_ctx_rc.borrow() {
                                 *suppress_ctx_rc.borrow_mut() = false;
                                 return;
+                            }
+                            if active_fh_ctx.borrow().as_ref().is_some_and(|a| a.is_pen) {
+                                return;
+                            }
+                            {
+                                let tr = tracker_rc.borrow();
+                                let pen_active = tr.pointers.values().any(|(_, _, t)| t == "pen");
+                                if pen_active || tr.last_down_kind == 3 || tr.last_down_kind == 4 {
+                                    return;
+                                }
+                                if tr.last_down_kind == 2 {
+                                    let in_post_pen_guard =
+                                        now_ms().saturating_sub(tr.last_pen_ms) < POST_PEN_TOUCH_GUARD_MS;
+                                    let multi_touch = tr.touch_count() >= 2
+                                        || !matches!(tr.two_finger, TwoFingerState::Idle);
+                                    if in_post_pen_guard || multi_touch {
+                                        return;
+                                    }
+                                }
                             }
                             if matches!(
                                 &*drag_rc.borrow(),
@@ -11871,8 +11929,24 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 }
                                                 aria-haspopup="menu"
                                                 aria-expanded=move || if show_export_menu.get() { "true" } else { "false" }
-                                                on:click=move |_| {
+                                                on:click=move |ev: web_sys::MouseEvent| {
                                                     let _ = pen_menu_open.try_set(false);
+                                                    if let Some(btn) = ev
+                                                        .current_target()
+                                                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                                                    {
+                                                        if let Ok(Some(wrap)) = btn.closest(".wb-menu-wrap") {
+                                                            let btn_rect = btn.get_bounding_client_rect();
+                                                            let wrap_rect = wrap.get_bounding_client_rect();
+                                                            let rel_top = (btn_rect.top() - wrap_rect.top() - 8.0).max(0.0);
+                                                            let win_h = web_sys::window()
+                                                                .and_then(|w| w.inner_height().ok())
+                                                                .and_then(|v| v.as_f64())
+                                                                .unwrap_or(800.0);
+                                                            let max_top = (win_h - wrap_rect.top() - 310.0).max(0.0);
+                                                            let _ = export_flyout_top.try_set(Some(rel_top.min(max_top)));
+                                                        }
+                                                    }
                                                     let _ = show_export_menu.try_update(|v| *v = !*v);
                                                 }
                                             >
@@ -11914,7 +11988,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                 })}
 
                                 {move || (show_menu.get() && show_export_menu.get()).then(|| view! {
-                                    <div class="wb-menu-flyout" role="menu" aria-label="Export & Import">
+                                    <div
+                                        class="wb-menu-flyout wb-menu-flyout-export"
+                                        style=move || {
+                                            export_flyout_top
+                                                .get()
+                                                .map(|t| format!("--flyout-top: {:.0}px;", t))
+                                                .unwrap_or_default()
+                                        }
+                                        role="menu"
+                                        aria-label="Export & Import"
+                                    >
                                         <button
                                             type="button"
                                             class="wb-menu-flyout-back"

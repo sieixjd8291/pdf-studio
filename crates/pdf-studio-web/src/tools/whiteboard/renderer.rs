@@ -3309,6 +3309,21 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         next_pts.push(cur_pts[m - 1]);
         cur_pts = next_pts;
     }
+    // One extra light glide pass for non-pressure (mouse/normal) strokes so curves stay silky
+    if m >= 5 && !has_pressure_variation(pressures) {
+        let mut next_pts = Vec::with_capacity(m);
+        next_pts.push(cur_pts[0]);
+        for i in 1..m - 1 {
+            let prev = cur_pts[i - 1];
+            let cur = cur_pts[i];
+            let next = cur_pts[i + 1];
+            let sx = prev.0 * 0.18 + cur.0 * 0.64 + next.0 * 0.18;
+            let sy = prev.1 * 0.18 + cur.1 * 0.64 + next.1 * 0.18;
+            next_pts.push((sx, sy, cur.2));
+        }
+        next_pts.push(cur_pts[m - 1]);
+        cur_pts = next_pts;
+    }
     cur_pts
 }
 
@@ -3713,12 +3728,14 @@ fn get_perfect_freehand_outline(
     let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
     let has_real_pen_pressure = enable_thinning && has_pressure_variation(pressures);
     let simulate_pressure = enable_thinning && !has_real_pen_pressure;
-    let stroke_pts = pf_get_stroke_points(points, pressures, PF_STREAMLINE, is_complete);
+    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.62 };
+    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.62 };
+    let stroke_pts = pf_get_stroke_points(points, pressures, streamline, is_complete);
     pf_get_stroke_outline_points(
         &stroke_pts,
         base_w,
         thinning,
-        PF_SMOOTHING,
+        smoothing,
         simulate_pressure,
         is_complete,
     )
