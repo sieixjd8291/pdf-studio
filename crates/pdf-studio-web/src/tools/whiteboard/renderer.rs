@@ -1498,6 +1498,8 @@ pub fn render_active_stroke_to_overlay(
     overlay_canvas: &HtmlCanvasElement,
     page: &WhiteboardPage,
     active_el: &WhiteboardElement,
+    predicted_points: &[[f64; 2]],
+    local_bounds_hint: Option<(f64, f64, f64, f64)>,
     css_w: f64,
     css_h: f64,
     dpr: f64,
@@ -1556,7 +1558,7 @@ pub fn render_active_stroke_to_overlay(
         ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));
         set_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
         let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
-        draw_live_freehand(&ctx, active_el, points, pressures, stroke_col);
+        draw_live_freehand(&ctx, active_el, points, pressures, predicted_points, stroke_col);
         ctx.restore();
     } else {
         draw_element(&ctx, active_el, is_dark, None, None, None, false);
@@ -1568,7 +1570,24 @@ pub fn render_active_stroke_to_overlay(
         draw_brush_cursor(&ctx, cur, is_dark);
         OVERLAY_DIRTY_RECT.with(|c| *c.borrow_mut() = None);
     } else {
-        let (wx1, wy1, wx2, wy2) = active_el.bounds();
+        let (mut wx1, mut wy1, mut wx2, mut wy2) = if let Some((lx1, ly1, lx2, ly2)) = local_bounds_hint {
+            (
+                active_el.x + lx1,
+                active_el.y + ly1,
+                active_el.x + lx2,
+                active_el.y + ly2,
+            )
+        } else {
+            active_el.bounds()
+        };
+        for p in predicted_points {
+            let px = active_el.x + p[0];
+            let py = active_el.y + p[1];
+            wx1 = wx1.min(px);
+            wy1 = wy1.min(py);
+            wx2 = wx2.max(px);
+            wy2 = wy2.max(py);
+        }
         let pad = (active_el.style.stroke_width.max(1.0) * page.camera.zoom + 18.0) * dpr;
         let x1 = ((snap_x + wx1 * page.camera.zoom) * dpr - pad).floor().max(0.0);
         let y1 = ((snap_y + wy1 * page.camera.zoom) * dpr - pad).floor().max(0.0);
@@ -3383,7 +3402,7 @@ fn pf_get_stroke_points(
     points: &[[f64; 2]],
     pressures: &[f64],
     streamline: f64,
-    is_complete: bool,
+    _is_complete: bool,
 ) -> Vec<PfStrokePoint> {
     if points.is_empty() {
         return Vec::new();
@@ -3443,7 +3462,7 @@ fn pf_get_stroke_points(
     for i in 1..=max_idx {
         let prev = *stroke_pts.last().unwrap();
         let (rx, ry, rp) = raw[i];
-        let (nx, ny) = if is_complete && i == max_idx {
+        let (nx, ny) = if i == max_idx {
             (rx, ry)
         } else {
             (prev.x + (rx - prev.x) * t, prev.y + (ry - prev.y) * t)
@@ -3965,6 +3984,7 @@ fn draw_live_freehand(
     el: &WhiteboardElement,
     points: &[[f64; 2]],
     pressures: &[f64],
+    predicted_points: &[[f64; 2]],
     stroke_color: &str,
 ) {
     let n = points.len();
@@ -3975,7 +3995,7 @@ fn draw_live_freehand(
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
 
-    if n == 1 {
+    if n == 1 && predicted_points.is_empty() {
         ctx.begin_path();
         let _ = ctx.arc(
             el.x + points[0][0],
@@ -3989,16 +4009,39 @@ fn draw_live_freehand(
         return;
     }
 
+    let combined_pts;
+    let combined_pressures;
+    let (draw_pts, draw_pressures): (&[[f64; 2]], &[f64]) = if !predicted_points.is_empty() {
+        combined_pts = {
+            let mut v = Vec::with_capacity(n + predicted_points.len());
+            v.extend_from_slice(points);
+            v.extend_from_slice(predicted_points);
+            v
+        };
+        let tail_p = pressures.last().copied().unwrap_or(0.5);
+        combined_pressures = {
+            let mut v = Vec::with_capacity(pressures.len() + predicted_points.len());
+            v.extend_from_slice(pressures);
+            for _ in 0..predicted_points.len() {
+                v.push(tail_p);
+            }
+            v
+        };
+        (&combined_pts, &combined_pressures)
+    } else {
+        (points, pressures)
+    };
+
     if matches!(el.style.stroke_style, StrokeStyle::Solid) {
         let enable_thinning = el.style.simulate_pressure;
-        let outline = get_perfect_freehand_outline(points, pressures, base_w, enable_thinning, false);
+        let outline = get_perfect_freehand_outline(draw_pts, draw_pressures, base_w, enable_thinning, false);
         if outline.len() >= 3 {
             draw_pf_polygon_path(ctx, el.x, el.y, &outline, stroke_color);
             return;
         }
     }
 
-    let smooth = smooth_freehand_points(points, pressures);
+    let smooth = smooth_freehand_points(draw_pts, draw_pressures);
     let pts: Vec<(f64, f64)> = smooth.iter().map(|&(x, y, _)| (x, y)).collect();
     draw_centerline_xy(ctx, el.x, el.y, &pts, base_w, stroke_color);
 }
