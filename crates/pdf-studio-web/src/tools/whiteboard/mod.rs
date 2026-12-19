@@ -61,7 +61,7 @@ use renderer::{
     clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
     pan_snapshot_covers_viewport, preload_whiteboard_image, render_active_stroke_to_overlay,
     render_eraser_overlay, render_laser_overlay, render_minimap,
-    render_page_to_canvas, render_pan_preview_from_cache, render_single_element_overlay,
+    render_camera_gesture_preview_from_cache, render_page_to_canvas, render_pan_preview_from_cache, render_single_element_overlay,
     snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
     LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
@@ -1645,7 +1645,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let minimap_drag = StoredValue::new_local(Option::<(f64, f64, f64, f64, (f64, f64, f64))>::None);
     // Reusable offscreen bitmap cache for O(1) GPU-blitted panning & incremental stroke commits
     let pan_cache_canvas = StoredValue::new_local(Option::<HtmlCanvasElement>::None);
-    let pan_cache_origin = StoredValue::new_local(Option::<(f64, f64)>::None);
+    let pan_cache_origin = StoredValue::new_local(Option::<(f64, f64, f64)>::None);
     // Signature: (page_id, cam_x_i64, cam_y_i64, zoom_i64, target_w, target_h, is_dark)
     let scene_cache_sig = StoredValue::new_local(Option::<(String, i64, i64, i64, u32, u32, bool)>::None);
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
@@ -3617,19 +3617,56 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             })),
                         };
-                        let blitted_pan = if matches!(&*drag_inner.borrow(), DragAction::Pan { .. })
+                        let in_pan_or_pinch = matches!(
+                            &*drag_inner.borrow(),
+                            DragAction::Pan { .. } | DragAction::Pinch { .. }
+                        );
+                        let in_wheel_gesture = wheel_sync_timer.get_value().is_some();
+                        let nb_camera_gesture = page.is_notebook_mode()
+                            && (in_pan_or_pinch || in_wheel_gesture)
+                            && sel.is_empty()
+                            && laser_snap.is_empty()
+                            && eraser_snap.is_empty()
+                            && edit_id.is_none()
+                            && crop_id.is_none();
+                        let blitted_pan = if nb_camera_gesture {
+                            if let Some((orig_x, orig_y, orig_zoom)) = pan_cache_origin.get_value() {
+                                let ratio = page.camera.zoom / orig_zoom.max(1e-4);
+                                let dx = (page.camera.x - ratio * orig_x).abs();
+                                let dy = (page.camera.y - ratio * orig_y).abs();
+                                if (0.55..=1.85).contains(&ratio)
+                                    && dx <= css_w * 0.48
+                                    && dy <= css_h * 0.48
+                                {
+                                    pan_cache_canvas.with_value(|cache_opt| {
+                                        cache_opt.as_ref().is_some_and(|cache| {
+                                            render_camera_gesture_preview_from_cache(
+                                                canvas_el, cache, page, orig_x, orig_y, orig_zoom,
+                                                css_w, css_h, dpr, dark,
+                                            )
+                                        })
+                                    })
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else if matches!(&*drag_inner.borrow(), DragAction::Pan { .. })
                             && sel.is_empty()
                             && laser_snap.is_empty()
                             && eraser_snap.is_empty()
                             && edit_id.is_none()
                             && crop_id.is_none()
                         {
-                            if let Some((orig_x, orig_y)) = pan_cache_origin.get_value() {
+                            if let Some((orig_x, orig_y, orig_zoom)) = pan_cache_origin.get_value() {
                                 let dx_css = page.camera.x - orig_x;
                                 let dy_css = page.camera.y - orig_y;
-                                if pan_snapshot_covers_viewport(
-                                    page, orig_x, orig_y, dx_css, dy_css, css_w, css_h,
-                                ) {
+                                if (page.camera.zoom - orig_zoom).abs() < 1e-4
+                                    && pan_snapshot_covers_viewport(
+                                        page, orig_x, orig_y, dx_css, dy_css, css_w, css_h,
+                                    )
+                                {
                                     pan_cache_canvas.with_value(|cache_opt| {
                                         cache_opt.as_ref().is_some_and(|cache| {
                                             render_pan_preview_from_cache(
@@ -3649,8 +3686,28 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
                         if !blitted_pan {
                             render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                            pan_cache_origin.set_value(None);
-                            scene_cache_sig.set_value(None);
+                            if nb_camera_gesture {
+                                pan_cache_canvas.update_value(|cache| {
+                                    snapshot_canvas_to_cache(canvas_el, cache);
+                                });
+                                pan_cache_origin.set_value(Some((
+                                    page.camera.x,
+                                    page.camera.y,
+                                    page.camera.zoom,
+                                )));
+                                scene_cache_sig.set_value(Some((
+                                    page.id.clone(),
+                                    (page.camera.x * 100.0).round() as i64,
+                                    (page.camera.y * 100.0).round() as i64,
+                                    (page.camera.zoom * 1000.0).round() as i64,
+                                    canvas_el.width(),
+                                    canvas_el.height(),
+                                    dark,
+                                )));
+                            } else {
+                                pan_cache_origin.set_value(None);
+                                scene_cache_sig.set_value(None);
+                            }
                         }
                         let camera_gesture = is_panning || wheel_sync_timer.get_value().is_some();
                         if !camera_gesture {
@@ -6082,7 +6139,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         });
                         scene_cache_sig.set_value(Some(want_sig));
                     }
-                    pan_cache_origin.set_value(Some((cam_x, cam_y)));
+                    pan_cache_origin.set_value(Some((cam_x, cam_y, cam_zoom)));
                 }
                 *drag_rc.borrow_mut() = DragAction::Pan {
                     pointer_id: ev_pid,
@@ -7248,7 +7305,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         });
                         scene_cache_sig.set_value(Some(want_sig));
                     }
-                    pan_cache_origin.set_value(Some((cam_x, cam_y)));
+                    pan_cache_origin.set_value(Some((cam_x, cam_y, cam_zoom)));
                     *drag_rc.borrow_mut() = DragAction::Pan {
                         pointer_id: ev_pid,
                         start_sx: sx,
@@ -9262,6 +9319,8 @@ pub fn WhiteboardView() -> impl IntoView {
         let unmounted_w = Arc::clone(&is_unmounted);
         let wheel_sync_cb: Rc<Closure<dyn FnMut()>> = Rc::new(Closure::new(move || {
             wheel_sync_timer.set_value(None);
+            pan_cache_origin.set_value(None);
+            scene_cache_sig.set_value(None);
             if unmounted_w.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
@@ -9332,6 +9391,30 @@ pub fn WhiteboardView() -> impl IntoView {
                         cz = nz;
                     }
                 }
+                if is_nb {
+                    if pan_cache_origin.get_value().is_none() {
+                        let dark = is_dark.try_get_untracked().unwrap_or(false);
+                        let want_sig = (
+                            page_id.clone(),
+                            (base_x * 100.0).round() as i64,
+                            (base_y * 100.0).round() as i64,
+                            (base_z * 1000.0).round() as i64,
+                            canvas.width(),
+                            canvas.height(),
+                            dark,
+                        );
+                        if scene_cache_sig.get_value().as_ref() != Some(&want_sig) {
+                            pan_cache_canvas.update_value(|cache| {
+                                snapshot_canvas_to_cache(&canvas, cache);
+                            });
+                            scene_cache_sig.set_value(Some(want_sig));
+                        }
+                        pan_cache_origin.set_value(Some((base_x, base_y, base_z)));
+                    }
+                } else {
+                    pan_cache_origin.set_value(None);
+                    scene_cache_sig.set_value(None);
+                }
                 *pending_cam_w.lock().unwrap() = Some(PendingCameraUpdate {
                     page_id,
                     owner: CameraUpdateOwner::Wheel,
@@ -9339,10 +9422,6 @@ pub fn WhiteboardView() -> impl IntoView {
                     y: cy,
                     zoom: cz,
                 });
-                if zoom_gesture || !is_nb {
-                    pan_cache_origin.set_value(None);
-                    scene_cache_sig.set_value(None);
-                }
             }
             redraw();
             if let Some(win) = web_sys::window() {

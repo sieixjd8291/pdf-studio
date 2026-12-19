@@ -1388,6 +1388,75 @@ pub fn render_pan_preview_from_cache(
     true
 }
 
+/// Ultra-fast O(1) GPU-blitted affine preview for notebook pan, scroll, pinch, and wheel zoom:
+/// transforms the cached scene bitmap from `(orig_x, orig_y, orig_zoom)` to `page.camera`
+/// with zero stroke tessellation, sorting, or clipping. A single crisp settle render runs
+/// once the gesture finishes or when pan/zoom exceeds the cache window.
+pub fn render_camera_gesture_preview_from_cache(
+    canvas: &HtmlCanvasElement,
+    cache: &HtmlCanvasElement,
+    page: &WhiteboardPage,
+    orig_x: f64,
+    orig_y: f64,
+    orig_zoom: f64,
+    css_w: f64,
+    css_h: f64,
+    dpr: f64,
+    is_dark: bool,
+) -> bool {
+    if orig_zoom <= 1e-4 {
+        return false;
+    }
+    let target_w = (css_w * dpr).round().max(1.0) as u32;
+    let target_h = (css_h * dpr).round().max(1.0) as u32;
+    if cache.width() != target_w || cache.height() != target_h {
+        return false;
+    }
+    if canvas.width() != target_w {
+        canvas.set_width(target_w);
+    }
+    if canvas.height() != target_h {
+        canvas.set_height(target_h);
+    }
+    let Ok(Some(raw_ctx)) = canvas.get_context("2d") else {
+        return false;
+    };
+    let Ok(ctx) = raw_ctx.dyn_into::<CanvasRenderingContext2d>() else {
+        return false;
+    };
+    let bg = if page.is_notebook_mode() {
+        if is_dark {
+            "#0d1016"
+        } else {
+            "#e8edf3"
+        }
+    } else if is_dark {
+        "#000000"
+    } else {
+        "#ffffff"
+    };
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.set_fill_style_str(bg);
+    ctx.fill_rect(0.0, 0.0, target_w as f64, target_h as f64);
+    let ratio = page.camera.zoom / orig_zoom;
+    let ox = (page.camera.x - ratio * orig_x) * dpr;
+    let oy = (page.camera.y - ratio * orig_y) * dpr;
+    if (ratio - 1.0).abs() < 1e-4 {
+        let _ = ctx.draw_image_with_html_canvas_element(cache, ox.round(), oy.round());
+    } else {
+        ctx.set_image_smoothing_enabled(true);
+        let _ = js_sys::Reflect::set(
+            ctx.as_ref(),
+            &wasm_bindgen::JsValue::from_str("imageSmoothingQuality"),
+            &wasm_bindgen::JsValue::from_str("low"),
+        );
+        let dw = (target_w as f64) * ratio;
+        let dh = (target_h as f64) * ratio;
+        let _ = ctx.draw_image_with_html_canvas_element_and_dw_and_dh(cache, ox, oy, dw, dh);
+    }
+    true
+}
+
 /// Fast-path O(1) frame renderer for active freehand strokes: blits the cached
 /// scene bitmap and draws only the in-progress stroke + brush cursor.
 #[allow(dead_code)]
