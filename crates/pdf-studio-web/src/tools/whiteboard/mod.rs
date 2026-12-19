@@ -7404,14 +7404,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                 return;
                             }
                             let is_pen = active.is_pen;
-                            // Preserve high-frequency coalesced coordinates for stylus while giving
-                            // mouse/touch a velocity-adaptive glide stabilizer (OneNote/Excalidraw feel).
+                            // Preserve direct high-frequency coordinates for stylus & mouse (let
+                            // perfect-freehand smooth once without stoppage/lag); keep light EMA for touch.
                             let min_screen_px = if is_pen {
                                 0.55_f64
                             } else if is_touch {
-                                1.35_f64
+                                1.25_f64
                             } else {
-                                1.55_f64
+                                0.65_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -7439,7 +7439,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     let raw_rx = rw_x - origin_x;
                                     let raw_ry = rw_y - origin_y;
-                                    let (rx, ry) = if is_pen {
+                                    let (rx, ry) = if is_pen || !is_touch {
                                         active.glide_x = raw_rx;
                                         active.glide_y = raw_ry;
                                         (raw_rx, raw_ry)
@@ -7447,13 +7447,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let raw_step_px = (raw_rx - active.glide_x)
                                             .hypot(raw_ry - active.glide_y)
                                             * cam.zoom.max(0.05);
-                                        let alpha = if is_touch {
-                                            (0.55 + (raw_step_px / 28.0).clamp(0.0, 0.23))
-                                                .clamp(0.55, 0.78)
-                                        } else {
-                                            (0.42 + (raw_step_px / 24.0).clamp(0.0, 0.26))
-                                                .clamp(0.42, 0.68)
-                                        };
+                                        let alpha = (0.58 + (raw_step_px / 28.0).clamp(0.0, 0.24))
+                                            .clamp(0.58, 0.82);
                                         active.glide_x += (raw_rx - active.glide_x) * alpha;
                                         active.glide_y += (raw_ry - active.glide_y) * alpha;
                                         (active.glide_x, active.glide_y)
@@ -7562,13 +7557,12 @@ pub fn WhiteboardView() -> impl IntoView {
                         if changed || ptype != "touch" {
                             let ev_ts = ev.time_stamp();
                             let paint_sync = changed
+                                && !is_touch
                                 && active_fh_rc.borrow_mut().as_mut().is_some_and(|a| {
-                                    if !a.is_pen {
-                                        return false;
-                                    }
+                                    let min_interval = if a.is_pen { 1.5 } else { 3.0 };
                                     let due = !ev_ts.is_finite()
                                         || a.last_live_draw_ms == 0.0
-                                        || (ev_ts - a.last_live_draw_ms) >= 1.5;
+                                        || (ev_ts - a.last_live_draw_ms) >= min_interval;
                                     if due && ev_ts.is_finite() {
                                         a.last_live_draw_ms = ev_ts;
                                     }

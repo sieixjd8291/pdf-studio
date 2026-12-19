@@ -872,11 +872,13 @@ pub fn render_page_to_canvas(
             }
             visible_sheet_ys.push(sy);
 
-            // Fast flat layered paper elevation (avoids expensive Canvas2D shadowBlur Gaussian stalls)
-            ctx.set_fill_style_str(shadow_outer);
-            ctx.fill_rect(3.0, sy + 5.0, sheet_w, sheet_h);
-            ctx.set_fill_style_str(shadow_inner);
-            ctx.fill_rect(1.0, sy + 2.0, sheet_w, sheet_h);
+            // Fast flat layered paper elevation (skip at far zoom where invisible)
+            if z >= 0.35 {
+                ctx.set_fill_style_str(shadow_outer);
+                ctx.fill_rect(3.0, sy + 5.0, sheet_w, sheet_h);
+                ctx.set_fill_style_str(shadow_inner);
+                ctx.fill_rect(1.0, sy + 2.0, sheet_w, sheet_h);
+            }
 
             ctx.set_fill_style_str(bg);
             ctx.fill_rect(0.0, sy, sheet_w, sheet_h);
@@ -885,7 +887,7 @@ pub fn render_page_to_canvas(
             ctx.set_line_width(1.0 / page.camera.zoom.max(0.25));
             ctx.stroke_rect(0.0, sy, sheet_w, sheet_h);
 
-            if page.grid_enabled {
+            if page.grid_enabled && step * z >= 6.0 {
                 ctx.save();
                 ctx.set_stroke_style_str(grid_col);
                 ctx.set_line_width(0.8 / page.camera.zoom.max(0.25));
@@ -906,13 +908,15 @@ pub fn render_page_to_canvas(
                 ctx.restore();
             }
 
-            ctx.save();
-            ctx.set_fill_style_str(num_col);
-            ctx.set_font("500 11px Inter, system-ui, sans-serif");
-            ctx.set_text_align("right");
-            ctx.set_text_baseline("bottom");
-            let _ = ctx.fill_text(&format!("Page {}", idx + 1), sheet_w - 18.0, sy + sheet_h - 12.0);
-            ctx.restore();
+            if 11.0 * z >= 4.5 {
+                ctx.save();
+                ctx.set_fill_style_str(num_col);
+                ctx.set_font("500 11px Inter, system-ui, sans-serif");
+                ctx.set_text_align("right");
+                ctx.set_text_baseline("bottom");
+                let _ = ctx.fill_text(&format!("Page {}", idx + 1), sheet_w - 18.0, sy + sheet_h - 12.0);
+                ctx.restore();
+            }
         }
     }
 
@@ -931,8 +935,9 @@ pub fn render_page_to_canvas(
             continue;
         }
         let stroke_px = (el.style.stroke_width * z).max(0.0);
-        if ((ex2 - ex1) * z + stroke_px) < 0.6
-            && ((ey2 - ey1) * z + stroke_px) < 0.6
+        let min_vis_px = if z < 0.65 { 1.15 } else { 0.6 };
+        if ((ex2 - ex1) * z + stroke_px) < min_vis_px
+            && ((ey2 - ey1) * z + stroke_px) < min_vis_px
             && !overlay.selected_ids.contains(&el.id)
         {
             continue;
@@ -3341,21 +3346,6 @@ pub fn smooth_freehand_points(points: &[[f64; 2]], pressures: &[f64]) -> Vec<(f6
         next_pts.push(cur_pts[m - 1]);
         cur_pts = next_pts;
     }
-    // One extra light glide pass for non-pressure (mouse/normal) strokes so curves stay silky
-    if m >= 5 && !has_pressure_variation(pressures) {
-        let mut next_pts = Vec::with_capacity(m);
-        next_pts.push(cur_pts[0]);
-        for i in 1..m - 1 {
-            let prev = cur_pts[i - 1];
-            let cur = cur_pts[i];
-            let next = cur_pts[i + 1];
-            let sx = prev.0 * 0.18 + cur.0 * 0.64 + next.0 * 0.18;
-            let sy = prev.1 * 0.18 + cur.1 * 0.64 + next.1 * 0.18;
-            next_pts.push((sx, sy, cur.2));
-        }
-        next_pts.push(cur_pts[m - 1]);
-        cur_pts = next_pts;
-    }
     cur_pts
 }
 
@@ -3760,8 +3750,8 @@ fn get_perfect_freehand_outline(
     let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
     let has_real_pen_pressure = enable_thinning && has_pressure_variation(pressures);
     let simulate_pressure = enable_thinning && !has_real_pen_pressure;
-    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.62 };
-    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.62 };
+    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.48 };
+    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.50 };
     let stroke_pts = pf_get_stroke_points(points, pressures, streamline, is_complete);
     pf_get_stroke_outline_points(
         &stroke_pts,
@@ -4101,6 +4091,32 @@ fn draw_smooth_freehand(
         );
         ctx.set_fill_style_str(stroke_color);
         ctx.fill();
+        return;
+    }
+
+    // Zoom-out LOD fast-path: when zoomed far out (< 0.52), stroke a decimated polyline
+    // instead of filling full-resolution Path2D bezier outlines across hundreds of writings.
+    let zoom = CURRENT_RENDER_ZOOM.with(|c| c.get());
+    if zoom < 0.52 && n > 10 {
+        let min_step = 2.0 / zoom.max(0.06);
+        let min_step_sq = min_step * min_step;
+        ctx.begin_path();
+        let mut prev = points[0];
+        ctx.move_to(el.x + prev[0], el.y + prev[1]);
+        for i in 1..n - 1 {
+            let cur = points[i];
+            let dx = cur[0] - prev[0];
+            let dy = cur[1] - prev[1];
+            if dx * dx + dy * dy >= min_step_sq {
+                ctx.line_to(el.x + cur[0], el.y + cur[1]);
+                prev = cur;
+            }
+        }
+        let last = points[n - 1];
+        ctx.line_to(el.x + last[0], el.y + last[1]);
+        ctx.set_stroke_style_str(stroke_color);
+        ctx.set_line_width(base_w);
+        ctx.stroke();
         return;
     }
 
