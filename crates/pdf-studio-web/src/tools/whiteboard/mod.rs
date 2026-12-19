@@ -1029,6 +1029,51 @@ fn pointer_client_xy(ev: &web_sys::PointerEvent) -> (f64, f64) {
     (cx, cy)
 }
 
+/// Layout-aware minimum zoom (maximum zoom-out) for notebook mode so sheets never
+/// shrink into tiny multi-page soup. Fits sheet width on portrait tablets/phones
+/// and uses a balanced fit-width/height floor on landscape/desktop layouts.
+fn notebook_min_zoom(stage_w: f64, stage_h: f64) -> f64 {
+    let w = stage_w.max(1.0);
+    let h = stage_h.max(1.0);
+    let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH;
+    let sheet_h = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT;
+    if h >= w {
+        ((w - 24.0) / sheet_w).clamp(0.35, 1.0)
+    } else {
+        let fit_w = (w - 48.0) / sheet_w;
+        let fit_h = (h - 48.0) / sheet_h;
+        fit_w.min(fit_h).clamp(0.35, 1.0)
+    }
+}
+
+/// Clamps notebook camera zoom and pan bounds against the active viewport layout.
+/// Centers the sheet horizontally when narrower than the viewport; otherwise keeps
+/// horizontal/vertical edges reachable with a small margin.
+fn clamp_notebook_camera(
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    stage_w: f64,
+    stage_h: f64,
+    total_h: f64,
+) -> (f64, f64, f64) {
+    let w = stage_w.max(1.0);
+    let h = stage_h.max(1.0);
+    let z = cz.clamp(notebook_min_zoom(w, h), 6.0);
+    let sheet_w = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_WIDTH * z;
+    let clamped_x = if sheet_w <= w {
+        (w - sheet_w) * 0.5
+    } else {
+        let margin = 32.0;
+        let min_x = w - sheet_w - margin;
+        cx.clamp(min_x, margin)
+    };
+    let total_px = total_h * z;
+    let min_y = -(total_px - h * 0.35).max(0.0);
+    let clamped_y = cy.clamp(min_y, 64.0);
+    (clamped_x, clamped_y, z)
+}
+
 /// Safely extracts high-frequency coalesced pointer samples (120Hz-240Hz mouse/stylus/touch)
 /// using `PointerEvent.getCoalescedEvents()` when supported by the browser.
 /// Filters out duplicate, non-finite, out-of-order, or bogus `(0, 0)` / spike Android samples.
@@ -1052,7 +1097,7 @@ fn extract_coalesced_samples(
         let clean_p = if p.is_finite() { p } else { 0.5 };
         if let Some(&(px, py, _, prev_ts)) = out.last() {
             let d = (sx - px).hypot(sy - py);
-            if d < 0.45 {
+            if d < 0.15 {
                 return;
             }
             let mono_ts = if ts.is_finite() && ts >= prev_ts {
@@ -1101,7 +1146,7 @@ fn extract_coalesced_samples(
         push_clean(&mut out, ev_sx, ev_sy, ev_p, ev_ts);
     } else if let Some(&(lx, ly, _, _)) = out.last() {
         // Ensure the parent PointerEvent tip is not dropped by Android WebView coalescing
-        if (ev_sx - lx).hypot(ev_sy - ly) >= 0.45 {
+        if (ev_sx - lx).hypot(ev_sy - ly) >= 0.15 {
             push_clean(&mut out, ev_sx, ev_sy, ev_p, ev_ts);
         }
     }
@@ -7407,11 +7452,11 @@ pub fn WhiteboardView() -> impl IntoView {
                             // Preserve direct high-frequency coordinates for stylus & mouse (let
                             // perfect-freehand smooth once without stoppage/lag); keep light EMA for touch.
                             let min_screen_px = if is_pen {
-                                0.55_f64
+                                0.20_f64
                             } else if is_touch {
-                                1.25_f64
+                                0.60_f64
                             } else {
-                                0.65_f64
+                                0.25_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -9227,7 +9272,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let Some(canvas) = canvas_ref.get_untracked() else {
                 return;
             };
-            let Some((rect_left, rect_top, _vw, vh)) = measure_canvas_rect(&canvas, &rect_rc) else {
+            let Some((rect_left, rect_top, vw, vh)) = measure_canvas_rect(&canvas, &rect_rc) else {
                 return;
             };
             let sx = ev.client_x() as f64 - rect_left;
@@ -9265,18 +9310,26 @@ pub fn WhiteboardView() -> impl IntoView {
                 if zoom_gesture {
                     let step = (-dy * 0.0022).clamp(-0.22, 0.22);
                     let factor = step.exp();
-                    let new_z = (cz * factor).clamp(0.1, 6.0);
+                    let min_z = if is_nb { notebook_min_zoom(vw, vh) } else { 0.1 };
+                    let new_z = (cz * factor).clamp(min_z, 6.0);
                     let ratio = new_z / cz;
                     cx = sx - (sx - cx) * ratio;
                     cy = sy - (sy - cy) * ratio;
                     cz = new_z;
+                    if is_nb {
+                        let (nx, ny, nz) = clamp_notebook_camera(cx, cy, cz, vw, vh, nb_total_h);
+                        cx = nx;
+                        cy = ny;
+                        cz = nz;
+                    }
                 } else {
                     cx -= dx;
                     cy -= dy;
                     if is_nb {
-                        let total_h = nb_total_h * cz;
-                        let min_y = -(total_h - vh * 0.35).max(0.0);
-                        cy = cy.clamp(min_y, 64.0);
+                        let (nx, ny, nz) = clamp_notebook_camera(cx, cy, cz, vw, vh, nb_total_h);
+                        cx = nx;
+                        cy = ny;
+                        cz = nz;
                     }
                 }
                 *pending_cam_w.lock().unwrap() = Some(PendingCameraUpdate {
@@ -9286,9 +9339,11 @@ pub fn WhiteboardView() -> impl IntoView {
                     y: cy,
                     zoom: cz,
                 });
+                if zoom_gesture || !is_nb {
+                    pan_cache_origin.set_value(None);
+                    scene_cache_sig.set_value(None);
+                }
             }
-            pan_cache_origin.set_value(None);
-            scene_cache_sig.set_value(None);
             redraw();
             if let Some(win) = web_sys::window() {
                 if let Some(prev) = wheel_sync_timer.get_value() {

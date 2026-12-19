@@ -1606,7 +1606,7 @@ pub fn render_active_stroke_to_overlay(
             wx2 = wx2.max(px);
             wy2 = wy2.max(py);
         }
-        let pad = (active_el.style.stroke_width.max(1.0) * page.camera.zoom + 18.0) * dpr;
+        let pad = (active_el.style.stroke_width.max(1.0) * page.camera.zoom + 10.0) * dpr;
         let x1 = ((snap_x + wx1 * page.camera.zoom) * dpr - pad).floor().max(0.0);
         let y1 = ((snap_y + wy1 * page.camera.zoom) * dpr - pad).floor().max(0.0);
         let x2 = ((snap_x + wx2 * page.camera.zoom) * dpr + pad)
@@ -3512,7 +3512,11 @@ fn pf_get_stroke_outline_points(
     }
 
     let total_length = pts[n - 1].running_length;
-    let min_distance = (size * smoothing).powi(2);
+    let min_distance = if total_length < size * 6.0 {
+        (size * smoothing * 0.35).powi(2)
+    } else {
+        (size * smoothing).powi(2)
+    };
 
     let mut prev_pressure = pts[0].pressure;
     let sim_scale = (size * 0.65).max(1.5);
@@ -3529,7 +3533,7 @@ fn pf_get_stroke_outline_points(
     let mut radius = pf_get_stroke_radius(size, thinning, pts[n - 1].pressure);
 
     // Very short stroke / single tap dot: render a crisp 13-vertex circular polygon
-    if n < 2 || total_length <= radius * 2.0 {
+    if n < 2 || total_length <= radius * 0.65 {
         let first = pts[0];
         let r = pf_get_stroke_radius(size, thinning, if simulate_pressure { 0.5 } else { first.pressure });
         let mut circle = Vec::with_capacity(13);
