@@ -6017,10 +6017,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   height: 100%;
   display: block;
   touch-action: none;
-  contain: strict;
+  contain: layout style;
 }
 .wb-overlay-canvas {
-  will-change: contents;
+  background: transparent;
 }
 .wb-dom-cursor {
   position: absolute;
