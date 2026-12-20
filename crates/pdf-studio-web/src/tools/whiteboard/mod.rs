@@ -2223,18 +2223,24 @@ pub fn WhiteboardView() -> impl IntoView {
         });
     };
 
-    let flush_before_unload = move || {
-        if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
-        if let Some(win) = web_sys::window() {
-            if let Some(prev) = persist_timer.get_value() {
-                win.clear_timeout_with_handle(prev);
-                persist_timer.set_value(None);
+    let flush_before_unload = {
+        let flush_persist_now = flush_persist_now.clone();
+        move || {
+            if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = persist_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                    persist_timer.set_value(None);
+                }
+            }
+            if !local_dirty.get_value() {
+                return;
+            }
+            let _ = notebook.try_with_untracked(save_chunks);
+            if auth.user.try_get_untracked().flatten().is_some() && !upload_in_flight.get_value() {
+                flush_persist_now(local_dirty_rev.get_value(), false);
             }
         }
-        if !local_dirty.get_value() {
-            return;
-        }
-        let _ = notebook.try_with_untracked(save_chunks);
     };
 
     let schedule_persist = {
@@ -2267,7 +2273,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
                                 retry_cb.as_ref().unchecked_ref(),
-                                400,
+                                250,
                             ) {
                                 persist_timer.set_value(Some(h));
                             }
@@ -2277,7 +2283,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = 180;
+                let debounce_ms = 120;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
