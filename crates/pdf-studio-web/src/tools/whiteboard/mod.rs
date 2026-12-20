@@ -1583,16 +1583,23 @@ pub fn WhiteboardView() -> impl IntoView {
     });
     macro_rules! update_tool_style {
         ($f:expr) => {{
-            let f = $f;
-            if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
-                let _ = highlighter_style.try_update(|s| {
-                    f(s);
-                    s.is_highlighter = true;
-                    s.simulate_pressure = false;
-                });
-            } else {
-                let _ = default_style.try_update(f);
+            fn apply_tool_style<F: FnOnce(&mut ElementStyle)>(
+                active_tool: RwSignal<WhiteboardTool>,
+                highlighter_style: RwSignal<ElementStyle>,
+                default_style: RwSignal<ElementStyle>,
+                f: F,
+            ) {
+                if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
+                    let _ = highlighter_style.try_update(|s| {
+                        f(s);
+                        s.is_highlighter = true;
+                        s.simulate_pressure = false;
+                    });
+                } else {
+                    let _ = default_style.try_update(f);
+                }
             }
+            apply_tool_style(active_tool, highlighter_style, default_style, $f);
         }};
     }
     let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
