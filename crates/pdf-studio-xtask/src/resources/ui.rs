@@ -9115,7 +9115,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   display: none;
 }
 
-@media (max-width: 560px), (max-width: 960px) and (orientation: landscape) {
+@media (max-width: 560px), (max-width: 960px) and (max-height: 540px) and (orientation: landscape) {
   .wb-dock,
   .wb-props,
   .wb-eraser-bar,
