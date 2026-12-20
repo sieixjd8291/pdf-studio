@@ -1328,7 +1328,9 @@ fn copy_png_data_url_to_clipboard(
         }
     }
     copy_text_to_clipboard(data_url);
-    let _ = ctx_toast.try_set(Some(success_msg.to_string()));
+    let _ = ctx_toast.try_set(Some(
+        "PNG clipboard image unsupported; copied PNG data URL instead".to_string(),
+    ));
 }
 
 #[component]
