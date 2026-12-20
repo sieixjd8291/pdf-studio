@@ -1398,11 +1398,38 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let selected_ids = RwSignal::new(HashSet::<String>::new());
     let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PhonePopover {
+        None,
+        StrokeColor,
+        BgColor,
+        StyleProps,
+        ArrowHeads,
+        ArrowRoute,
+        FontFamily,
+        FontSize,
+        Actions,
+        ToolGroupSelect,
+        ToolGroupInk,
+        ToolGroupShape,
+        ToolGroupLine,
+    }
+    let phone_popover = RwSignal::new(PhonePopover::None);
     let last_ink_tool = RwSignal::new(WhiteboardTool::Pencil);
+    let last_shape_tool = RwSignal::new(WhiteboardTool::Rectangle);
+    let last_line_tool = RwSignal::new(WhiteboardTool::Arrow);
     let switch_tool = move |target: WhiteboardTool| {
         stylus_temp_prev_tool.set_value(None);
+        let _ = phone_popover.try_set(PhonePopover::None);
         if matches!(target, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
             let _ = last_ink_tool.try_set(target.clone());
+        } else if matches!(
+            target,
+            WhiteboardTool::Rectangle | WhiteboardTool::Diamond | WhiteboardTool::Ellipse
+        ) {
+            let _ = last_shape_tool.try_set(target.clone());
+        } else if matches!(target, WhiteboardTool::Arrow | WhiteboardTool::Line) {
+            let _ = last_line_tool.try_set(target.clone());
         }
         let cur = active_tool
             .try_get_untracked()
@@ -5297,6 +5324,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = show_zoom_menu.try_set(false);
                         let _ = context_menu.try_set(None);
                         let _ = open_color_popover.try_set(None);
+                        let _ = phone_popover.try_set(PhonePopover::None);
                         return;
                     }
 
@@ -6146,6 +6174,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = show_more_tools.try_set(false);
             let _ = show_zoom_menu.try_set(false);
             let _ = open_color_popover.try_set(None);
+            let _ = phone_popover.try_set(PhonePopover::None);
             if editing_text.try_get_untracked().flatten().is_some() {
                 commit_txt();
             }
@@ -10269,6 +10298,19 @@ pub fn WhiteboardView() -> impl IntoView {
     let grp_for_ctx = toggle_group.clone();
     let lck_for_ctx = toggle_lock.clone();
     let z_for_ctx = adjust_z_order.clone();
+    let persist_for_phone = Arc::clone(&persist_notebook);
+    let req_pdf_for_phone = Arc::clone(&request_pdf_page_render);
+    let upd_for_phone = update_selected_elements.clone();
+    let prev_for_phone = preview_selected_elements.clone();
+    let commit_for_phone = commit_slider_drag.clone();
+    let z_for_phone = adjust_z_order.clone();
+    let al_for_phone = align_selected.clone();
+    let grp_for_phone = toggle_group.clone();
+    let lck_for_phone = toggle_lock.clone();
+    let dup_for_phone = duplicate_selected.clone();
+    let del_for_phone = delete_selected.clone();
+    let undo_for_phone = do_undo.clone();
+    let redo_for_phone = do_redo.clone();
 
     // Keep canvas sized & redrawn when entering Editor, and return to Library if sync removes all pages.
     Effect::new(move |_| {
@@ -10461,6 +10503,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = show_more_tools.try_set(false);
                             let _ = show_zoom_menu.try_set(false);
                             let _ = open_color_popover.try_set(None);
+                            let _ = phone_popover.try_set(PhonePopover::None);
                             let Some(canvas) = canvas_ref.get_untracked() else {
                                 return;
                             };
@@ -15246,7 +15289,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         ><Icon kind=IconKind::Plus size=14 /></button>
                     </div>
 
-                    <div class="wb-pill-group">
+                    <div class="wb-pill-group wb-undo-redo-group">
                         <button
                             type="button"
                             class="wb-ctrl-btn"
@@ -15529,6 +15572,49 @@ pub fn WhiteboardView() -> impl IntoView {
                         <div class="wb-menu-section-label">"More tools"</div>
                         <button
                             type="button"
+                            class=move || if tool_locked.get() { "wb-menu-item wb-phone-only-item active" } else { "wb-menu-item wb-phone-only-item" }
+                            on:click=move |_| {
+                                let mut now_locked = false;
+                                let _ = tool_locked.try_update(|v| {
+                                    *v = !*v;
+                                    now_locked = *v;
+                                });
+                                let _ = show_more_tools.try_set(false);
+                                show_tool_tip(if now_locked {
+                                    "Tool locked — Q".to_string()
+                                } else {
+                                    "Tool unlocked — Q".to_string()
+                                });
+                            }
+                        >
+                            <Icon kind=IconKind::LockKeyhole size=14 />
+                            <span>{move || if tool_locked.get() { "Unlock tool" } else { "Lock tool" }}</span>
+                            <span class="wb-menu-kbd">"Q"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if pen_mode.get() { "wb-menu-item wb-phone-only-item active" } else { "wb-menu-item wb-phone-only-item" }
+                            on:click=move |_| {
+                                let mut now_pen = false;
+                                let _ = pen_mode.try_update(|v| {
+                                    *v = !*v;
+                                    now_pen = *v;
+                                });
+                                let _ = show_more_tools.try_set(false);
+                                show_tool_tip(if now_pen {
+                                    "Pen mode on (stylus draws, touch pans)".to_string()
+                                } else {
+                                    "Pen mode off".to_string()
+                                });
+                            }
+                        >
+                            <Icon kind=IconKind::PenTool size=14 />
+                            <span>{move || if pen_mode.get() { "Pen mode: On" } else { "Pen mode: Off" }}</span>
+                            <span class="wb-menu-kbd">""</span>
+                        </button>
+                        <div class="wb-menu-sep wb-phone-only-item" />
+                        <button
+                            type="button"
                             class=move || if active_tool.get() == WhiteboardTool::Image { "wb-menu-item active" } else { "wb-menu-item" }
                             on:click=move |_| {
                                 let _ = show_more_tools.try_set(false);
@@ -15640,6 +15726,1615 @@ pub fn WhiteboardView() -> impl IntoView {
                         </button>
                     </div>
                 })}
+
+                // Mobile Phone (Portrait + Landscape) Excalidraw-Parity Two-Tier Contextual Dock & Popovers
+                // Shown strictly on phones via CSS; desktop and tablet keep .wb-dock + .wb-props untouched.
+                {move || {
+                    let hide_phone_dock = notebook.with(|nb| nb.view_mode || nb.zen_mode);
+                    let p_phone = Arc::clone(&persist_for_phone);
+                    let req_pdf_ph = Arc::clone(&req_pdf_for_phone);
+                    let upd_ph = upd_for_phone.clone();
+                    let prev_ph = prev_for_phone.clone();
+                    let commit_ph = commit_for_phone.clone();
+                    let z_ph = z_for_phone.clone();
+                    let al_ph = al_for_phone.clone();
+                    let grp_ph = grp_for_phone.clone();
+                    let lck_ph = lck_for_phone.clone();
+                    let dup_ph = dup_for_phone.clone();
+                    let del_ph = del_for_phone.clone();
+                    let undo_ph = undo_for_phone.clone();
+                    let redo_ph = redo_for_phone.clone();
+
+                    (!hide_phone_dock).then(move || {
+                        let ph_ctx = Memo::new(move |_| {
+                            let tool = active_tool.get();
+                            let sel = selected_ids.get();
+                            if matches!(tool, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                                && !sel.is_empty()
+                            {
+                                if let Some(res) = notebook.with(|nb_now| {
+                                    nb_now.active_page().map(|p| {
+                                        let mut has_pen = false;
+                                        let mut has_shape = false;
+                                        let mut has_line = false;
+                                        let mut has_arrow = false;
+                                        let mut has_text = false;
+                                        let mut has_sticky = false;
+                                        let mut has_media = false;
+                                        for e in p.elements.iter().filter(|e| sel.contains(&e.id)) {
+                                            match &e.kind {
+                                                ElementKind::Freehand { .. } => has_pen = true,
+                                                ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. } => has_shape = true,
+                                                ElementKind::Line { .. } => has_line = true,
+                                                ElementKind::Arrow { .. } => has_arrow = true,
+                                                ElementKind::Text { .. } => has_text = true,
+                                                ElementKind::StickyNote { .. } => has_sticky = true,
+                                                ElementKind::Image { .. }
+                                                | ElementKind::PdfDocument { .. }
+                                                | ElementKind::FileCard { .. } => has_media = true,
+                                            }
+                                        }
+                                        (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky, has_media)
+                                    })
+                                }) {
+                                    return res;
+                                }
+                            }
+                            (
+                                matches!(
+                                    tool,
+                                    WhiteboardTool::Pencil
+                                        | WhiteboardTool::Highlighter
+                                        | WhiteboardTool::Custom(_)
+                                ),
+                                matches!(
+                                    tool,
+                                    WhiteboardTool::Rectangle
+                                        | WhiteboardTool::Diamond
+                                        | WhiteboardTool::Ellipse
+                                        | WhiteboardTool::Frame
+                                ),
+                                tool == WhiteboardTool::Line,
+                                tool == WhiteboardTool::Arrow,
+                                tool == WhiteboardTool::Text,
+                                tool == WhiteboardTool::StickyNote,
+                                false,
+                            )
+                        });
+
+                        #[derive(Clone, PartialEq)]
+                        struct PhoneVals {
+                            stroke_color: String,
+                            fill_color: String,
+                            fill_style: FillStyle,
+                            stroke_width: f64,
+                            stroke_style: StrokeStyle,
+                            simulate_pressure: bool,
+                            roughness: u8,
+                            roundness: f64,
+                            opacity: f64,
+                            routing: ArrowRouting,
+                            start_head: Arrowhead,
+                            end_head: Arrowhead,
+                            font_size: f64,
+                            font_family: FontFamily,
+                            text_align: TextAlign,
+                        }
+
+                        let ph_vals = Memo::new(move |_| {
+                            let _ = inspector_preview_tick.get();
+                            let sel = selected_ids.get();
+                            let is_hl = active_tool.get() == WhiteboardTool::Highlighter;
+                            let def = if is_hl {
+                                highlighter_style.get()
+                            } else {
+                                default_style.get()
+                            };
+                            let mut v = PhoneVals {
+                                stroke_color: def.stroke_color,
+                                fill_color: def.fill_color,
+                                fill_style: def.fill_style,
+                                stroke_width: def.stroke_width,
+                                stroke_style: def.stroke_style,
+                                simulate_pressure: !is_hl && pressure_enabled.get(),
+                                roughness: def.roughness,
+                                roundness: def.roundness,
+                                opacity: def.opacity,
+                                routing: default_routing.get(),
+                                start_head: default_start_head.get(),
+                                end_head: default_end_head.get(),
+                                font_size: default_font_size.get(),
+                                font_family: default_font_family.get(),
+                                text_align: default_text_align.get(),
+                            };
+                            if !sel.is_empty() {
+                                notebook.with(|nb_now| {
+                                    if let Some(p) = nb_now.active_page() {
+                                        if let Some(el) = p.elements.iter().find(|e| sel.contains(&e.id)) {
+                                            v.stroke_color = el.style.stroke_color.clone();
+                                            v.fill_color = el.style.fill_color.clone();
+                                            v.fill_style = el.style.fill_style;
+                                            v.stroke_width = el.style.stroke_width;
+                                            v.stroke_style = el.style.stroke_style;
+                                            v.simulate_pressure = el.style.simulate_pressure;
+                                            v.roughness = el.style.roughness;
+                                            v.roundness = el.style.roundness;
+                                            v.opacity = el.style.opacity;
+                                            match &el.kind {
+                                                ElementKind::Arrow { routing, start_head, end_head, .. } => {
+                                                    v.routing = *routing;
+                                                    v.start_head = *start_head;
+                                                    v.end_head = *end_head;
+                                                }
+                                                ElementKind::Text { font_size, font_family, align, .. } => {
+                                                    v.font_size = *font_size;
+                                                    v.font_family = *font_family;
+                                                    v.text_align = *align;
+                                                }
+                                                ElementKind::StickyNote { font_size, font_family, .. } => {
+                                                    v.font_size = *font_size;
+                                                    v.font_family = *font_family;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            v
+                        });
+
+                        let toggle_pop = move |target: PhonePopover| {
+                            let _ = show_more_tools.try_set(false);
+                            let _ = show_menu.try_set(false);
+                            let _ = show_zoom_menu.try_set(false);
+                            let _ = phone_popover.try_update(|cur| {
+                                *cur = if *cur == target { PhonePopover::None } else { target };
+                            });
+                        };
+
+                        let p_crop_bar = Arc::clone(&p_phone);
+                        let p_pop_actions = Arc::clone(&p_phone);
+                        let req_pdf_actions = Arc::clone(&req_pdf_ph);
+                        let upd_pop = upd_ph.clone();
+                        let prev_pop = prev_ph.clone();
+                        let commit_pop = commit_ph.clone();
+                        let z_pop = z_ph.clone();
+                        let al_pop = al_ph.clone();
+                        let grp_pop = grp_ph.clone();
+                        let lck_pop = lck_ph.clone();
+                        let dup_pop = dup_ph.clone();
+                        let del_pop = del_ph.clone();
+
+                        view! {
+                            <div
+                                class="wb-phone-dock-stack"
+                                on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                                on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                            >
+                                // Floating Popover Layer (anchored directly above the dock stack)
+                                {move || {
+                                    let pop = phone_popover.get();
+                                    let u_base = upd_pop.clone();
+                                    let prev_base = prev_pop.clone();
+                                    let commit_base = commit_pop.clone();
+                                    let z_base = z_pop.clone();
+                                    let al_base = al_pop.clone();
+                                    let grp_base = grp_pop.clone();
+                                    let lck_base = lck_pop.clone();
+                                    let dup_base = dup_pop.clone();
+                                    let del_base = del_pop.clone();
+                                    let p_act = Arc::clone(&p_pop_actions);
+                                    let req_pdf_act = Arc::clone(&req_pdf_actions);
+
+                                    match pop {
+                                        PhonePopover::None => None,
+
+                                        // Floating sub-tool pills (Excalidraw shots 5 & 7)
+                                        PhonePopover::ToolGroupSelect => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-select" role="toolbar" aria-label="Selection tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Select { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Selection"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Select)
+                                                ><Icon kind=IconKind::MousePointer size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Lasso { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Lasso selection"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Lasso)
+                                                ><Icon kind=IconKind::Lasso size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        PhonePopover::ToolGroupInk => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-ink" role="toolbar" aria-label="Drawing tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Pencil { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Pen"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Pencil)
+                                                ><Icon kind=IconKind::Pencil size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Highlighter { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Highlighter"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Highlighter)
+                                                ><Icon kind=IconKind::Highlighter size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        PhonePopover::ToolGroupShape => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-shape" role="toolbar" aria-label="Shape tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Rectangle { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Rectangle"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Rectangle)
+                                                ><Icon kind=IconKind::Square size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Diamond { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Diamond"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Diamond)
+                                                ><Icon kind=IconKind::Diamond size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Ellipse { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Ellipse"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Ellipse)
+                                                ><Icon kind=IconKind::Circle size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        PhonePopover::ToolGroupLine => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-line" role="toolbar" aria-label="Arrow and line tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Arrow { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Arrow"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Arrow)
+                                                ><Icon kind=IconKind::ArrowRight size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Line { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Line"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Line)
+                                                ><Icon kind=IconKind::Minus size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        // Stroke Color Popover
+                                        PhonePopover::StrokeColor => {
+                                            let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                                && selected_ids.get().is_empty();
+                                            let active_col = ph_vals.get().stroke_color;
+                                            let shades = shades_for_color(&active_col);
+                                            let u_hex = u_base.clone();
+                                            let u_wheel = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Stroke color">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">{if is_hl_mode { "Highlighter" } else { "Stroke" }}</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
+                                                                let u = u_base.clone();
+                                                                let is_tr = stroke_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = ph_vals.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { stroke_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style(|s| s.stroke_color = stroke_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_base.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style(|s| s.stroke_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = c.clone()));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-hex-row">
+                                                        <input
+                                                            type="text"
+                                                            class="wb-hex-input"
+                                                            aria-label="Stroke hex color"
+                                                            prop:value=move || ph_vals.get().stroke_color
+                                                            on:change=move |ev| {
+                                                                let raw = event_target_value(&ev).trim().to_string();
+                                                                if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        update_tool_style(|s| s.stroke_color = raw);
+                                                                    } else {
+                                                                        u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
+                                                                    }
+                                                                }
+                                                            }
+                                                        />
+                                                        <input
+                                                            type="color"
+                                                            class="wb-color-picker"
+                                                            title="Custom color"
+                                                            prop:value=move || {
+                                                                let sc = ph_vals.get().stroke_color;
+                                                                if sc.starts_with('#') && sc.len() == 7 { sc } else { "#1e293b".to_string() }
+                                                            }
+                                                            on:input=move |ev| {
+                                                                let val = event_target_value(&ev);
+                                                                if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                    update_tool_style(|s| s.stroke_color = val);
+                                                                } else {
+                                                                    u_wheel(Rc::new(move |el| el.style.stroke_color = val.clone()));
+                                                                }
+                                                            }
+                                                        />
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Background Color Popover
+                                        PhonePopover::BgColor => {
+                                            let active_bg = ph_vals.get().fill_color;
+                                            let shades = shades_for_color(&active_bg);
+                                            let u_hex = u_base.clone();
+                                            let u_wheel = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Background color">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Background"</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, _, bg_hex)| {
+                                                                let u = u_base.clone();
+                                                                let is_tr = bg_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = ph_vals.get().fill_color.eq_ignore_ascii_case(bg_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { bg_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style(|s| s.fill_color = bg_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = bg_hex.to_string()));
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_base.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style(|s| s.fill_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = c.clone()));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-hex-row">
+                                                        <input
+                                                            type="text"
+                                                            class="wb-hex-input"
+                                                            aria-label="Background hex color"
+                                                            prop:value=move || ph_vals.get().fill_color
+                                                            on:change=move |ev| {
+                                                                let raw = event_target_value(&ev).trim().to_string();
+                                                                if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        update_tool_style(|s| s.fill_color = raw);
+                                                                    } else {
+                                                                        u_hex(Rc::new(move |el| el.style.fill_color = raw.clone()));
+                                                                    }
+                                                                }
+                                                            }
+                                                        />
+                                                        <input
+                                                            type="color"
+                                                            class="wb-color-picker"
+                                                            title="Custom background color"
+                                                            prop:value=move || {
+                                                                let fc = ph_vals.get().fill_color;
+                                                                if fc.starts_with('#') && fc.len() == 7 { fc } else { "#ffffff".to_string() }
+                                                            }
+                                                            on:input=move |ev| {
+                                                                let val = event_target_value(&ev);
+                                                                if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                    update_tool_style(|s| s.fill_color = val);
+                                                                } else {
+                                                                    u_wheel(Rc::new(move |el| el.style.fill_color = val.clone()));
+                                                                }
+                                                            }
+                                                        />
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Sliders / Style Properties Popover (Excalidraw shots 3 & 8)
+                                        PhonePopover::StyleProps => {
+                                            let (has_pen, has_shape, has_line, has_arrow, _has_text, _has_sticky, has_media) = ph_ctx.get();
+                                            let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                                && selected_ids.get().is_empty();
+                                            let show_sw = has_pen || has_shape || has_line || has_arrow;
+                                            let show_ss = has_shape || has_line || has_arrow;
+                                            let show_fill = has_shape;
+                                            let show_pressure = has_pen && !is_hl_mode;
+                                            let show_slop = has_shape || has_line || has_arrow;
+                                            let show_edges = has_shape || has_media;
+                                            let u_sw = u_base.clone();
+                                            let u_ss = u_base.clone();
+                                            let u_fill = u_base.clone();
+                                            let u_pr_on = u_base.clone();
+                                            let u_pr_off = u_base.clone();
+                                            let u_rough = u_base.clone();
+                                            let u_edge = u_base.clone();
+                                            let width_presets: [(f64, &str, f64); 3] = if is_hl_mode {
+                                                [(14.0, "Thin", 1.5), (20.0, "Medium", 2.5), (28.0, "Thick", 4.0)]
+                                            } else {
+                                                [(2.0, "Thin", 1.5), (4.0, "Bold", 2.5), (8.0, "Extra bold", 4.0)]
+                                            };
+
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Style properties">
+                                                    {show_fill.then(move || {
+                                                        let u_f = u_fill.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Fill"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(FillStyle::Hachure, "Hachure", IconKind::FillHachure), (FillStyle::CrossHatch, "Cross-hatch", IconKind::FillCrossHatch), (FillStyle::Solid, "Solid", IconKind::FillSolid)].into_iter().map(|(fs, lbl, ic)| {
+                                                                        let u = u_f.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if ph_vals.get().fill_style == fs { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        update_tool_style(|s| s.fill_style = fs);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.fill_style = fs));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_sw.then(move || {
+                                                        let u_w = u_sw.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Stroke width"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {width_presets.into_iter().map(|(w, lbl, line_h)| {
+                                                                        let u = u_w.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if (ph_vals.get().stroke_width - w).abs() < 0.9 { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        update_tool_style(|s| s.stroke_width = w);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.stroke_width = w));
+                                                                                    }
+                                                                                }
+                                                                            >
+                                                                                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                                                                                    <line x1="2" y1="8" x2="14" y2="8" stroke="currentColor" stroke-width=format!("{line_h}") stroke-linecap="round" />
+                                                                                </svg>
+                                                                            </button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_ss.then(move || {
+                                                        let u_s = u_ss.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Stroke style"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, ic)| {
+                                                                        let u = u_s.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if ph_vals.get().stroke_style == ss { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        update_tool_style(|s| s.stroke_style = ss);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.stroke_style = ss));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_pressure.then(move || {
+                                                        let u_on = u_pr_on.clone();
+                                                        let u_off = u_pr_off.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Pressure"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().simulate_pressure { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        title="Pressure sensitivity on"
+                                                                        aria-label="Pressure sensitivity on"
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                pressure_manual_uniform.set_value(false);
+                                                                                let _ = pressure_enabled.try_set(true);
+                                                                                let _ = default_style.try_update(|s| s.simulate_pressure = true);
+                                                                            } else {
+                                                                                u_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                                            }
+                                                                        }
+                                                                    ><Icon kind=IconKind::PressureVariable size=16 /></button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if !ph_vals.get().simulate_pressure { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        title="Uniform stroke width"
+                                                                        aria-label="Uniform stroke width"
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                pressure_manual_uniform.set_value(true);
+                                                                                let _ = pressure_enabled.try_set(false);
+                                                                                let _ = default_style.try_update(|s| s.simulate_pressure = false);
+                                                                            } else {
+                                                                                u_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                                            }
+                                                                        }
+                                                                    ><Icon kind=IconKind::PressureUniform size=16 /></button>
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_slop.then(move || {
+                                                        let u_r = u_rough.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Sloppiness"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(0u8, "Architect", IconKind::RoughArchitect), (1u8, "Artist", IconKind::RoughArtist), (2u8, "Cartoonist", IconKind::RoughCartoon)].into_iter().map(|(r, lbl, ic)| {
+                                                                        let u = u_r.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if ph_vals.get().roughness == r { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        let _ = default_style.try_update(|s| s.roughness = r);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.roughness = r));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_edges.then(move || {
+                                                        let u_e = u_edge.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Edges"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(0.0, "Sharp", IconKind::EdgeSharp), (10.0, "Round", IconKind::EdgeRound)].into_iter().map(|(rd, lbl, ic)| {
+                                                                        let u = u_e.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if (ph_vals.get().roundness - rd).abs() < 0.5 { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        let _ = default_style.try_update(|s| s.roundness = rd);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.roundness = rd));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Opacity"</span>
+                                                        <input
+                                                            type="range"
+                                                            class="wb-phone-range"
+                                                            min="10"
+                                                            max="100"
+                                                            aria-label="Opacity"
+                                                            prop:value=move || format!("{}", (ph_vals.get().opacity * 100.0).round() as i32)
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                                                    let op = (v / 100.0).clamp(0.1, 1.0);
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        update_tool_style(|s| s.opacity = op);
+                                                                    } else {
+                                                                        prev_base(Rc::new(move |el| el.style.opacity = op));
+                                                                    }
+                                                                }
+                                                            }
+                                                            on:change=move |_| commit_base()
+                                                        />
+                                                        <div class="wb-phone-range-ends">
+                                                            <span>"0"</span>
+                                                            <span>{move || format!("{}", (ph_vals.get().opacity * 100.0).round() as i32)}</span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Arrowheads Popover (Excalidraw shot 1)
+                                        PhonePopover::ArrowHeads => {
+                                            let u_sh = u_base.clone();
+                                            let u_eh = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Arrowheads">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Start arrowhead"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "←"), (Arrowhead::Triangle, "◀"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
+                                                                let u = u_sh.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().start_head == ah { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_start_head.try_set(ah);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
+                                                                                        *start_head = ah;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"End arrowhead"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "→"), (Arrowhead::Triangle, "▶"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
+                                                                let u = u_eh.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().end_head == ah { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_end_head.try_set(ah);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
+                                                                                        *end_head = ah;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Arrow Routing / Curve Popover (Excalidraw shot 1)
+                                        PhonePopover::ArrowRoute => {
+                                            let u_rt = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Arrow type">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Arrow type"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(ArrowRouting::Straight, "Sharp"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
+                                                                let u = u_rt.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().routing == rt { "wb-phone-opt-btn wide active" } else { "wb-phone-opt-btn wide" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_routing.try_set(rt);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Arrow { routing, .. } = &mut el.kind {
+                                                                                        *routing = rt;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Font Family & Alignment Popover (Excalidraw shot 2)
+                                        PhonePopover::FontFamily => {
+                                            let u_ff = u_base.clone();
+                                            let u_al = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Font family and alignment">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Font family"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(FontFamily::Hand, "Hand"), (FontFamily::Sans, "Sans"), (FontFamily::Mono, "Mono")].into_iter().map(|(ff, lbl)| {
+                                                                let u = u_ff.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().font_family == ff { "wb-phone-opt-btn wide active" } else { "wb-phone-opt-btn wide" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_font_family.try_set(ff);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    let mut is_t = false;
+                                                                                    match &mut el.kind {
+                                                                                        ElementKind::Text { font_family, .. } => { *font_family = ff; is_t = true; }
+                                                                                        ElementKind::StickyNote { font_family, .. } => { *font_family = ff; }
+                                                                                        _ => {}
+                                                                                    }
+                                                                                    if is_t { sync_text_element_bounds(el); }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Text align"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(TextAlign::Left, IconKind::AlignLeft), (TextAlign::Center, IconKind::AlignCenter), (TextAlign::Right, IconKind::AlignRight)].into_iter().map(|(al, ic)| {
+                                                                let u = u_al.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().text_align == al { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_text_align.try_set(al);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Text { align, .. } = &mut el.kind {
+                                                                                        *align = al;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    ><Icon kind=ic size=15 /></button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Font Size Popover (Excalidraw shot 2)
+                                        PhonePopover::FontSize => {
+                                            let u_fs = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Font size">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Font size"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(16.0, "S"), (22.0, "M"), (30.0, "L"), (42.0, "XL")].into_iter().map(|(fs, lbl)| {
+                                                                let u = u_fs.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if (ph_vals.get().font_size - fs).abs() < 1.0 { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_font_size.try_set(fs);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    let mut is_t = false;
+                                                                                    match &mut el.kind {
+                                                                                        ElementKind::Text { font_size, .. } => { *font_size = fs; is_t = true; }
+                                                                                        ElementKind::StickyNote { font_size, .. } => { *font_size = fs; }
+                                                                                        _ => {}
+                                                                                    }
+                                                                                    if is_t { sync_text_element_bounds(el); }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Selection Actions Popover (Excalidraw shot 4: Layers, Align 2x3, Actions + Crop/PDF/Download)
+                                        PhonePopover::Actions => {
+                                            let sel = selected_ids.get();
+                                            let sel_count = sel.len();
+                                            if sel_count == 0 {
+                                                return None;
+                                            }
+                                            let z1 = z_base.clone();
+                                            let z2 = z_base.clone();
+                                            let z3 = z_base.clone();
+                                            let z4 = z_base.clone();
+                                            let a1 = al_base.clone();
+                                            let a2 = al_base.clone();
+                                            let a3 = al_base.clone();
+                                            let a4 = al_base.clone();
+                                            let a5 = al_base.clone();
+                                            let a6 = al_base.clone();
+
+                                            let single_image = if sel_count == 1 {
+                                                sel.iter().next().cloned().and_then(|id| {
+                                                    notebook.try_with_untracked(|nb| {
+                                                        nb.active_page()
+                                                            .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                            .and_then(|el| match &el.kind {
+                                                                ElementKind::Image { crop, .. } => Some((id.clone(), crop.is_some())),
+                                                                _ => None,
+                                                            })
+                                                    }).flatten()
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            let single_pdf = if sel_count == 1 {
+                                                sel.iter().next().cloned().and_then(|id| {
+                                                    notebook.try_with_untracked(|nb| {
+                                                        nb.active_page()
+                                                            .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                            .and_then(|el| match &el.kind {
+                                                                ElementKind::PdfDocument { pages, current_page, total_pages, asset_id, cover_asset_id, .. } => {
+                                                                    Some((id.clone(), *current_page, (*total_pages).max(pages.len()).max(1), asset_id.clone(), cover_asset_id.clone()))
+                                                                }
+                                                                _ => None,
+                                                            })
+                                                    }).flatten()
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            let single_dl = if sel_count == 1 {
+                                                sel.iter().next().cloned().and_then(|id| {
+                                                    notebook.try_with_untracked(|nb| {
+                                                        nb.active_page()
+                                                            .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                            .and_then(extract_downloadable_media)
+                                                    }).flatten()
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            let crop_btn = single_image.as_ref().map(|(img_id, _)| {
+                                                let id_act = img_id.clone();
+                                                let id_clk = img_id.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if cropping_image_id.get().as_deref() == Some(id_act.as_str()) { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                        title="Crop image"
+                                                        aria-label="Crop image"
+                                                        on:click=move |_| {
+                                                            let cur = cropping_image_id.try_get_untracked().flatten();
+                                                            if cur.as_deref() == Some(id_clk.as_str()) {
+                                                                let _ = cropping_image_id.try_set(None);
+                                                            } else {
+                                                                let _ = cropping_image_id.try_set(Some(id_clk.clone()));
+                                                            }
+                                                            let _ = phone_popover.try_set(PhonePopover::None);
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    ><Icon kind=IconKind::Crop size=15 /></button>
+                                                }
+                                            });
+
+                                            let reset_crop_btn = single_image.and_then(|(img_id, has_crop)| {
+                                                if !has_crop { return None; }
+                                                let p_rc = Arc::clone(&p_act);
+                                                Some(view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-opt-btn"
+                                                        title="Reset crop"
+                                                        aria-label="Reset crop"
+                                                        on:click=move |_| {
+                                                            push_history();
+                                                            let ts = now_ms();
+                                                            let mut out = None;
+                                                            let _ = notebook.try_update(|nb_m| {
+                                                                if let Some(p) = nb_m.active_page_mut() {
+                                                                    if let Some(t) = p.elements.iter_mut().find(|e| e.id == img_id) {
+                                                                        geometry::reset_image_crop(t);
+                                                                        t.updated_at = ts;
+                                                                    }
+                                                                    p.updated_at = ts;
+                                                                    nb_m.updated_at = ts;
+                                                                    out = Some(nb_m.clone());
+                                                                }
+                                                            });
+                                                            if let Some(nb_s) = out { p_rc(&nb_s); }
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    ><Icon kind=IconKind::RotateCcw size=15 /></button>
+                                                })
+                                            });
+
+                                            let dl_btn = single_dl.map(|media| {
+                                                let lbl = match &media {
+                                                    DownloadableMedia::Pdf { .. } => "Download PDF",
+                                                    DownloadableMedia::Image { .. } => "Download image",
+                                                };
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-opt-btn"
+                                                        title=lbl
+                                                        aria-label=lbl
+                                                        on:click=move |_| {
+                                                            let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
+                                                            spawn_download_media(media.clone(), uid_opt, ctx_toast);
+                                                            let _ = phone_popover.try_set(PhonePopover::None);
+                                                        }
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                                            <polyline points="7 10 12 15 17 10" />
+                                                            <line x1="12" y1="15" x2="12" y2="3" />
+                                                        </svg>
+                                                    </button>
+                                                }
+                                            });
+
+                                            let pdf_nav_sec = single_pdf.map(|(pdf_id, cur_pg, total_pgs, aid, cov_aid)| {
+                                                let id_prev = pdf_id.clone();
+                                                let id_next = pdf_id;
+                                                let aid_prev = aid.clone();
+                                                let aid_next = aid;
+                                                let cov_prev = cov_aid.clone();
+                                                let cov_next = cov_aid;
+                                                let p_prev = Arc::clone(&p_act);
+                                                let p_next = Arc::clone(&p_act);
+                                                let r_prev = Arc::clone(&req_pdf_act);
+                                                let r_next = Arc::clone(&req_pdf_act);
+                                                view! {
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">{format!("PDF Page {} / {}", cur_pg + 1, total_pgs)}</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            <button
+                                                                type="button"
+                                                                class="wb-phone-opt-btn wide"
+                                                                disabled=move || cur_pg == 0
+                                                                on:click=move |_| {
+                                                                    let mut out = None;
+                                                                    let mut tgt = None;
+                                                                    let mut preload = None;
+                                                                    renderer::clear_pdf_page_failures(&id_prev);
+                                                                    let _ = notebook.try_update(|nb_m| {
+                                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_prev) {
+                                                                                if let ElementKind::PdfDocument { current_page, pages, .. } = &mut el.kind {
+                                                                                    if *current_page > 0 {
+                                                                                        *current_page -= 1;
+                                                                                        tgt = Some(*current_page);
+                                                                                        preload = pages.get(*current_page).cloned().filter(|u| !u.is_empty());
+                                                                                        el.updated_at = now_ms();
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            out = Some(nb_m.clone());
+                                                                        }
+                                                                    });
+                                                                    if let Some(nb_s) = out { p_prev(&nb_s); }
+                                                                    if let Some(pg) = tgt {
+                                                                        if preload.is_none() {
+                                                                            r_prev(id_prev.clone(), aid_prev.clone(), cov_prev.clone(), pg);
+                                                                        }
+                                                                    }
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
+                                                            >"Prev"</button>
+                                                            <button
+                                                                type="button"
+                                                                class="wb-phone-opt-btn wide"
+                                                                disabled=move || cur_pg + 1 >= total_pgs
+                                                                on:click=move |_| {
+                                                                    let mut out = None;
+                                                                    let mut tgt = None;
+                                                                    let mut preload = None;
+                                                                    renderer::clear_pdf_page_failures(&id_next);
+                                                                    let _ = notebook.try_update(|nb_m| {
+                                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_next) {
+                                                                                if let ElementKind::PdfDocument { current_page, pages, total_pages, .. } = &mut el.kind {
+                                                                                    let max_pg = (*total_pages).max(pages.len()).max(1);
+                                                                                    if *current_page + 1 < max_pg {
+                                                                                        *current_page += 1;
+                                                                                        tgt = Some(*current_page);
+                                                                                        preload = pages.get(*current_page).cloned().filter(|u| !u.is_empty());
+                                                                                        el.updated_at = now_ms();
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            out = Some(nb_m.clone());
+                                                                        }
+                                                                    });
+                                                                    if let Some(nb_s) = out { p_next(&nb_s); }
+                                                                    if let Some(pg) = tgt {
+                                                                        if preload.is_none() {
+                                                                            r_next(id_next.clone(), aid_next.clone(), cov_next.clone(), pg);
+                                                                        }
+                                                                    }
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
+                                                            >"Next"</button>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            });
+
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Selection actions">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Layers"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            <button type="button" class="wb-phone-opt-btn" title="Send to back" aria-label="Send to back" on:click=move |_| z1("back")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Send backward" aria-label="Send backward" on:click=move |_| z2("backward")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m7 14 5 5 5-5"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Bring forward" aria-label="Bring forward" on:click=move |_| z3("forward")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m7 10 5-5 5 5"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Bring to front" aria-label="Bring to front" on:click=move |_| z4("front")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14"/><path d="M12 20V8"/><path d="m7 13 5-5 5 5"/></svg>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    {(sel_count >= 2).then(|| view! {
+                                                        <div class="wb-phone-pop-sec">
+                                                            <span class="wb-phone-pop-label">"Align"</span>
+                                                            <div class="wb-phone-align-grid">
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align left" aria-label="Align left" on:click=move |_| a1("left")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="4" x2="4" y2="20"/><rect x="8" y="6" width="12" height="4" rx="1"/><rect x="8" y="14" width="8" height="4" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align center horizontally" aria-label="Align center horizontally" on:click=move |_| a2("center-x")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="4" x2="12" y2="20"/><rect x="5" y="6" width="14" height="4" rx="1"/><rect x="7" y="14" width="10" height="4" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align right" aria-label="Align right" on:click=move |_| a3("right")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="20" y1="4" x2="20" y2="20"/><rect x="4" y="6" width="12" height="4" rx="1"/><rect x="8" y="14" width="8" height="4" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align top" aria-label="Align top" on:click=move |_| a4("top")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="4" x2="20" y2="4"/><rect x="6" y="8" width="4" height="12" rx="1"/><rect x="14" y="8" width="4" height="8" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align middle vertically" aria-label="Align middle vertically" on:click=move |_| a5("middle-y")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="12" x2="20" y2="12"/><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="7" width="4" height="10" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align bottom" aria-label="Align bottom" on:click=move |_| a6("bottom")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="20"/><rect x="6" y="4" width="4" height="12" rx="1"/><rect x="14" y="8" width="4" height="8" rx="1"/></svg>
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    })}
+                                                    {pdf_nav_sec}
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Actions"</span>
+                                                        <div class="wb-phone-opt-row wrap">
+                                                            {crop_btn}
+                                                            {reset_crop_btn}
+                                                            {dl_btn}
+                                                            <button type="button" class="wb-phone-opt-btn" title="Group / Ungroup" aria-label="Group or ungroup" on:click=move |_| grp_base()>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6h4a2 2 0 0 1 2 2v6"/><path d="M6 10v6a2 2 0 0 0 2 2h6"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Lock / Unlock" aria-label="Lock or unlock" on:click=move |_| lck_base()>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Duplicate" aria-label="Duplicate" on:click=move |_| { dup_base(); let _ = phone_popover.try_set(PhonePopover::None); }>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn danger" title="Delete" aria-label="Delete" on:click=move |_| { del_base(); let _ = phone_popover.try_set(PhonePopover::None); }>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+                                    }
+                                }}
+
+                                // Tier 1: Slim Contextual Submenu Row (Left: active tool/selection triggers, Right: Undo/Redo)
+                                <div class="wb-phone-subrow" role="toolbar" aria-label="Contextual properties">
+                                    <div class="wb-phone-subrow-left">
+                                        {move || {
+                                            let active_crop = cropping_image_id.get();
+                                            if let Some(crop_id) = active_crop {
+                                                let p_rc = Arc::clone(&p_crop_bar);
+                                                return view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-chip active"
+                                                        on:click=move |_| {
+                                                            let _ = cropping_image_id.try_set(None);
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    >"Done crop"</button>
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-chip"
+                                                        on:click=move |_| {
+                                                            push_history();
+                                                            let ts = now_ms();
+                                                            let mut out = None;
+                                                            let _ = notebook.try_update(|nb_m| {
+                                                                if let Some(p) = nb_m.active_page_mut() {
+                                                                    if let Some(t) = p.elements.iter_mut().find(|e| e.id == crop_id) {
+                                                                        geometry::reset_image_crop(t);
+                                                                        t.updated_at = ts;
+                                                                    }
+                                                                    p.updated_at = ts;
+                                                                    nb_m.updated_at = ts;
+                                                                    out = Some(nb_m.clone());
+                                                                }
+                                                            });
+                                                            if let Some(nb_s) = out { p_rc(&nb_s); }
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    ><Icon kind=IconKind::RotateCcw size=13 /><span>"Reset"</span></button>
+                                                }.into_any();
+                                            }
+
+                                            let tool = active_tool.get();
+                                            if tool == WhiteboardTool::Eraser {
+                                                return view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if eraser_mode.get() == EraserMode::Stroke { "wb-phone-chip active" } else { "wb-phone-chip" }
+                                                        on:click=move |_| { let _ = eraser_mode.try_set(EraserMode::Stroke); }
+                                                    >"Stroke"</button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || if eraser_mode.get() == EraserMode::Point { "wb-phone-chip active" } else { "wb-phone-chip" }
+                                                        on:click=move |_| { let _ = eraser_mode.try_set(EraserMode::Point); }
+                                                    >"Point"</button>
+                                                    {move || (eraser_mode.get() == EraserMode::Point).then(|| view! {
+                                                        <input
+                                                            type="range"
+                                                            class="wb-phone-mini-range"
+                                                            min="6"
+                                                            max="40"
+                                                            aria-label="Eraser size"
+                                                            prop:value=move || format!("{}", eraser_radius.get().round() as i32)
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                                                    let _ = eraser_radius.try_set(v.clamp(6.0, 40.0));
+                                                                }
+                                                            }
+                                                        />
+                                                    })}
+                                                }.into_any();
+                                            }
+
+                                            if tool == WhiteboardTool::Laser {
+                                                return view! {
+                                                    <span class="wb-phone-chip active">"Laser"</span>
+                                                }.into_any();
+                                            }
+
+                                            let sel_non_empty = !selected_ids.get().is_empty();
+                                            let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky, has_media) = ph_ctx.get();
+                                            let show_stroke = has_pen || has_shape || has_line || has_arrow || has_text || has_sticky;
+                                            let show_bg = has_shape || has_sticky;
+                                            let show_sliders = show_stroke || has_media;
+                                            let show_arrow = has_arrow;
+                                            let show_typo = has_text || has_sticky;
+                                            let show_actions = sel_non_empty;
+
+                                            view! {
+                                                {show_stroke.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::StrokeColor { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Stroke color"
+                                                        on:click=move |_| toggle_pop(PhonePopover::StrokeColor)
+                                                    >
+                                                        <span
+                                                            class=move || if ph_vals.get().stroke_color == "transparent" { "wb-phone-swatch transparent" } else { "wb-phone-swatch" }
+                                                            style:background-color=move || {
+                                                                let c = ph_vals.get().stroke_color;
+                                                                if c == "transparent" { String::new() } else { c }
+                                                            }
+                                                        />
+                                                    </button>
+                                                })}
+                                                {show_bg.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::BgColor { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Background color"
+                                                        on:click=move |_| toggle_pop(PhonePopover::BgColor)
+                                                    >
+                                                        <span
+                                                            class=move || if ph_vals.get().fill_color == "transparent" { "wb-phone-swatch transparent" } else { "wb-phone-swatch" }
+                                                            style:background-color=move || {
+                                                                let c = ph_vals.get().fill_color;
+                                                                if c == "transparent" { String::new() } else { c }
+                                                            }
+                                                        />
+                                                    </button>
+                                                })}
+                                                {show_sliders.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::StyleProps { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Style properties"
+                                                        on:click=move |_| toggle_pop(PhonePopover::StyleProps)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="4" y1="6" x2="20" y2="6" /><circle cx="9" cy="6" r="2" fill="var(--surface)" />
+                                                            <line x1="4" y1="12" x2="20" y2="12" /><circle cx="15" cy="12" r="2" fill="var(--surface)" />
+                                                            <line x1="4" y1="18" x2="20" y2="18" /><circle cx="10" cy="18" r="2" fill="var(--surface)" />
+                                                        </svg>
+                                                    </button>
+                                                })}
+                                                {show_arrow.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::ArrowHeads { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Arrowheads"
+                                                        on:click=move |_| toggle_pop(PhonePopover::ArrowHeads)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <path d="M5 17 17 5" /><path d="M9 5h8v8" />
+                                                        </svg>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::ArrowRoute { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Arrow routing"
+                                                        on:click=move |_| toggle_pop(PhonePopover::ArrowRoute)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <path d="M4 18c2-8 10-8 16-12" /><path d="M16 5h4v4" />
+                                                        </svg>
+                                                    </button>
+                                                })}
+                                                {show_typo.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::FontFamily { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Font family"
+                                                        on:click=move |_| toggle_pop(PhonePopover::FontFamily)
+                                                    ><span class="wb-phone-txt-ic">"A"</span></button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::FontSize { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Font size"
+                                                        on:click=move |_| toggle_pop(PhonePopover::FontSize)
+                                                    ><span class="wb-phone-txt-ic sm">"T"<sub>"T"</sub></span></button>
+                                                })}
+                                                {show_actions.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::Actions { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Layers, align and actions"
+                                                        on:click=move |_| toggle_pop(PhonePopover::Actions)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <circle cx="5" cy="12" r="1.5" fill="currentColor" />
+                                                            <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+                                                            <circle cx="19" cy="12" r="1.5" fill="currentColor" />
+                                                        </svg>
+                                                    </button>
+                                                })}
+                                            }.into_any()
+                                        }}
+                                    </div>
+                                    <div class="wb-phone-subrow-right">
+                                        <button
+                                            type="button"
+                                            class="wb-phone-sub-btn"
+                                            aria-label="Undo"
+                                            disabled=move || !can_undo.get()
+                                            on:click={
+                                                let u = undo_ph.clone();
+                                                move |_| u()
+                                            }
+                                        ><Icon kind=IconKind::Undo2 size=15 /></button>
+                                        <button
+                                            type="button"
+                                            class="wb-phone-sub-btn"
+                                            aria-label="Redo"
+                                            disabled=move || !can_redo.get()
+                                            on:click={
+                                                let r = redo_ph.clone();
+                                                move |_| r()
+                                            }
+                                        ><Icon kind=IconKind::Redo2 size=15 /></button>
+                                    </div>
+                                </div>
+
+                                // Tier 2: Compact Grouped Main Toolstrip (8 Equal-Sized Buttons matching Excalidraw)
+                                <div class="wb-phone-main-row" role="toolbar" aria-label="Whiteboard mobile tools">
+                                    // 1. Hand
+                                    <button
+                                        type="button"
+                                        class=move || if active_tool.get() == WhiteboardTool::Hand { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Hand (Pan)"
+                                        on:click=move |_| switch_tool(WhiteboardTool::Hand)
+                                    ><Icon kind=IconKind::Hand size=16 /></button>
+
+                                    // 2. Select / Lasso group (Excalidraw shot 7)
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Select | WhiteboardTool::Lasso) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Selection / Lasso"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Select | WhiteboardTool::Lasso) {
+                                                toggle_pop(PhonePopover::ToolGroupSelect);
+                                            } else {
+                                                switch_tool(WhiteboardTool::Select);
+                                            }
+                                        }
+                                    >
+                                        {move || if active_tool.get() == WhiteboardTool::Lasso {
+                                            view! { <Icon kind=IconKind::Lasso size=16 /> }
+                                        } else {
+                                            view! { <Icon kind=IconKind::MousePointer size=16 /> }
+                                        }}
+                                    </button>
+
+                                    // 3. Pen / Highlighter group (Excalidraw shots 3 & 6)
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Pencil | WhiteboardTool::Highlighter) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Pen / Highlighter"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
+                                                toggle_pop(PhonePopover::ToolGroupInk);
+                                            } else {
+                                                let ink = last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                                                switch_tool(ink);
+                                            }
+                                        }
+                                    >
+                                        {move || {
+                                            let cur = active_tool.get();
+                                            let is_hl = cur == WhiteboardTool::Highlighter
+                                                || (!matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
+                                                    && last_ink_tool.get() == WhiteboardTool::Highlighter);
+                                            if is_hl {
+                                                view! { <Icon kind=IconKind::Highlighter size=16 /> }
+                                            } else {
+                                                view! { <Icon kind=IconKind::Pencil size=16 /> }
+                                            }
+                                        }}
+                                    </button>
+
+                                    // 4. Eraser
+                                    <button
+                                        type="button"
+                                        class=move || if active_tool.get() == WhiteboardTool::Eraser { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Eraser"
+                                        on:click=move |_| switch_tool(WhiteboardTool::Eraser)
+                                    ><Icon kind=IconKind::Eraser size=16 /></button>
+
+                                    // 5. Shapes group: Rectangle / Diamond / Ellipse (Excalidraw shot 5)
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Rectangle | WhiteboardTool::Diamond | WhiteboardTool::Ellipse) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Shapes"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Rectangle | WhiteboardTool::Diamond | WhiteboardTool::Ellipse) {
+                                                toggle_pop(PhonePopover::ToolGroupShape);
+                                            } else {
+                                                let sh = last_shape_tool.try_get_untracked().unwrap_or(WhiteboardTool::Rectangle);
+                                                switch_tool(sh);
+                                            }
+                                        }
+                                    >
+                                        {move || {
+                                            let sh = match active_tool.get() {
+                                                WhiteboardTool::Diamond => WhiteboardTool::Diamond,
+                                                WhiteboardTool::Ellipse => WhiteboardTool::Ellipse,
+                                                WhiteboardTool::Rectangle => WhiteboardTool::Rectangle,
+                                                _ => last_shape_tool.get(),
+                                            };
+                                            match sh {
+                                                WhiteboardTool::Diamond => view! { <Icon kind=IconKind::Diamond size=16 /> },
+                                                WhiteboardTool::Ellipse => view! { <Icon kind=IconKind::Circle size=16 /> },
+                                                _ => view! { <Icon kind=IconKind::Square size=16 /> },
+                                            }
+                                        }}
+                                    </button>
+
+                                    // 6. Arrow / Line group
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Arrow | WhiteboardTool::Line) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Arrow / Line"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Arrow | WhiteboardTool::Line) {
+                                                toggle_pop(PhonePopover::ToolGroupLine);
+                                            } else {
+                                                let ln = last_line_tool.try_get_untracked().unwrap_or(WhiteboardTool::Arrow);
+                                                switch_tool(ln);
+                                            }
+                                        }
+                                    >
+                                        {move || {
+                                            let ln = match active_tool.get() {
+                                                WhiteboardTool::Line => WhiteboardTool::Line,
+                                                WhiteboardTool::Arrow => WhiteboardTool::Arrow,
+                                                _ => last_line_tool.get(),
+                                            };
+                                            if ln == WhiteboardTool::Line {
+                                                view! { <Icon kind=IconKind::Minus size=16 /> }
+                                            } else {
+                                                view! { <Icon kind=IconKind::ArrowRight size=16 /> }
+                                            }
+                                        }}
+                                    </button>
+
+                                    // 7. Text
+                                    <button
+                                        type="button"
+                                        class=move || if active_tool.get() == WhiteboardTool::Text { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Text"
+                                        on:click=move |_| switch_tool(WhiteboardTool::Text)
+                                    ><Icon kind=IconKind::Type size=16 /></button>
+
+                                    // 8. More tools (Image, Frame, StickyNote, Laser, BucketFill, Lock, Pen mode)
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            let more_active = matches!(
+                                                active_tool.get(),
+                                                WhiteboardTool::Image
+                                                    | WhiteboardTool::Frame
+                                                    | WhiteboardTool::StickyNote
+                                                    | WhiteboardTool::Laser
+                                                    | WhiteboardTool::BucketFill
+                                            );
+                                            if show_more_tools.get() || more_active {
+                                                "wb-phone-tool-btn active"
+                                            } else {
+                                                "wb-phone-tool-btn"
+                                            }
+                                        }
+                                        aria-label="More tools"
+                                        on:click=move |_| {
+                                            let _ = phone_popover.try_set(PhonePopover::None);
+                                            let _ = show_menu.try_set(false);
+                                            let _ = show_zoom_menu.try_set(false);
+                                            let _ = show_more_tools.try_update(|v| *v = !*v);
+                                        }
+                                    ><Icon kind=IconKind::MoreVertical size=16 /></button>
+                                </div>
+                            </div>
+                        }
+                    })
+                }}
 
                 // Bottom-Center "Scroll back to content" pill (direct child of stage so left:50% centers within viewport)
                 {move || show_scroll_back.get().then(|| view! {

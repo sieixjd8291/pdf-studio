@@ -9107,6 +9107,296 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
 }
 
 /* ==========================================================================
+   Phone Portrait & Phone Landscape: Excalidraw-Parity Two-Tier Contextual Dock
+   Hidden on desktop and tablets (tablets get a separate dedicated layout).
+   ========================================================================== */
+.wb-phone-dock-stack,
+.wb-phone-only-item {
+  display: none;
+}
+
+@media (max-width: 560px), (max-width: 960px) and (orientation: landscape) {
+  .wb-dock,
+  .wb-props,
+  .wb-eraser-bar,
+  .wb-bottom-left .wb-undo-redo-group {
+    display: none !important;
+  }
+  .wb-phone-only-item {
+    display: flex;
+  }
+  .wb-menu-sep.wb-phone-only-item {
+    display: block;
+  }
+  .wb-phone-dock-stack {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: max(8px, env(safe-area-inset-bottom, 0px));
+    width: min(368px, calc(100vw - 16px));
+    z-index: 62;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    pointer-events: auto;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .wb-phone-subrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-height: 34px;
+    padding: 0 4px;
+  }
+  .wb-phone-subrow-left,
+  .wb-phone-subrow-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .wb-phone-sub-btn {
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+    background: color-mix(in srgb, var(--surface) 96%, transparent);
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  .wb-phone-sub-btn.active {
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    color: var(--accent);
+  }
+  .wb-phone-sub-btn:disabled {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+  .wb-phone-swatch {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+    display: block;
+  }
+  .wb-phone-swatch.transparent {
+    background-image:
+      linear-gradient(45deg, #cbd5e1 25%, transparent 25%),
+      linear-gradient(-45deg, #cbd5e1 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #cbd5e1 75%),
+      linear-gradient(-45deg, transparent 75%, #cbd5e1 75%);
+    background-size: 8px 8px;
+    background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+  }
+  .wb-phone-txt-ic {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1;
+  }
+  .wb-phone-txt-ic.sm sub {
+    font-size: 9px;
+  }
+  .wb-phone-chip {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: color-mix(in srgb, var(--surface) 96%, transparent);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .wb-phone-chip.active {
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    color: var(--accent);
+  }
+  .wb-phone-mini-range {
+    width: 72px;
+    accent-color: var(--accent);
+  }
+  .wb-phone-main-row {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 3px;
+    padding: 4px;
+    border-radius: 13px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: color-mix(in srgb, var(--surface) 98%, transparent);
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.11), 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+  .wb-phone-tool-btn {
+    width: 100%;
+    height: 36px;
+    min-height: 36px;
+    border-radius: 9px;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .wb-phone-tool-btn.active {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+  }
+  .wb-phone-popover {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 8px);
+    width: min(232px, calc(100vw - 24px));
+    max-height: min(52dvh, calc(100dvh - 140px));
+    overflow-y: auto;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: var(--surface);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    z-index: 70;
+    animation: wb-pop-in 120ms ease-out;
+  }
+  .wb-phone-pop-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .wb-phone-pop-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-muted, #64748b);
+    line-height: 1.2;
+  }
+  .wb-phone-opt-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .wb-phone-opt-row.wrap {
+    flex-wrap: wrap;
+  }
+  .wb-phone-opt-btn {
+    width: 34px;
+    height: 32px;
+    min-width: 34px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+  }
+  .wb-phone-opt-btn.wide {
+    width: auto;
+    flex: 1;
+    padding: 0 8px;
+  }
+  .wb-phone-opt-btn.active {
+    background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    color: var(--accent);
+  }
+  .wb-phone-opt-btn.danger {
+    color: #ef4444;
+  }
+  .wb-phone-align-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 34px);
+    gap: 6px;
+  }
+  .wb-phone-range {
+    width: 100%;
+    accent-color: var(--accent);
+  }
+  .wb-phone-range-ends {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--ink-muted, #64748b);
+    margin-top: -2px;
+  }
+  .wb-tool-pill {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: var(--surface);
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.13);
+    z-index: 70;
+    animation: wb-pop-in 120ms ease-out;
+  }
+  .wb-pill-pos-select { left: 10%; }
+  .wb-pill-pos-ink { left: 22%; }
+  .wb-pill-pos-shape { left: 46%; }
+  .wb-pill-pos-line { left: 58%; }
+  .wb-tool-pill-btn {
+    width: 34px;
+    height: 32px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .wb-tool-pill-btn.active {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+  .wb-more-menu {
+    bottom: calc(96px + env(safe-area-inset-bottom, 0px)) !important;
+    right: 8px;
+  }
+  .wb-scroll-back-pill {
+    bottom: calc(100px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+}
+
+@media (max-width: 390px) {
+  .wb-phone-tool-btn {
+    height: 33px;
+    min-height: 33px;
+  }
+  .wb-phone-sub-btn {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+}
+
+/* ==========================================================================
    Lightweight Compositor-Only Panel Entrance Transitions (0% idle CPU/GPU)
    Uses opacity + individual `translate` property so `transform`-positioned
    popovers (zoom menu, color sheet) never shift; runs once on mount only.
