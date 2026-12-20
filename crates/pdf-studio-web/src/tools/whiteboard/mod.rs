@@ -5694,10 +5694,22 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         "m" => {
-                            switch_tool(WhiteboardTool::Highlighter);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::Highlighter {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::Highlighter);
+                            }
                         }
                         "t" | "8" => {
-                            switch_tool(WhiteboardTool::Text);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::Text {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::Text);
+                            }
                         }
                         "9" => {
                             if let Some(inp) = image_input_ref.get_untracked() {
@@ -5705,22 +5717,58 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         "e" | "0" => {
-                            switch_tool(WhiteboardTool::Eraser);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::Eraser {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::Eraser);
+                            }
                         }
                         "f" => {
-                            switch_tool(WhiteboardTool::Frame);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::Frame {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::Frame);
+                            }
                         }
                         "n" => {
-                            switch_tool(WhiteboardTool::StickyNote);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::StickyNote {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::StickyNote);
+                            }
                         }
                         "k" => {
-                            switch_tool(WhiteboardTool::Laser);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::Laser {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::Laser);
+                            }
                         }
                         "s" => {
-                            switch_tool(WhiteboardTool::Lasso);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::Lasso {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::Lasso);
+                            }
                         }
                         "b" => {
-                            switch_tool(WhiteboardTool::BucketFill);
+                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                            if cur == WhiteboardTool::BucketFill {
+                                let prev = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                switch_tool(prev);
+                            } else {
+                                switch_tool(WhiteboardTool::BucketFill);
+                            }
                         }
                         "backspace" | "delete" => {
                             ev.prevent_default();
