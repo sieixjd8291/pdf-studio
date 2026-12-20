@@ -2953,7 +2953,7 @@ pub fn WhiteboardView() -> impl IntoView {
             };
             let dpr = canvas_dpr_for_size(css_w, css_h);
             let dark = is_dark.try_get_untracked().unwrap_or(false);
-            let def_style = default_style.try_get_untracked().unwrap_or_default();
+            let _def_style = default_style.try_get_untracked().unwrap_or_default();
             let is_space = space_down.try_get_untracked().unwrap_or(false);
             let is_panning = matches!(
                 &*drag_rc.borrow(),
@@ -15785,6 +15785,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 ElementKind::Image { .. }
                                                 | ElementKind::PdfDocument { .. }
                                                 | ElementKind::FileCard { .. } => has_media = true,
+                                                _ => {}
                                             }
                                         }
                                         (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky, has_media)
