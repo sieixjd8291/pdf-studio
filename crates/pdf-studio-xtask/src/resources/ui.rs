@@ -7746,6 +7746,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   height: 26px;
   padding: 0 5px;
   border-radius: 6px;
@@ -7754,8 +7755,12 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   color: var(--ink);
   font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background var(--t), color var(--t);
+}
+.wb-seg-btn svg {
+  flex-shrink: 0;
 }
 .wb-seg-btn:hover {
   background: color-mix(in srgb, var(--accent-soft) 70%, var(--muted));
@@ -8757,6 +8762,9 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     font-size: 11px;
     flex-shrink: 0;
     touch-action: manipulation;
+  }
+  .wb-props .wb-seg-btn:has(span) {
+    padding: 0 10px;
   }
   .wb-props .wb-width-slider-row {
     margin-top: 0;
