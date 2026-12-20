@@ -16289,9 +16289,15 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     })}
                                                     {show_sw.then(move || {
                                                         let u_w = u_sw.clone();
+                                                        let u_w_slider = u_sw.clone();
+                                                        let u_w_num = u_sw.clone();
+                                                        let is_pen_only = has_pen && !has_shape && !has_line && !has_arrow;
                                                         view! {
                                                             <div class="wb-phone-pop-sec">
-                                                                <span class="wb-phone-pop-label">"Stroke width"</span>
+                                                                <div class="wb-prop-label">
+                                                                    <span class="wb-phone-pop-label">{if is_hl_mode { "Highlighter width" } else if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
+                                                                    <span>{move || format!("{:.1}px", ph_vals.get().stroke_width)}</span>
+                                                                </div>
                                                                 <div class="wb-phone-opt-row">
                                                                     {width_presets.into_iter().map(|(w, lbl, line_h)| {
                                                                         let u = u_w.clone();
@@ -16315,6 +16321,52 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                             </button>
                                                                         }
                                                                     }).collect_view()}
+                                                                </div>
+                                                                <div class="wb-width-slider-row">
+                                                                    <input
+                                                                        type="range"
+                                                                        class="wb-range"
+                                                                        min="1"
+                                                                        max="32"
+                                                                        step="0.5"
+                                                                        aria-label="Brush stroke size slider"
+                                                                        prop:value=move || format!("{:.1}", ph_vals.get().stroke_width.clamp(1.0, 32.0))
+                                                                        on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                                                            ev.stop_propagation();
+                                                                        }
+                                                                        on:mousedown=move |ev: web_sys::MouseEvent| {
+                                                                            ev.stop_propagation();
+                                                                        }
+                                                                        on:input=move |ev| {
+                                                                            if let Ok(w) = event_target_value(&ev).parse::<f64>() {
+                                                                                let w = w.clamp(1.0, 64.0);
+                                                                                if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                    update_tool_style!(|s| s.stroke_width = w);
+                                                                                } else {
+                                                                                    u_w_slider(Rc::new(move |el| el.style.stroke_width = w));
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                    <input
+                                                                        type="number"
+                                                                        class="wb-brush-num"
+                                                                        min="1"
+                                                                        max="64"
+                                                                        step="0.5"
+                                                                        aria-label="Brush stroke size value"
+                                                                        prop:value=move || format!("{}", (ph_vals.get().stroke_width * 10.0).round() / 10.0)
+                                                                        on:input=move |ev| {
+                                                                            if let Ok(w) = event_target_value(&ev).parse::<f64>() {
+                                                                                let w = w.clamp(1.0, 64.0);
+                                                                                if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                    update_tool_style!(|s| s.stroke_width = w);
+                                                                                } else {
+                                                                                    u_w_num(Rc::new(move |el| el.style.stroke_width = w));
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    />
                                                                 </div>
                                                             </div>
                                                         }
