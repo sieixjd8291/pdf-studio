@@ -209,8 +209,7 @@ fn extract_predicted_pointer_samples(
     rect_top: f64,
 ) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
-    let Ok(fn_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getPredictedEvents"))
-    else {
+    let Ok(fn_val) = GET_PREDICTED_KEY.with(|k| js_sys::Reflect::get(ev.as_ref(), k)) else {
         return out;
     };
     let Ok(func) = fn_val.dyn_into::<js_sys::Function>() else {
@@ -219,7 +218,9 @@ fn extract_predicted_pointer_samples(
     let Ok(res) = func.call0(ev.as_ref()) else {
         return out;
     };
-    let arr = js_sys::Array::from(&res);
+    let Ok(arr) = res.dyn_into::<js_sys::Array>() else {
+        return out;
+    };
     let len = arr.length().min(2);
     for i in 0..len {
         let item = arr.get(i);
@@ -860,6 +861,7 @@ thread_local! {
     static CLIENT_X_KEY: JsValue = JsValue::from_str("clientX");
     static CLIENT_Y_KEY: JsValue = JsValue::from_str("clientY");
     static GET_COALESCED_KEY: JsValue = JsValue::from_str("getCoalescedEvents");
+    static GET_PREDICTED_KEY: JsValue = JsValue::from_str("getPredictedEvents");
     static DOM_CURSOR_CACHE: RefCell<DomCursorCache> = RefCell::new(DomCursorCache::default());
 }
 
@@ -2842,16 +2844,22 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Direct synchronous active-stroke renderer onto the dedicated transparent overlay
     // canvas for near-zero input-to-pixel latency on mouse, touch, and stylus.
+    let overlay_clear_gen = Rc::new(std::cell::Cell::new(0_u64));
+    let active_stroke_dirty = Rc::new(std::cell::Cell::new(false));
     let draw_active_stroke_now = {
         let active_fh_rc = active_freehand.clone();
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         let rect_rc = cached_canvas_rect.clone();
         let unmounted_rc = Arc::clone(&is_unmounted);
+        let clear_gen_rc = overlay_clear_gen.clone();
+        let stroke_dirty_rc = active_stroke_dirty.clone();
         move || {
             if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
             }
+            clear_gen_rc.set(clear_gen_rc.get().wrapping_add(1));
+            stroke_dirty_rc.set(false);
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
                 return;
             };
@@ -2939,9 +2947,11 @@ pub fn WhiteboardView() -> impl IntoView {
     let active_stroke_raf_pending = Rc::new(std::cell::Cell::new(false));
     let schedule_active_stroke_draw: Rc<dyn Fn()> = {
         let pending = active_stroke_raf_pending.clone();
+        let dirty = active_stroke_dirty.clone();
         let unmounted = Arc::clone(&is_unmounted);
         let raf_cb: Rc<Closure<dyn FnMut()>> = {
             let pending_cb = pending.clone();
+            let dirty_cb = dirty.clone();
             let draw_cb = draw_active_stroke_now.clone();
             let unmounted_cb = Arc::clone(&unmounted);
             Rc::new(Closure::new(move || {
@@ -2949,10 +2959,14 @@ pub fn WhiteboardView() -> impl IntoView {
                 if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                     return;
                 }
+                if !dirty_cb.get() {
+                    return;
+                }
                 draw_cb();
             }))
         };
         Rc::new(move || {
+            dirty.set(true);
             if unmounted.load(std::sync::atomic::Ordering::Relaxed) || pending.get() {
                 return;
             }
@@ -3869,6 +3883,203 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = minimap_open.get();
             let _ = render_tick.get();
             redraw();
+        });
+    }
+
+    // Sub-vsync `pointerrawupdate` fast-path for Android/Chromium styluses so hardware
+    // samples hit the low-latency desynchronized overlay immediately without waiting for
+    // compositor frame alignment. Falls back seamlessly when unsupported.
+    {
+        let drag_raw = drag_state.clone();
+        let active_fh_raw = active_freehand.clone();
+        let rect_raw = cached_canvas_rect.clone();
+        let draw_raw = draw_active_stroke_now.clone();
+        let raw_holder: StoredValue<
+            Option<(HtmlCanvasElement, Closure<dyn FnMut(web_sys::PointerEvent)>)>,
+            LocalStorage,
+        > = StoredValue::new_local(None);
+        Effect::new(move |_| {
+            let Some(canvas) = canvas_ref.get() else {
+                return;
+            };
+            if raw_holder.with_value(|v| v.is_some()) {
+                return;
+            }
+            let drag_cb = drag_raw.clone();
+            let active_cb = active_fh_raw.clone();
+            let rect_cb = rect_raw.clone();
+            let draw_cb = draw_raw.clone();
+            let cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+                move |ev: web_sys::PointerEvent| {
+                    if !matches!(&*drag_cb.borrow(), DragAction::Freehand { .. }) {
+                        return;
+                    }
+                    let ev_pid = ev.pointer_id();
+                    let Some(canvas_el) = canvas_ref.get_untracked() else {
+                        return;
+                    };
+                    let Some((rect_left, rect_top, _, _)) = measure_canvas_rect(&canvas_el, &rect_cb)
+                    else {
+                        return;
+                    };
+                    let cam_nb_opt = notebook
+                        .try_with_untracked(|nb| {
+                            nb.active_page().map(|p| {
+                                (p.camera.clone(), p.is_notebook_mode(), p.sheet_count.max(1))
+                            })
+                        })
+                        .flatten();
+                    let Some((cam, is_nb_mode, nb_sheets)) = cam_nb_opt else {
+                        return;
+                    };
+                    let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
+                    if samples.is_empty() {
+                        return;
+                    }
+                    let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                    let mut changed = false;
+                    {
+                        let mut guard = active_cb.borrow_mut();
+                        let Some(active) = guard.as_mut() else {
+                            return;
+                        };
+                        if !active.is_pen || active.hold_converted || active.pointer_id != ev_pid {
+                            return;
+                        }
+                        let origin_x = active.element.x;
+                        let origin_y = active.element.y;
+                        let nb_sheet_idx = if is_nb_mode {
+                            let step = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT
+                                + pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+                            let idx = if origin_y <= 0.0 {
+                                0
+                            } else {
+                                (origin_y / step).floor() as u32
+                            };
+                            Some(idx.min(nb_sheets - 1))
+                        } else {
+                            None
+                        };
+                        if let ElementKind::Freehand { points, pressures } =
+                            &mut active.element.kind
+                        {
+                            for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
+                                let (mut rw_x, mut rw_y) =
+                                    screen_to_world(&cam, sample_sx, sample_sy);
+                                if let Some(sidx) = nb_sheet_idx {
+                                    let (cx, cy) =
+                                        WhiteboardPage::clamp_to_notebook_sheet(sidx, rw_x, rw_y);
+                                    rw_x = cx;
+                                    rw_y = cy;
+                                }
+                                let rx = rw_x - origin_x;
+                                let ry = rw_y - origin_y;
+                                active.glide_x = rx;
+                                active.glide_y = ry;
+                                if let Some(last) = points.last().copied() {
+                                    let screen_dist =
+                                        (rx - last[0]).hypot(ry - last[1]) * cam.zoom.max(0.05);
+                                    if screen_dist >= 0.20_f64 {
+                                        let dt = if sample_ts.is_finite()
+                                            && sample_ts > active.last_sample_ms
+                                        {
+                                            (sample_ts - active.last_sample_ms).clamp(2.0, 64.0)
+                                        } else {
+                                            8.0
+                                        };
+                                        if sample_ts.is_finite()
+                                            && sample_ts > active.last_sample_ms
+                                        {
+                                            active.last_sample_ms = sample_ts;
+                                        }
+                                        let p_val = if use_pressure {
+                                            if raw_p.is_finite()
+                                                && raw_p > 0.01
+                                                && (raw_p - 0.5).abs() > 0.02
+                                            {
+                                                active.has_hw_pressure = true;
+                                            }
+                                            let next_p = if active.has_hw_pressure {
+                                                resolve_brush_pressure_damped(
+                                                    raw_p,
+                                                    screen_dist,
+                                                    dt,
+                                                    active.smooth_pressure,
+                                                    true,
+                                                )
+                                            } else {
+                                                0.5
+                                            };
+                                            active.smooth_pressure = next_p;
+                                            next_p
+                                        } else {
+                                            0.5
+                                        };
+                                        points.push([rx, ry]);
+                                        pressures.push(p_val);
+                                        active.min_x = active.min_x.min(rx);
+                                        active.min_y = active.min_y.min(ry);
+                                        active.max_x = active.max_x.max(rx);
+                                        active.max_y = active.max_y.max(ry);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            active.predicted_pts.clear();
+                            if let Some(last_pt) = points.last().copied() {
+                                let max_pred_jump = 80.0 / cam.zoom.max(0.25);
+                                for (pred_sx, pred_sy) in
+                                    extract_predicted_pointer_samples(&ev, rect_left, rect_top)
+                                {
+                                    let (mut pw_x, mut pw_y) =
+                                        screen_to_world(&cam, pred_sx, pred_sy);
+                                    if let Some(sidx) = nb_sheet_idx {
+                                        let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(
+                                            sidx, pw_x, pw_y,
+                                        );
+                                        pw_x = cx;
+                                        pw_y = cy;
+                                    }
+                                    let prx = pw_x - origin_x;
+                                    let pry = pw_y - origin_y;
+                                    let jump = (prx - last_pt[0]).hypot(pry - last_pt[1]);
+                                    if jump > 0.5 && jump <= max_pred_jump {
+                                        active.predicted_pts.push([prx, pry]);
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            let ev_ts = ev.time_stamp();
+                            if ev_ts.is_finite() {
+                                active.last_live_draw_ms = ev_ts;
+                            }
+                        }
+                    }
+                    if changed {
+                        renderer::note_ink_input(ev.time_stamp());
+                        draw_cb();
+                    }
+                },
+            );
+            let opts = web_sys::AddEventListenerOptions::new();
+            opts.set_passive(true);
+            let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options(
+                "pointerrawupdate",
+                cb.as_ref().unchecked_ref(),
+                &opts,
+            );
+            raw_holder.set_value(Some((canvas, cb)));
+        });
+        on_cleanup(move || {
+            raw_holder.update_value(|slot| {
+                if let Some((canvas, cb)) = slot.take() {
+                    let _ = canvas.remove_event_listener_with_callback(
+                        "pointerrawupdate",
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+            });
         });
     }
 
@@ -7703,7 +7914,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let paint_sync = changed
                                 && !is_touch
                                 && active_fh_rc.borrow_mut().as_mut().is_some_and(|a| {
-                                    let min_interval = if a.is_pen { 1.5 } else { 3.0 };
+                                    let min_interval = if a.is_pen { 1.0 } else { 3.0 };
                                     let due = !ev_ts.is_finite()
                                         || a.last_live_draw_ms == 0.0
                                         || (ev_ts - a.last_live_draw_ms) >= min_interval;
@@ -8523,6 +8734,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let undo_on_two_finger = do_undo.clone();
         let hold_adj_orig_up = hold_adjust_orig.clone();
         let hold_adj_anchor_up = hold_adjust_anchor.clone();
+        let clear_gen_up = overlay_clear_gen.clone();
         move |ev: web_sys::PointerEvent, is_cancel: bool| -> bool {
             let ev_pid = ev.pointer_id();
             if tracker_rc.borrow_mut().rejected_pointer_ids.remove(&ev_pid) {
@@ -8863,7 +9075,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                 paint_commit();
                             }
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&ov);
+                                // Defer clearing the desynchronized overlay by one animation frame
+                                // so it stays visible until the stamped main canvas commits (no blink).
+                                let gen = clear_gen_up.get();
+                                let gen_cb = clear_gen_up.clone();
+                                let active_cb = active_fh_rc.clone();
+                                let ov_cb = ov.clone();
+                                let clear_cb = Closure::once_into_js(move || {
+                                    if gen_cb.get() == gen && active_cb.borrow().is_none() {
+                                        clear_overlay_canvas(&ov_cb);
+                                    }
+                                });
+                                let scheduled = web_sys::window().is_some_and(|win| {
+                                    win.request_animation_frame(clear_cb.unchecked_ref()).is_ok()
+                                });
+                                if !scheduled {
+                                    clear_overlay_canvas(&ov);
+                                }
                             }
                             hide_dom_cursor(&cursor_dom_ref);
                             *hover_rc.borrow_mut() = None;
