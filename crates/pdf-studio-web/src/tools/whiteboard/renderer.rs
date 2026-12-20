@@ -1280,13 +1280,29 @@ pub fn render_page_to_canvas(
             }
         }
 
+        let fallback_bg = if page.is_notebook_mode() {
+            if overlay.is_dark { "#0d1016" } else { "#e8edf3" }
+        } else if overlay.is_dark {
+            "#12141a"
+        } else {
+            "#ffffff"
+        };
         let Some(base_canvas) = ensure_static_scene_canvas(&mut guard, target_w, target_h) else {
+            let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+            ctx.set_fill_style_str(fallback_bg);
+            ctx.fill_rect(0.0, 0.0, css_w, css_h);
             return Vec::new();
         };
         let Ok(Some(raw_bctx)) = base_canvas.get_context("2d") else {
+            let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+            ctx.set_fill_style_str(fallback_bg);
+            ctx.fill_rect(0.0, 0.0, css_w, css_h);
             return Vec::new();
         };
         let Ok(bctx) = raw_bctx.dyn_into::<CanvasRenderingContext2d>() else {
+            let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+            ctx.set_fill_style_str(fallback_bg);
+            ctx.fill_rect(0.0, 0.0, css_w, css_h);
             return Vec::new();
         };
 
@@ -1300,12 +1316,12 @@ pub fn render_page_to_canvas(
 
         let bg = match (page.background_color.as_deref(), overlay.is_dark) {
             (Some(c), false) if !c.is_empty() => c,
-            (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#000000",
+            (Some("#ffffff" | "#FFFFFF" | "#f8f9fa" | "#fafaf9"), true) => "#12141a",
             (Some("#f5faff"), true) => "#0a1018",
             (Some("#fffce8"), true) => "#14120a",
             (Some("#fdf8f6"), true) => "#140d0d",
             (Some(c), true) if !c.is_empty() => c,
-            (_, true) => "#000000",
+            (_, true) => "#12141a",
             (_, false) => "#ffffff",
         };
         if page.is_notebook_mode() {
