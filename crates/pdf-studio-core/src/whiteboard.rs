@@ -92,6 +92,7 @@ pub enum WhiteboardTool {
     Arrow,
     Line,
     Pencil,
+    Highlighter,
     Text,
     Image,
     Eraser,
@@ -144,6 +145,9 @@ pub struct ElementStyle {
     /// Excalidraw-style freehand pressure sensitivity (true = pressure/velocity variable width, false = uniform)
     #[serde(default = "default_simulate_pressure")]
     pub simulate_pressure: bool,
+    /// When true on Freehand strokes, renders with highlighter blending (multiply on light pages).
+    #[serde(default)]
+    pub is_highlighter: bool,
 }
 
 fn default_roughness() -> u8 {
@@ -170,6 +174,7 @@ impl Default for ElementStyle {
             roundness: 8.0,
             opacity: 1.0,
             simulate_pressure: false,
+            is_highlighter: false,
         }
     }
 }
@@ -1837,6 +1842,11 @@ pub fn import_notebook_or_excalidraw_json(
                         .get("simulatePressure")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true),
+                    is_highlighter: item
+                        .get("customData")
+                        .and_then(|cd| cd.get("isHighlighter"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 };
 
                 let parse_points = |v: Option<&serde_json::Value>| -> Vec<[f64; 2]> {

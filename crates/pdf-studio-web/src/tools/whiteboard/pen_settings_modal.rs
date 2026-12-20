@@ -47,6 +47,7 @@ pub enum StylusButtonAction {
     None,
     HoldToErase,
     ToggleEraser,
+    ToggleHighlighter,
     SwitchLastTool,
     Undo,
     Redo,
@@ -59,10 +60,11 @@ pub enum StylusButtonAction {
 }
 
 impl StylusButtonAction {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::None,
         Self::HoldToErase,
         Self::ToggleEraser,
+        Self::ToggleHighlighter,
         Self::SwitchLastTool,
         Self::Undo,
         Self::Redo,
@@ -79,6 +81,7 @@ impl StylusButtonAction {
             Self::None => "None",
             Self::HoldToErase => "Hold to Erase",
             Self::ToggleEraser => "Eraser / Pen (toggle)",
+            Self::ToggleHighlighter => "Highlighter / Pen (toggle)",
             Self::SwitchLastTool => "Switch to Last Tool",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
@@ -96,6 +99,7 @@ impl StylusButtonAction {
             Self::None => "none",
             Self::HoldToErase => "hold_to_erase",
             Self::ToggleEraser => "toggle_eraser",
+            Self::ToggleHighlighter => "toggle_highlighter",
             Self::SwitchLastTool => "switch_last_tool",
             Self::Undo => "undo",
             Self::Redo => "redo",
@@ -112,6 +116,7 @@ impl StylusButtonAction {
         match s {
             "hold_to_erase" => Self::HoldToErase,
             "toggle_eraser" => Self::ToggleEraser,
+            "toggle_highlighter" => Self::ToggleHighlighter,
             "switch_last_tool" => Self::SwitchLastTool,
             "undo" => Self::Undo,
             "redo" => Self::Redo,

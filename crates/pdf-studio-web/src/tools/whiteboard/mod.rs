@@ -58,11 +58,12 @@ use pdf_studio_core::whiteboard::{
     WhiteboardTool,
 };
 use renderer::{
-    clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
+    bump_scene_asset_gen, clear_overlay_canvas, interactive_canvas_dpr, minimap_viewport_rect,
     pan_snapshot_covers_viewport, preload_whiteboard_image, render_active_stroke_to_overlay,
-    render_eraser_overlay, render_laser_overlay, render_minimap,
-    render_camera_gesture_preview_from_cache, render_page_to_canvas, render_pan_preview_from_cache, render_single_element_overlay,
-    snapshot_canvas_to_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
+    render_camera_gesture_from_static_cache, render_camera_gesture_preview_from_cache,
+    render_eraser_overlay, render_laser_overlay, render_minimap, render_page_to_canvas,
+    render_pan_preview_from_cache, render_single_element_overlay, snapshot_canvas_to_cache,
+    stamp_element_on_static_cache, sync_text_element_bounds, AssetLoadStatus, BrushCursorOverlay,
     LaserStyle, RenderOverlay, TrailPoint, MINIMAP_HEIGHT, MINIMAP_WIDTH,
 };
 use std::cell::RefCell;
@@ -208,8 +209,7 @@ fn extract_predicted_pointer_samples(
     rect_top: f64,
 ) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
-    let Ok(fn_val) = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("getPredictedEvents"))
-    else {
+    let Ok(fn_val) = GET_PREDICTED_KEY.with(|k| js_sys::Reflect::get(ev.as_ref(), k)) else {
         return out;
     };
     let Ok(func) = fn_val.dyn_into::<js_sys::Function>() else {
@@ -218,7 +218,9 @@ fn extract_predicted_pointer_samples(
     let Ok(res) = func.call0(ev.as_ref()) else {
         return out;
     };
-    let arr = js_sys::Array::from(&res);
+    let Ok(arr) = res.dyn_into::<js_sys::Array>() else {
+        return out;
+    };
     let len = arr.length().min(2);
     for i in 0..len {
         let item = arr.get(i);
@@ -657,6 +659,25 @@ const STROKE_SWATCHES: [&str; 5] = [
     "#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00",
 ];
 
+const HIGHLIGHTER_SWATCHES: [&str; 5] = [
+    "#facc15", "#4ade80", "#38bdf8", "#f472b6", "#fb923c",
+];
+
+fn default_highlighter_style() -> ElementStyle {
+    ElementStyle {
+        stroke_color: "#facc15".to_string(),
+        fill_color: "transparent".to_string(),
+        fill_style: FillStyle::Solid,
+        stroke_width: 20.0,
+        stroke_style: StrokeStyle::Solid,
+        roughness: 0,
+        roundness: 0.0,
+        opacity: 0.38,
+        simulate_pressure: false,
+        is_highlighter: true,
+    }
+}
+
 const FILL_SWATCHES: [&str; 5] = [
     "transparent",
     "#ffc9c9",
@@ -859,6 +880,7 @@ thread_local! {
     static CLIENT_X_KEY: JsValue = JsValue::from_str("clientX");
     static CLIENT_Y_KEY: JsValue = JsValue::from_str("clientY");
     static GET_COALESCED_KEY: JsValue = JsValue::from_str("getCoalescedEvents");
+    static GET_PREDICTED_KEY: JsValue = JsValue::from_str("getPredictedEvents");
     static DOM_CURSOR_CACHE: RefCell<DomCursorCache> = RefCell::new(DomCursorCache::default());
 }
 
@@ -1363,6 +1385,7 @@ pub fn WhiteboardView() -> impl IntoView {
             WhiteboardTool::Arrow => "Arrow — A",
             WhiteboardTool::Line => "Line — L",
             WhiteboardTool::Pencil => "Pencil — P",
+            WhiteboardTool::Highlighter => "Highlighter — M",
             WhiteboardTool::Text => "Text — T",
             WhiteboardTool::Eraser => "Eraser — E",
             WhiteboardTool::Image => "Insert Image",
@@ -1375,8 +1398,39 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let selected_ids = RwSignal::new(HashSet::<String>::new());
     let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PhonePopover {
+        None,
+        StrokeColor,
+        BgColor,
+        StyleProps,
+        ArrowHeads,
+        ArrowRoute,
+        FontFamily,
+        FontSize,
+        Actions,
+        ToolGroupSelect,
+        ToolGroupInk,
+        ToolGroupShape,
+        ToolGroupLine,
+    }
+    let phone_popover = RwSignal::new(PhonePopover::None);
+    let last_ink_tool = RwSignal::new(WhiteboardTool::Pencil);
+    let last_shape_tool = RwSignal::new(WhiteboardTool::Rectangle);
+    let last_line_tool = RwSignal::new(WhiteboardTool::Arrow);
     let switch_tool = move |target: WhiteboardTool| {
         stylus_temp_prev_tool.set_value(None);
+        let _ = phone_popover.try_set(PhonePopover::None);
+        if matches!(target, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
+            let _ = last_ink_tool.try_set(target.clone());
+        } else if matches!(
+            target,
+            WhiteboardTool::Rectangle | WhiteboardTool::Diamond | WhiteboardTool::Ellipse
+        ) {
+            let _ = last_shape_tool.try_set(target.clone());
+        } else if matches!(target, WhiteboardTool::Arrow | WhiteboardTool::Line) {
+            let _ = last_line_tool.try_set(target.clone());
+        }
         let cur = active_tool
             .try_get_untracked()
             .unwrap_or(WhiteboardTool::Select);
@@ -1456,6 +1510,8 @@ pub fn WhiteboardView() -> impl IntoView {
         stylus_hover_dot: bool,
         #[serde(default)]
         stylus_settings: StylusSettings,
+        #[serde(default = "default_highlighter_style")]
+        highlighter_style: ElementStyle,
     }
     impl Default for WhiteboardPrefs {
         fn default() -> Self {
@@ -1476,6 +1532,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 props_panel_pinned: false,
                 stylus_hover_dot: false,
                 stylus_settings: StylusSettings::default(),
+                highlighter_style: default_highlighter_style(),
             }
         }
     }
@@ -1518,6 +1575,33 @@ pub fn WhiteboardView() -> impl IntoView {
     let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
     let stylus_hover_dot = RwSignal::new(saved_prefs.stylus_hover_dot);
     let stylus_settings = RwSignal::new(saved_prefs.stylus_settings);
+    let highlighter_style = RwSignal::new({
+        let mut hs = saved_prefs.highlighter_style;
+        hs.is_highlighter = true;
+        hs.simulate_pressure = false;
+        hs
+    });
+    macro_rules! update_tool_style {
+        ($f:expr) => {{
+            fn apply_tool_style<F: FnOnce(&mut ElementStyle)>(
+                active_tool: RwSignal<WhiteboardTool>,
+                highlighter_style: RwSignal<ElementStyle>,
+                default_style: RwSignal<ElementStyle>,
+                f: F,
+            ) {
+                if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
+                    let _ = highlighter_style.try_update(|s| {
+                        f(s);
+                        s.is_highlighter = true;
+                        s.simulate_pressure = false;
+                    });
+                } else {
+                    let _ = default_style.try_update(f);
+                }
+            }
+            apply_tool_style(active_tool, highlighter_style, default_style, $f);
+        }};
+    }
     let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
     let pen_settings_open = RwSignal::new(false);
     let dock_drag_start: StoredValue<Option<(f64, f64)>> = StoredValue::new(None);
@@ -1550,6 +1634,7 @@ pub fn WhiteboardView() -> impl IntoView {
             props_panel_pinned: props_panel_pinned.get(),
             stylus_hover_dot: stylus_hover_dot.get(),
             stylus_settings: stylus_settings.get(),
+            highlighter_style: highlighter_style.get(),
         };
         if let Ok(json) = serde_json::to_string(&prefs) {
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
@@ -2841,16 +2926,22 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Direct synchronous active-stroke renderer onto the dedicated transparent overlay
     // canvas for near-zero input-to-pixel latency on mouse, touch, and stylus.
+    let overlay_clear_gen = Rc::new(std::cell::Cell::new(0_u64));
+    let active_stroke_dirty = Rc::new(std::cell::Cell::new(false));
     let draw_active_stroke_now = {
         let active_fh_rc = active_freehand.clone();
         let drag_rc = drag_state.clone();
         let hover_rc = hover_cursor.clone();
         let rect_rc = cached_canvas_rect.clone();
         let unmounted_rc = Arc::clone(&is_unmounted);
+        let clear_gen_rc = overlay_clear_gen.clone();
+        let stroke_dirty_rc = active_stroke_dirty.clone();
         move || {
             if unmounted_rc.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                 return;
             }
+            clear_gen_rc.set(clear_gen_rc.get().wrapping_add(1));
+            stroke_dirty_rc.set(false);
             let Some(overlay_canvas) = overlay_canvas_ref.get_untracked() else {
                 return;
             };
@@ -2862,7 +2953,7 @@ pub fn WhiteboardView() -> impl IntoView {
             };
             let dpr = canvas_dpr_for_size(css_w, css_h);
             let dark = is_dark.try_get_untracked().unwrap_or(false);
-            let def_style = default_style.try_get_untracked().unwrap_or_default();
+            let _def_style = default_style.try_get_untracked().unwrap_or_default();
             let is_space = space_down.try_get_untracked().unwrap_or(false);
             let is_panning = matches!(
                 &*drag_rc.borrow(),
@@ -2896,8 +2987,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let brush_cursor = live_pt.map(|(hx, hy, is_sty)| BrushCursorOverlay {
                         screen_x: hx,
                         screen_y: hy,
-                        radius_px: (def_style.stroke_width * 0.5 * page.camera.zoom).clamp(2.0, 64.0),
-                        color: &def_style.stroke_color,
+                        radius_px: (active_stroke.element.style.stroke_width * 0.5 * page.camera.zoom).clamp(2.0, 64.0),
+                        color: &active_stroke.element.style.stroke_color,
                         is_eraser: false,
                         is_laser: false,
                         is_stylus: is_sty,
@@ -2938,9 +3029,11 @@ pub fn WhiteboardView() -> impl IntoView {
     let active_stroke_raf_pending = Rc::new(std::cell::Cell::new(false));
     let schedule_active_stroke_draw: Rc<dyn Fn()> = {
         let pending = active_stroke_raf_pending.clone();
+        let dirty = active_stroke_dirty.clone();
         let unmounted = Arc::clone(&is_unmounted);
         let raf_cb: Rc<Closure<dyn FnMut()>> = {
             let pending_cb = pending.clone();
+            let dirty_cb = dirty.clone();
             let draw_cb = draw_active_stroke_now.clone();
             let unmounted_cb = Arc::clone(&unmounted);
             Rc::new(Closure::new(move || {
@@ -2948,10 +3041,14 @@ pub fn WhiteboardView() -> impl IntoView {
                 if unmounted_cb.load(std::sync::atomic::Ordering::Relaxed) || is_document_hidden() {
                     return;
                 }
+                if !dirty_cb.get() {
+                    return;
+                }
                 draw_cb();
             }))
         };
         Rc::new(move || {
+            dirty.set(true);
             if unmounted.load(std::sync::atomic::Ordering::Relaxed) || pending.get() {
                 return;
             }
@@ -2985,7 +3082,13 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
-            let cur_style = default_style.try_get_untracked().unwrap_or_default();
+            let cur_style = if cur_tool == WhiteboardTool::Highlighter {
+                highlighter_style
+                    .try_get_untracked()
+                    .unwrap_or_else(default_highlighter_style)
+            } else {
+                default_style.try_get_untracked().unwrap_or_default()
+            };
             let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
             let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
             let cur_laser_color = laser_color
@@ -3002,7 +3105,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let zoom = nb.active_page().map(|p| p.camera.zoom).unwrap_or(1.0);
                 let brush_cursor = if !nb.view_mode && !is_space && !is_panning {
                     hover_pt.and_then(|(hx, hy, is_stylus)| match cur_tool {
-                        WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                        WhiteboardTool::Pencil | WhiteboardTool::Highlighter => Some(BrushCursorOverlay {
                             screen_x: hx,
                             screen_y: hy,
                             radius_px: (cur_style.stroke_width * zoom * 0.5).clamp(2.0, 64.0),
@@ -3421,7 +3524,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         let laser_snap = laser_inner.borrow().clone();
                         let eraser_snap = eraser_inner.borrow().clone();
                         let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
-                        let cur_style = default_style.try_get_untracked().unwrap_or_default();
+                        let cur_style = if cur_tool == WhiteboardTool::Highlighter {
+                            highlighter_style
+                                .try_get_untracked()
+                                .unwrap_or_else(default_highlighter_style)
+                        } else {
+                            default_style.try_get_untracked().unwrap_or_default()
+                        };
                         let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
                         let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
                         let is_space = space_down.try_get_untracked().unwrap_or(false);
@@ -3436,7 +3545,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 .borrow()
                                 .filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot)
                                 .and_then(|(hx, hy, is_stylus)| match cur_tool {
-                                WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                                WhiteboardTool::Pencil | WhiteboardTool::Highlighter => Some(BrushCursorOverlay {
                                     screen_x: hx,
                                     screen_y: hy,
                                     radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5)
@@ -3473,7 +3582,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         } else {
                             None
                         };
-                        let (marquee, lasso_snap, lasso_cands, binding_hi) =
+                        let (marquee, lasso_snap, lasso_cands, binding_hi, moving_ids) =
                             match &*drag_inner.borrow() {
                                 DragAction::Marquee {
                                     start_wx,
@@ -3482,6 +3591,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     curr_wy,
                                 } => (
                                     Some((*start_wx, *start_wy, *curr_wx, *curr_wy)),
+                                    None,
                                     None,
                                     None,
                                     None,
@@ -3509,25 +3619,56 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 None
                                             }
                                         });
-                                    (text_preview, None, None, binding_highlight.clone())
+                                    (text_preview, None, None, binding_highlight.clone(), None)
                                 }
                                 DragAction::EditLinearPoint {
                                     binding_highlight, ..
-                                } => (None, None, None, binding_highlight.clone()),
+                                } => (None, None, None, binding_highlight.clone(), None),
                                 DragAction::Move {
-                                    pending_arrow_snap, ..
-                                } => (
-                                    None,
-                                    None,
-                                    None,
-                                    pending_arrow_snap
-                                        .as_ref()
-                                        .map(|(_, _, cand)| cand.element_id.clone()),
-                                ),
+                                    originals,
+                                    pending_arrow_snap,
+                                    ..
+                                } => {
+                                    let mut ids: HashSet<String> =
+                                        originals.iter().map(|(id, _, _)| id.clone()).collect();
+                                    for el in &page.elements {
+                                        if let ElementKind::Arrow {
+                                            start_binding,
+                                            end_binding,
+                                            ..
+                                        } = &el.kind
+                                        {
+                                            let bound_start = start_binding
+                                                .as_ref()
+                                                .is_some_and(|b| ids.contains(&b.element_id));
+                                            let bound_end = end_binding
+                                                .as_ref()
+                                                .is_some_and(|b| ids.contains(&b.element_id));
+                                            if bound_start || bound_end {
+                                                ids.insert(el.id.clone());
+                                            }
+                                        }
+                                    }
+                                    (
+                                        None,
+                                        None,
+                                        None,
+                                        pending_arrow_snap
+                                            .as_ref()
+                                            .map(|(_, _, cand)| cand.element_id.clone()),
+                                        Some(ids),
+                                    )
+                                }
                                 DragAction::Lasso {
                                     points, candidates, ..
-                                } => (None, Some(points.clone()), Some(candidates.clone()), None),
-                                _ => (None, None, None, None),
+                                } => (
+                                    None,
+                                    Some(points.clone()),
+                                    Some(candidates.clone()),
+                                    None,
+                                    None,
+                                ),
+                                _ => (None, None, None, None, None),
                             };
 
                         let canvas_el: &HtmlCanvasElement = &canvas;
@@ -3601,8 +3742,10 @@ pub fn WhiteboardView() -> impl IntoView {
                 editing_text_id: edit_id.as_deref(),
                 cropping_image_id: crop_id.as_deref(),
                 binding_highlight_id: binding_hi.as_deref(),
+                excluded_ids: moving_ids.as_ref(),
                             is_dark: dark,
                             on_image_loaded: Some(Rc::new(move || {
+                                bump_scene_asset_gen();
                                 scene_cache_sig.set_value(None);
                                 let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                             })),
@@ -3624,28 +3767,35 @@ pub fn WhiteboardView() -> impl IntoView {
                         let in_wheel_gesture = wheel_sync_timer.get_value().is_some();
                         let nb_camera_gesture = page.is_notebook_mode()
                             && (in_pan_or_pinch || in_wheel_gesture)
-                            && sel.is_empty()
                             && laser_snap.is_empty()
                             && eraser_snap.is_empty()
                             && edit_id.is_none()
                             && crop_id.is_none();
                         let blitted_pan = if nb_camera_gesture {
-                            if let Some((orig_x, orig_y, orig_zoom)) = pan_cache_origin.get_value() {
-                                let ratio = page.camera.zoom / orig_zoom.max(1e-4);
-                                let dx = (page.camera.x - ratio * orig_x).abs();
-                                let dy = (page.camera.y - ratio * orig_y).abs();
-                                if (0.55..=1.85).contains(&ratio)
-                                    && dx <= css_w * 0.48
-                                    && dy <= css_h * 0.48
-                                {
-                                    pan_cache_canvas.with_value(|cache_opt| {
-                                        cache_opt.as_ref().is_some_and(|cache| {
-                                            render_camera_gesture_preview_from_cache(
-                                                canvas_el, cache, page, orig_x, orig_y, orig_zoom,
-                                                css_w, css_h, dpr, dark,
-                                            )
+                            if render_camera_gesture_from_static_cache(
+                                canvas_el, page, css_w, css_h, dpr, &overlay,
+                            ) {
+                                true
+                            } else if sel.is_empty() {
+                                if let Some((orig_x, orig_y, orig_zoom)) = pan_cache_origin.get_value() {
+                                    let ratio = page.camera.zoom / orig_zoom.max(1e-4);
+                                    let dx = (page.camera.x - ratio * orig_x).abs();
+                                    let dy = (page.camera.y - ratio * orig_y).abs();
+                                    if (0.55..=1.85).contains(&ratio)
+                                        && dx <= css_w * 0.48
+                                        && dy <= css_h * 0.48
+                                    {
+                                        pan_cache_canvas.with_value(|cache_opt| {
+                                            cache_opt.as_ref().is_some_and(|cache| {
+                                                render_camera_gesture_preview_from_cache(
+                                                    canvas_el, cache, page, orig_x, orig_y, orig_zoom,
+                                                    css_w, css_h, dpr, dark,
+                                                )
+                                            })
                                         })
-                                    })
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
                                 }
@@ -3686,7 +3836,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         };
                         if !blitted_pan {
                             render_page_to_canvas(canvas_el, page, css_w, css_h, dpr, &overlay);
-                            if nb_camera_gesture {
+                            if nb_camera_gesture && sel.is_empty() {
                                 pan_cache_canvas.update_value(|cache| {
                                     snapshot_canvas_to_cache(canvas_el, cache);
                                 });
@@ -3827,6 +3977,203 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = minimap_open.get();
             let _ = render_tick.get();
             redraw();
+        });
+    }
+
+    // Sub-vsync `pointerrawupdate` fast-path for Android/Chromium styluses so hardware
+    // samples hit the low-latency desynchronized overlay immediately without waiting for
+    // compositor frame alignment. Falls back seamlessly when unsupported.
+    {
+        let drag_raw = drag_state.clone();
+        let active_fh_raw = active_freehand.clone();
+        let rect_raw = cached_canvas_rect.clone();
+        let draw_raw = draw_active_stroke_now.clone();
+        let raw_holder: StoredValue<
+            Option<(HtmlCanvasElement, Closure<dyn FnMut(web_sys::PointerEvent)>)>,
+            LocalStorage,
+        > = StoredValue::new_local(None);
+        Effect::new(move |_| {
+            let Some(canvas) = canvas_ref.get() else {
+                return;
+            };
+            if raw_holder.with_value(|v| v.is_some()) {
+                return;
+            }
+            let drag_cb = drag_raw.clone();
+            let active_cb = active_fh_raw.clone();
+            let rect_cb = rect_raw.clone();
+            let draw_cb = draw_raw.clone();
+            let cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+                move |ev: web_sys::PointerEvent| {
+                    if !matches!(&*drag_cb.borrow(), DragAction::Freehand { .. }) {
+                        return;
+                    }
+                    let ev_pid = ev.pointer_id();
+                    let Some(canvas_el) = canvas_ref.get_untracked() else {
+                        return;
+                    };
+                    let Some((rect_left, rect_top, _, _)) = measure_canvas_rect(&canvas_el, &rect_cb)
+                    else {
+                        return;
+                    };
+                    let cam_nb_opt = notebook
+                        .try_with_untracked(|nb| {
+                            nb.active_page().map(|p| {
+                                (p.camera.clone(), p.is_notebook_mode(), p.sheet_count.max(1))
+                            })
+                        })
+                        .flatten();
+                    let Some((cam, is_nb_mode, nb_sheets)) = cam_nb_opt else {
+                        return;
+                    };
+                    let samples = extract_coalesced_samples(&ev, rect_left, rect_top);
+                    if samples.is_empty() {
+                        return;
+                    }
+                    let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                    let mut changed = false;
+                    {
+                        let mut guard = active_cb.borrow_mut();
+                        let Some(active) = guard.as_mut() else {
+                            return;
+                        };
+                        if !active.is_pen || active.hold_converted || active.pointer_id != ev_pid {
+                            return;
+                        }
+                        let origin_x = active.element.x;
+                        let origin_y = active.element.y;
+                        let nb_sheet_idx = if is_nb_mode {
+                            let step = pdf_studio_core::whiteboard::NOTEBOOK_SHEET_HEIGHT
+                                + pdf_studio_core::whiteboard::NOTEBOOK_SHEET_GAP;
+                            let idx = if origin_y <= 0.0 {
+                                0
+                            } else {
+                                (origin_y / step).floor() as u32
+                            };
+                            Some(idx.min(nb_sheets - 1))
+                        } else {
+                            None
+                        };
+                        if let ElementKind::Freehand { points, pressures } =
+                            &mut active.element.kind
+                        {
+                            for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
+                                let (mut rw_x, mut rw_y) =
+                                    screen_to_world(&cam, sample_sx, sample_sy);
+                                if let Some(sidx) = nb_sheet_idx {
+                                    let (cx, cy) =
+                                        WhiteboardPage::clamp_to_notebook_sheet(sidx, rw_x, rw_y);
+                                    rw_x = cx;
+                                    rw_y = cy;
+                                }
+                                let rx = rw_x - origin_x;
+                                let ry = rw_y - origin_y;
+                                active.glide_x = rx;
+                                active.glide_y = ry;
+                                if let Some(last) = points.last().copied() {
+                                    let screen_dist =
+                                        (rx - last[0]).hypot(ry - last[1]) * cam.zoom.max(0.05);
+                                    if screen_dist >= 0.20_f64 {
+                                        let dt = if sample_ts.is_finite()
+                                            && sample_ts > active.last_sample_ms
+                                        {
+                                            (sample_ts - active.last_sample_ms).clamp(2.0, 64.0)
+                                        } else {
+                                            8.0
+                                        };
+                                        if sample_ts.is_finite()
+                                            && sample_ts > active.last_sample_ms
+                                        {
+                                            active.last_sample_ms = sample_ts;
+                                        }
+                                        let p_val = if use_pressure {
+                                            if raw_p.is_finite()
+                                                && raw_p > 0.01
+                                                && (raw_p - 0.5).abs() > 0.02
+                                            {
+                                                active.has_hw_pressure = true;
+                                            }
+                                            let next_p = if active.has_hw_pressure {
+                                                resolve_brush_pressure_damped(
+                                                    raw_p,
+                                                    screen_dist,
+                                                    dt,
+                                                    active.smooth_pressure,
+                                                    true,
+                                                )
+                                            } else {
+                                                0.5
+                                            };
+                                            active.smooth_pressure = next_p;
+                                            next_p
+                                        } else {
+                                            0.5
+                                        };
+                                        points.push([rx, ry]);
+                                        pressures.push(p_val);
+                                        active.min_x = active.min_x.min(rx);
+                                        active.min_y = active.min_y.min(ry);
+                                        active.max_x = active.max_x.max(rx);
+                                        active.max_y = active.max_y.max(ry);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            active.predicted_pts.clear();
+                            if let Some(last_pt) = points.last().copied() {
+                                let max_pred_jump = 80.0 / cam.zoom.max(0.25);
+                                for (pred_sx, pred_sy) in
+                                    extract_predicted_pointer_samples(&ev, rect_left, rect_top)
+                                {
+                                    let (mut pw_x, mut pw_y) =
+                                        screen_to_world(&cam, pred_sx, pred_sy);
+                                    if let Some(sidx) = nb_sheet_idx {
+                                        let (cx, cy) = WhiteboardPage::clamp_to_notebook_sheet(
+                                            sidx, pw_x, pw_y,
+                                        );
+                                        pw_x = cx;
+                                        pw_y = cy;
+                                    }
+                                    let prx = pw_x - origin_x;
+                                    let pry = pw_y - origin_y;
+                                    let jump = (prx - last_pt[0]).hypot(pry - last_pt[1]);
+                                    if jump > 0.5 && jump <= max_pred_jump {
+                                        active.predicted_pts.push([prx, pry]);
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            let ev_ts = ev.time_stamp();
+                            if ev_ts.is_finite() {
+                                active.last_live_draw_ms = ev_ts;
+                            }
+                        }
+                    }
+                    if changed {
+                        renderer::note_ink_input(ev.time_stamp());
+                        draw_cb();
+                    }
+                },
+            );
+            let opts = web_sys::AddEventListenerOptions::new();
+            opts.set_passive(true);
+            let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options(
+                "pointerrawupdate",
+                cb.as_ref().unchecked_ref(),
+                &opts,
+            );
+            raw_holder.set_value(Some((canvas, cb)));
+        });
+        on_cleanup(move || {
+            raw_holder.update_value(|slot| {
+                if let Some((canvas, cb)) = slot.take() {
+                    let _ = canvas.remove_event_listener_with_callback(
+                        "pointerrawupdate",
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+            });
         });
     }
 
@@ -4468,24 +4815,49 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 stylus_temp_prev_tool.set_value(None);
                 let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
-                let is_pen_tool =
-                    |t: &WhiteboardTool| matches!(t, WhiteboardTool::Pencil | WhiteboardTool::Custom(_));
+                let is_pen_tool = |t: &WhiteboardTool| {
+                    matches!(
+                        t,
+                        WhiteboardTool::Pencil
+                            | WhiteboardTool::Highlighter
+                            | WhiteboardTool::Custom(_)
+                    )
+                };
                 if cur == WhiteboardTool::Eraser {
-                    // Strictly Eraser ⇄ Pen: return to the remembered pen-family tool.
+                    // Strictly Eraser ⇄ Pen/Highlighter: return to the remembered ink-family tool.
                     let back = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                     let _ = active_tool.try_set(if is_pen_tool(&back) {
                         back
                     } else {
-                        WhiteboardTool::Pencil
+                        last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil)
                     });
                 } else {
                     let _ = last_tool.try_set(if is_pen_tool(&cur) {
                         cur
                     } else {
-                        WhiteboardTool::Pencil
+                        last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil)
                     });
                     let _ = active_tool.try_set(WhiteboardTool::Eraser);
                 }
+                if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                    let _ = selected_ids.try_set(HashSet::new());
+                }
+            }
+            StylusButtonAction::ToggleHighlighter => {
+                if !is_press {
+                    return;
+                }
+                stylus_temp_prev_tool.set_value(None);
+                let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                let next = if cur == WhiteboardTool::Highlighter {
+                    WhiteboardTool::Pencil
+                } else {
+                    WhiteboardTool::Highlighter
+                };
+                let _ = last_tool.try_set(cur);
+                let _ = last_ink_tool.try_set(next.clone());
+                let _ = active_tool.try_set(next.clone());
+                show_tool_tip(tool_tip_label(&next).to_string());
                 if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
                     let _ = selected_ids.try_set(HashSet::new());
                 }
@@ -4596,14 +4968,25 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             StylusButtonAction::CyclePenColor => {
                 if is_press {
-                    let _ = default_style.try_update(|st| {
-                        let idx = STROKE_SWATCHES
-                            .iter()
-                            .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
-                            .unwrap_or(0);
-                        st.stroke_color =
-                            STROKE_SWATCHES[(idx + 1) % STROKE_SWATCHES.len()].to_string();
-                    });
+                    if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
+                        let _ = highlighter_style.try_update(|st| {
+                            let idx = HIGHLIGHTER_SWATCHES
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
+                                .unwrap_or(0);
+                            st.stroke_color =
+                                HIGHLIGHTER_SWATCHES[(idx + 1) % HIGHLIGHTER_SWATCHES.len()].to_string();
+                        });
+                    } else {
+                        let _ = default_style.try_update(|st| {
+                            let idx = STROKE_SWATCHES
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
+                                .unwrap_or(0);
+                            st.stroke_color =
+                                STROKE_SWATCHES[(idx + 1) % STROKE_SWATCHES.len()].to_string();
+                        });
+                    }
                 }
             }
         })
@@ -4951,6 +5334,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = show_zoom_menu.try_set(false);
                         let _ = context_menu.try_set(None);
                         let _ = open_color_popover.try_set(None);
+                        let _ = phone_popover.try_set(PhonePopover::None);
                         return;
                     }
 
@@ -5253,7 +5637,25 @@ pub fn WhiteboardView() -> impl IntoView {
                             switch_tool(WhiteboardTool::Line);
                         }
                         "p" | "7" => {
-                            switch_tool(WhiteboardTool::Pencil);
+                            let target = last_ink_tool
+                                .try_get_untracked()
+                                .unwrap_or(WhiteboardTool::Pencil);
+                            let cur = active_tool
+                                .try_get_untracked()
+                                .unwrap_or(WhiteboardTool::Select);
+                            if matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
+                                let next = if cur == WhiteboardTool::Pencil {
+                                    WhiteboardTool::Highlighter
+                                } else {
+                                    WhiteboardTool::Pencil
+                                };
+                                switch_tool(next);
+                            } else {
+                                switch_tool(target);
+                            }
+                        }
+                        "m" => {
+                            switch_tool(WhiteboardTool::Highlighter);
                         }
                         "t" | "8" => {
                             switch_tool(WhiteboardTool::Text);
@@ -5782,6 +6184,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let _ = show_more_tools.try_set(false);
             let _ = show_zoom_menu.try_set(false);
             let _ = open_color_popover.try_set(None);
+            let _ = phone_popover.try_set(PhonePopover::None);
             if editing_text.try_get_untracked().flatten().is_some() {
                 commit_txt();
             }
@@ -5999,7 +6402,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
             // O(1) zero-clone fast path for Pencil & Pan so pointerdown NEVER clones the
             // entire NotebookWorkspace (500+ strokes + multi-MB PDF images) on every stroke!
-            if tool == WhiteboardTool::Pencil
+            if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
                 && ev.button() != 1
                 && ev.button() != 2
                 && !is_space
@@ -6029,10 +6432,18 @@ pub fn WhiteboardView() -> impl IntoView {
                     .flatten();
                 if let Some((raw_wx, raw_wy, max_z)) = start_info {
                     let id = next_uid("el");
-                    let mut style = default_style.try_get_untracked().unwrap_or_default();
+                    let is_hl = tool == WhiteboardTool::Highlighter;
+                    let mut style = if is_hl {
+                        highlighter_style
+                            .try_get_untracked()
+                            .unwrap_or_else(default_highlighter_style)
+                    } else {
+                        default_style.try_get_untracked().unwrap_or_default()
+                    };
                     let is_pen = is_stylus;
-                    let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                    let use_pressure = !is_hl && pressure_enabled.try_get_untracked().unwrap_or(false);
                     style.simulate_pressure = use_pressure;
+                    style.is_highlighter = is_hl;
                     let raw_p = ev.pressure() as f64;
                     let has_hw_pressure = is_pen
                         && raw_p.is_finite()
@@ -6167,6 +6578,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         | WhiteboardTool::Arrow
                         | WhiteboardTool::Line
                         | WhiteboardTool::Pencil
+                        | WhiteboardTool::Highlighter
                         | WhiteboardTool::Text
                         | WhiteboardTool::Image
                         | WhiteboardTool::Frame
@@ -6728,16 +7140,24 @@ pub fn WhiteboardView() -> impl IntoView {
             // Fast-path zero-lag Freehand (Pencil): keep active stroke in Rc<RefCell<...>>
             // and snapshot the existing scene once so pointermove never mutates `notebook`
             // or re-renders other elements.
-            if tool == WhiteboardTool::Pencil {
+            if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                 if page.is_notebook_mode() && page.notebook_sheet_index_at(raw_wx, raw_wy).is_none() {
                     return;
                 }
                 let id = next_uid("el");
                 let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                let mut style = default_style.try_get_untracked().unwrap_or_default();
+                let is_hl = tool == WhiteboardTool::Highlighter;
+                let mut style = if is_hl {
+                    highlighter_style
+                        .try_get_untracked()
+                        .unwrap_or_else(default_highlighter_style)
+                } else {
+                    default_style.try_get_untracked().unwrap_or_default()
+                };
                 let is_pen = is_stylus;
-                let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                let use_pressure = !is_hl && pressure_enabled.try_get_untracked().unwrap_or(false);
                 style.simulate_pressure = use_pressure;
+                style.is_highlighter = is_hl;
                 let raw_p = ev.pressure() as f64;
                 let has_hw_pressure = is_pen
                     && raw_p.is_finite()
@@ -6870,12 +7290,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 _ => return,
             };
 
-            let start_x = if matches!(tool, WhiteboardTool::Pencil) {
+            let start_x = if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                 raw_wx
             } else {
                 wx
             };
-            let start_y = if matches!(tool, WhiteboardTool::Pencil) {
+            let start_y = if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                 raw_wy
             } else {
                 wy
@@ -7054,7 +7474,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         if is_idle {
                             if matches!(
                                 active_tool.try_get_untracked().unwrap_or_default(),
-                                WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                                WhiteboardTool::Pencil
+                                    | WhiteboardTool::Highlighter
+                                    | WhiteboardTool::Eraser
+                                    | WhiteboardTool::Laser
                             ) {
                                 draw_hover_raf();
                                 schedule_idle_hide();
@@ -7661,7 +8084,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let paint_sync = changed
                                 && !is_touch
                                 && active_fh_rc.borrow_mut().as_mut().is_some_and(|a| {
-                                    let min_interval = if a.is_pen { 1.5 } else { 3.0 };
+                                    let min_interval = if a.is_pen { 1.0 } else { 3.0 };
                                     let due = !ev_ts.is_finite()
                                         || a.last_live_draw_ms == 0.0
                                         || (ev_ts - a.last_live_draw_ms) >= min_interval;
@@ -7970,14 +8393,16 @@ pub fn WhiteboardView() -> impl IntoView {
                             let (raw_wx, raw_wy) = screen_to_world(&p.camera, sx, sy);
                             let dx = raw_wx - start_wx;
                             let dy = raw_wy - start_wy;
+                            let orig_map: HashMap<&str, (f64, f64)> = originals
+                                .iter()
+                                .map(|(id, ox, oy)| (id.as_str(), (*ox, *oy)))
+                                .collect();
                             let mut moved_ids = HashSet::with_capacity(originals.len());
-                            let move_ts = now_ms();
-                            for (id, ox, oy) in &originals {
-                                if let Some(el) = p.elements.iter_mut().find(|e| &e.id == id) {
+                            for el in &mut p.elements {
+                                if let Some(&(ox, oy)) = orig_map.get(el.id.as_str()) {
                                     el.x = snap_coord(ox + dx, p.snap_to_grid, p.grid_size);
                                     el.y = snap_coord(oy + dy, p.snap_to_grid, p.grid_size);
-                                    el.updated_at = move_ts;
-                                    moved_ids.insert(id.clone());
+                                    moved_ids.insert(el.id.clone());
                                 }
                             }
                             update_bound_arrows(&mut p.elements, &moved_ids);
@@ -8479,6 +8904,7 @@ pub fn WhiteboardView() -> impl IntoView {
         let undo_on_two_finger = do_undo.clone();
         let hold_adj_orig_up = hold_adjust_orig.clone();
         let hold_adj_anchor_up = hold_adjust_anchor.clone();
+        let clear_gen_up = overlay_clear_gen.clone();
         move |ev: web_sys::PointerEvent, is_cancel: bool| -> bool {
             let ev_pid = ev.pointer_id();
             if tracker_rc.borrow_mut().rejected_pointer_ids.remove(&ev_pid) {
@@ -8775,6 +9201,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                             None,
                                             dark,
                                         );
+                                        stamp_element_on_static_cache(
+                                            p,
+                                            &el,
+                                            main_canvas.width(),
+                                            main_canvas.height(),
+                                            dpr,
+                                            dark,
+                                        );
                                         let cur_sig = (
                                             p.id.clone(),
                                             (p.camera.x * 100.0).round() as i64,
@@ -8811,7 +9245,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                 paint_commit();
                             }
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                clear_overlay_canvas(&ov);
+                                // Defer clearing the desynchronized overlay by one animation frame
+                                // so it stays visible until the stamped main canvas commits (no blink).
+                                let gen = clear_gen_up.get();
+                                let gen_cb = clear_gen_up.clone();
+                                let active_cb = active_fh_rc.clone();
+                                let ov_cb = ov.clone();
+                                let clear_cb = Closure::once_into_js(move || {
+                                    if gen_cb.get() == gen && active_cb.borrow().is_none() {
+                                        clear_overlay_canvas(&ov_cb);
+                                    }
+                                });
+                                let scheduled = web_sys::window().is_some_and(|win| {
+                                    win.request_animation_frame(clear_cb.unchecked_ref()).is_ok()
+                                });
+                                if !scheduled {
+                                    clear_overlay_canvas(&ov);
+                                }
                             }
                             hide_dom_cursor(&cursor_dom_ref);
                             *hover_rc.borrow_mut() = None;
@@ -8883,7 +9333,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let _ = last_written_element_id.try_set(Some(element_id.clone()));
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
-                    let convert_shape = curr_tool == WhiteboardTool::Pencil
+                    let convert_shape = matches!(curr_tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
                         && draw_to_shape.try_get_untracked().unwrap_or(false);
                     let mut did_update = false;
                     let mut open_editor: Option<TextEditState> = None;
@@ -9003,7 +9453,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = editing_text.try_set(Some(ed));
                     }
                     let locked = tool_locked.try_get_untracked().unwrap_or(false);
-                    if curr_tool == WhiteboardTool::Pencil {
+                    if matches!(curr_tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                         let _ = selected_ids.try_set(HashSet::new());
                     } else if !locked {
                         let mut sel = HashSet::new();
@@ -9015,11 +9465,35 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 DragAction::Move {
-                    pending_arrow_snap, ..
+                    originals,
+                    pending_arrow_snap,
+                    ..
                 } => {
                     let mut did_update = false;
+                    let move_ts = now_ms();
+                    let moved_ids: HashSet<String> =
+                        originals.iter().map(|(id, _, _)| id.clone()).collect();
                     let _ = notebook.try_update(|nb| {
                         if let Some(p) = nb.active_page_mut() {
+                            for el in &mut p.elements {
+                                let is_moved = moved_ids.contains(&el.id);
+                                let is_bound_arrow = matches!(
+                                    &el.kind,
+                                    ElementKind::Arrow {
+                                        start_binding,
+                                        end_binding,
+                                        ..
+                                    } if start_binding
+                                        .as_ref()
+                                        .is_some_and(|b| moved_ids.contains(&b.element_id))
+                                        || end_binding
+                                            .as_ref()
+                                            .is_some_and(|b| moved_ids.contains(&b.element_id))
+                                );
+                                if is_moved || is_bound_arrow {
+                                    el.updated_at = move_ts;
+                                }
+                            }
                             if let Some((arrow_id, is_start, cand)) = pending_arrow_snap {
                                 if let Some(arrow) =
                                     p.elements.iter_mut().find(|e| e.id == arrow_id)
@@ -9193,6 +9667,7 @@ pub fn WhiteboardView() -> impl IntoView {
         if matches!(
             cur_tool,
             WhiteboardTool::Pencil
+                | WhiteboardTool::Highlighter
                 | WhiteboardTool::Eraser
                 | WhiteboardTool::Laser
                 | WhiteboardTool::BucketFill
@@ -9717,7 +10192,10 @@ pub fn WhiteboardView() -> impl IntoView {
             "text"
         } else if matches!(
             active_tool.get(),
-            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+            WhiteboardTool::Pencil
+                | WhiteboardTool::Highlighter
+                | WhiteboardTool::Eraser
+                | WhiteboardTool::Laser
         ) {
             "none"
         } else {
@@ -9830,6 +10308,19 @@ pub fn WhiteboardView() -> impl IntoView {
     let grp_for_ctx = toggle_group.clone();
     let lck_for_ctx = toggle_lock.clone();
     let z_for_ctx = adjust_z_order.clone();
+    let persist_for_phone = Arc::clone(&persist_notebook);
+    let req_pdf_for_phone = Arc::clone(&request_pdf_page_render);
+    let upd_for_phone = update_selected_elements.clone();
+    let prev_for_phone = preview_selected_elements.clone();
+    let commit_for_phone = commit_slider_drag.clone();
+    let z_for_phone = adjust_z_order.clone();
+    let al_for_phone = align_selected.clone();
+    let grp_for_phone = toggle_group.clone();
+    let lck_for_phone = toggle_lock.clone();
+    let dup_for_phone = duplicate_selected.clone();
+    let del_for_phone = delete_selected.clone();
+    let undo_for_phone = do_undo.clone();
+    let redo_for_phone = do_redo.clone();
 
     // Keep canvas sized & redrawn when entering Editor, and return to Library if sync removes all pages.
     Effect::new(move |_| {
@@ -10022,6 +10513,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             let _ = show_more_tools.try_set(false);
                             let _ = show_zoom_menu.try_set(false);
                             let _ = open_color_popover.try_set(None);
+                            let _ = phone_popover.try_set(PhonePopover::None);
                             let Some(canvas) = canvas_ref.get_untracked() else {
                                 return;
                             };
@@ -11121,7 +11613,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     if editing_text.get().is_some()
                         || matches!(
                             active_tool.get(),
-                            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                            WhiteboardTool::Pencil
+                                | WhiteboardTool::Highlighter
+                                | WhiteboardTool::Eraser
+                                | WhiteboardTool::Laser
                         )
                     {
                         return None;
@@ -11878,6 +12373,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 let cur = active_tool.get();
                                                 let is_active = if t_check == WhiteboardTool::Select {
                                                     matches!(cur, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                                                } else if t_check == WhiteboardTool::Pencil {
+                                                    matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
                                                 } else {
                                                     cur == t_check
                                                 };
@@ -11901,6 +12398,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     let _ = last_tool.try_set(cur);
                                                     let _ = active_tool.try_set(next.clone());
                                                     show_tool_tip(tool_tip_label(&next).to_string());
+                                                } else if t_click == WhiteboardTool::Pencil {
+                                                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                                    let next = if cur == WhiteboardTool::Pencil {
+                                                        WhiteboardTool::Highlighter
+                                                    } else if cur == WhiteboardTool::Highlighter {
+                                                        WhiteboardTool::Pencil
+                                                    } else {
+                                                        last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil)
+                                                    };
+                                                    switch_tool(next);
                                                 } else {
                                                     switch_tool(t_click.clone());
                                                 }
@@ -11911,6 +12418,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     && active_tool.get() == WhiteboardTool::Lasso
                                                 {
                                                     IconKind::Lasso
+                                                } else if t_icon == WhiteboardTool::Pencil
+                                                    && (active_tool.get() == WhiteboardTool::Highlighter
+                                                        || (!matches!(active_tool.get(), WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
+                                                            && last_ink_tool.get() == WhiteboardTool::Highlighter))
+                                                {
+                                                    IconKind::Highlighter
                                                 } else {
                                                     icon
                                                 };
@@ -12613,7 +13126,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         (
-                            matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Custom(_)),
+                            matches!(
+                                tool,
+                                WhiteboardTool::Pencil
+                                    | WhiteboardTool::Highlighter
+                                    | WhiteboardTool::Custom(_)
+                            ),
                             matches!(
                                 tool,
                                 WhiteboardTool::Rectangle
@@ -12652,14 +13170,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     let inspector_vals = Memo::new(move |_| {
                         let _ = inspector_preview_tick.get();
                         let sel = selected_ids.get();
-                        let def_style = default_style.get();
+                        let is_hl_tool = active_tool.get() == WhiteboardTool::Highlighter;
+                        let def_style = if is_hl_tool {
+                            highlighter_style.get()
+                        } else {
+                            default_style.get()
+                        };
                         let mut vals = InspectorValues {
                             stroke_color: def_style.stroke_color,
                             fill_color: def_style.fill_color,
                             fill_style: def_style.fill_style,
                             stroke_width: def_style.stroke_width,
                             stroke_style: def_style.stroke_style,
-                            simulate_pressure: pressure_enabled.get(),
+                            simulate_pressure: !is_hl_tool && pressure_enabled.get(),
                             roughness: def_style.roughness,
                             roundness: def_style.roundness,
                             opacity: def_style.opacity,
@@ -12917,6 +13440,36 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             }
                         >
+                            // Quick Pen | Highlighter mode toggle when no elements are selected
+                            {move || {
+                                let tool = active_tool.get();
+                                let show_ink_switch = selected_ids.get().is_empty()
+                                    && matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter);
+                                show_ink_switch.then(move || view! {
+                                    <div class="wb-prop-group">
+                                        <div class="wb-seg wb-seg-2">
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Pencil { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                aria-label="Pen"
+                                                on:click=move |_| switch_tool(WhiteboardTool::Pencil)
+                                            >
+                                                <Icon kind=IconKind::Pencil size=14 />
+                                                <span>"Pen"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Highlighter { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                aria-label="Highlighter"
+                                                on:click=move |_| switch_tool(WhiteboardTool::Highlighter)
+                                            >
+                                                <Icon kind=IconKind::Highlighter size=14 />
+                                                <span>"Highlighter"</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                })
+                            }}
                             // Stroke Color (hidden for pure media selections like Image/PDF/FileCard)
                             {move || {
                                 let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky) = prop_ctx.get();
@@ -12926,11 +13479,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                 show_stroke.then(move || {
                                     let u_pop = u_stroke.clone();
                                     let u_pick_pop = u_stroke_pick.clone();
+                                    let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                        && selected_ids.get().is_empty();
+                                    let swatches = if is_hl_mode { HIGHLIGHTER_SWATCHES } else { STROKE_SWATCHES };
                                     view! {
                                     <div class="wb-prop-group">
-                                        <span class="wb-prop-label">"Stroke"</span>
+                                        <span class="wb-prop-label">{if is_hl_mode { "Highlighter" } else { "Stroke" }}</span>
                                         <div class="wb-swatches">
-                                            {STROKE_SWATCHES.into_iter().map(|c| {
+                                            {swatches.into_iter().map(|c| {
                                                 let u = u_stroke.clone();
                                                 view! {
                                                     <button
@@ -12940,7 +13496,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         title=c
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
+                                                                update_tool_style!(|s| s.stroke_color = c.to_string());
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
                                                             }
@@ -13005,7 +13561,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         title=name
                                                                         on:click=move |_| {
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
+                                                                                update_tool_style!(|s| s.stroke_color = stroke_hex.to_string());
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
                                                                             }
@@ -13031,7 +13587,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                                update_tool_style!(|s| s.stroke_color = c);
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                             }
@@ -13051,7 +13607,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     let raw = event_target_value(&ev).trim().to_string();
                                                                     if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
                                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                            let _ = default_style.try_update(|s| s.stroke_color = raw);
+                                                                            update_tool_style!(|s| s.stroke_color = raw);
                                                                         } else {
                                                                             u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
                                                                         }
@@ -13069,7 +13625,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 on:input=move |ev| {
                                                                     let c = event_target_value(&ev);
                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                        let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                        update_tool_style!(|s| s.stroke_color = c);
                                                                     } else {
                                                                         u_wheel(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                     }
@@ -13300,14 +13856,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let u_sw = update_stroke.clone();
                                 let u_sw_num = upd_sw_num.clone();
                                 let u_ss = update_stroke.clone();
-                                show_width.then(move || view! {
+                                show_width.then(move || {
+                                    let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                        && selected_ids.get().is_empty();
+                                    let width_presets = if is_hl_mode {
+                                        [(12.0, "Thin", IconKind::StrokeThin), (20.0, "Medium", IconKind::StrokeBold), (32.0, "Bold", IconKind::StrokeExtra)]
+                                    } else {
+                                        [(1.5, "Thin", IconKind::StrokeThin), (2.0, "Medium", IconKind::StrokeBold), (3.0, "Bold", IconKind::StrokeExtra)]
+                                    };
+                                    view! {
                                     <div class="wb-prop-group">
                                         <div class="wb-prop-label">
-                                            <span>{if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
+                                            <span>{if is_hl_mode { "Highlighter width" } else if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
                                             <span>{move || format!("{:.1}px", inspector_vals.get().stroke_width)}</span>
                                         </div>
                                         <div class="wb-seg wb-seg-3">
-                                            {[(1.5, "Thin", IconKind::StrokeThin), (2.0, "Medium", IconKind::StrokeBold), (3.0, "Bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
+                                            {width_presets.into_iter().map(|(w, lbl, icon)| {
                                                 let u = u_sw.clone();
                                                 view! {
                                                     <button
@@ -13317,7 +13881,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         aria-label=lbl
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                                update_tool_style!(|s| s.stroke_width = w);
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_width = w));
                                                             }
@@ -13345,7 +13909,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                            update_tool_style!(|s| s.stroke_width = w);
                                                         } else {
                                                             upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
                                                         }
@@ -13367,7 +13931,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                            update_tool_style!(|s| s.stroke_width = w);
                                                         } else {
                                                             u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
                                                         }
@@ -13389,7 +13953,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         aria-label=lbl
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                let _ = default_style.try_update(|s| s.stroke_style = ss);
+                                                                update_tool_style!(|s| s.stroke_style = ss);
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_style = ss));
                                                             }
@@ -13399,15 +13963,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }).collect_view()}
                                         </div>
                                     </div>
+                                    }
                                 })
                             }}
 
                             // Pen Pressure Sensitivity (always shown under Pencil / Freehand properties)
                             {move || {
                                 let (has_pen, _, _, _, _, _) = prop_ctx.get();
+                                let hide_for_hl = active_tool.get() == WhiteboardTool::Highlighter
+                                    && selected_ids.get().is_empty();
                                 let u_press_on = update_pressure.clone();
                                 let u_press_off = update_pressure.clone();
-                                has_pen.then(move || view! {
+                                (has_pen && !hide_for_hl).then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Pressure"</span>
                                         <div class="wb-seg wb-seg-2">
@@ -14263,7 +14830,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                             let op = (v / 100.0).clamp(0.1, 1.0);
                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                let _ = default_style.try_update(|s| s.opacity = op);
+                                                update_tool_style!(|s| s.opacity = op);
                                             } else {
                                                 upd_op_preview(Rc::new(move |el| el.style.opacity = op));
                                             }
@@ -14732,7 +15299,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         ><Icon kind=IconKind::Plus size=14 /></button>
                     </div>
 
-                    <div class="wb-pill-group">
+                    <div class="wb-pill-group wb-undo-redo-group">
                         <button
                             type="button"
                             class="wb-ctrl-btn"
@@ -15015,6 +15582,49 @@ pub fn WhiteboardView() -> impl IntoView {
                         <div class="wb-menu-section-label">"More tools"</div>
                         <button
                             type="button"
+                            class=move || if tool_locked.get() { "wb-menu-item wb-phone-only-item active" } else { "wb-menu-item wb-phone-only-item" }
+                            on:click=move |_| {
+                                let mut now_locked = false;
+                                let _ = tool_locked.try_update(|v| {
+                                    *v = !*v;
+                                    now_locked = *v;
+                                });
+                                let _ = show_more_tools.try_set(false);
+                                show_tool_tip(if now_locked {
+                                    "Tool locked — Q".to_string()
+                                } else {
+                                    "Tool unlocked — Q".to_string()
+                                });
+                            }
+                        >
+                            <Icon kind=IconKind::LockKeyhole size=14 />
+                            <span>{move || if tool_locked.get() { "Unlock tool" } else { "Lock tool" }}</span>
+                            <span class="wb-menu-kbd">"Q"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if pen_mode.get() { "wb-menu-item wb-phone-only-item active" } else { "wb-menu-item wb-phone-only-item" }
+                            on:click=move |_| {
+                                let mut now_pen = false;
+                                let _ = pen_mode.try_update(|v| {
+                                    *v = !*v;
+                                    now_pen = *v;
+                                });
+                                let _ = show_more_tools.try_set(false);
+                                show_tool_tip(if now_pen {
+                                    "Pen mode on (stylus draws, touch pans)".to_string()
+                                } else {
+                                    "Pen mode off".to_string()
+                                });
+                            }
+                        >
+                            <Icon kind=IconKind::PenTool size=14 />
+                            <span>{move || if pen_mode.get() { "Pen mode: On" } else { "Pen mode: Off" }}</span>
+                            <span class="wb-menu-kbd">""</span>
+                        </button>
+                        <div class="wb-menu-sep wb-phone-only-item" />
+                        <button
+                            type="button"
                             class=move || if active_tool.get() == WhiteboardTool::Image { "wb-menu-item active" } else { "wb-menu-item" }
                             on:click=move |_| {
                                 let _ = show_more_tools.try_set(false);
@@ -15062,6 +15672,18 @@ pub fn WhiteboardView() -> impl IntoView {
                             <Icon kind=IconKind::Sparkles size=14 />
                             <span>"Laser pointer"</span>
                             <span class="wb-menu-kbd">"K"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::Highlighter { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::Highlighter);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::Highlighter size=14 />
+                            <span>"Highlighter"</span>
+                            <span class="wb-menu-kbd">"M"</span>
                         </button>
                         <button
                             type="button"
@@ -15114,6 +15736,1616 @@ pub fn WhiteboardView() -> impl IntoView {
                         </button>
                     </div>
                 })}
+
+                // Mobile Phone (Portrait + Landscape) Excalidraw-Parity Two-Tier Contextual Dock & Popovers
+                // Shown strictly on phones via CSS; desktop and tablet keep .wb-dock + .wb-props untouched.
+                {move || {
+                    let hide_phone_dock = notebook.with(|nb| nb.view_mode || nb.zen_mode);
+                    let p_phone = Arc::clone(&persist_for_phone);
+                    let req_pdf_ph = Arc::clone(&req_pdf_for_phone);
+                    let upd_ph = upd_for_phone.clone();
+                    let prev_ph = prev_for_phone.clone();
+                    let commit_ph = commit_for_phone.clone();
+                    let z_ph = z_for_phone.clone();
+                    let al_ph = al_for_phone.clone();
+                    let grp_ph = grp_for_phone.clone();
+                    let lck_ph = lck_for_phone.clone();
+                    let dup_ph = dup_for_phone.clone();
+                    let del_ph = del_for_phone.clone();
+                    let undo_ph = undo_for_phone.clone();
+                    let redo_ph = redo_for_phone.clone();
+
+                    (!hide_phone_dock).then(move || {
+                        let ph_ctx = Memo::new(move |_| {
+                            let tool = active_tool.get();
+                            let sel = selected_ids.get();
+                            if matches!(tool, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                                && !sel.is_empty()
+                            {
+                                if let Some(res) = notebook.with(|nb_now| {
+                                    nb_now.active_page().map(|p| {
+                                        let mut has_pen = false;
+                                        let mut has_shape = false;
+                                        let mut has_line = false;
+                                        let mut has_arrow = false;
+                                        let mut has_text = false;
+                                        let mut has_sticky = false;
+                                        let mut has_media = false;
+                                        for e in p.elements.iter().filter(|e| sel.contains(&e.id)) {
+                                            match &e.kind {
+                                                ElementKind::Freehand { .. } => has_pen = true,
+                                                ElementKind::Rectangle
+                                                | ElementKind::Diamond
+                                                | ElementKind::Ellipse
+                                                | ElementKind::Frame { .. } => has_shape = true,
+                                                ElementKind::Line { .. } => has_line = true,
+                                                ElementKind::Arrow { .. } => has_arrow = true,
+                                                ElementKind::Text { .. } => has_text = true,
+                                                ElementKind::StickyNote { .. } => has_sticky = true,
+                                                ElementKind::Image { .. }
+                                                | ElementKind::PdfDocument { .. }
+                                                | ElementKind::FileCard { .. } => has_media = true,
+                                                _ => {}
+                                            }
+                                        }
+                                        (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky, has_media)
+                                    })
+                                }) {
+                                    return res;
+                                }
+                            }
+                            (
+                                matches!(
+                                    tool,
+                                    WhiteboardTool::Pencil
+                                        | WhiteboardTool::Highlighter
+                                        | WhiteboardTool::Custom(_)
+                                ),
+                                matches!(
+                                    tool,
+                                    WhiteboardTool::Rectangle
+                                        | WhiteboardTool::Diamond
+                                        | WhiteboardTool::Ellipse
+                                        | WhiteboardTool::Frame
+                                ),
+                                tool == WhiteboardTool::Line,
+                                tool == WhiteboardTool::Arrow,
+                                tool == WhiteboardTool::Text,
+                                tool == WhiteboardTool::StickyNote,
+                                false,
+                            )
+                        });
+
+                        #[derive(Clone, PartialEq)]
+                        struct PhoneVals {
+                            stroke_color: String,
+                            fill_color: String,
+                            fill_style: FillStyle,
+                            stroke_width: f64,
+                            stroke_style: StrokeStyle,
+                            simulate_pressure: bool,
+                            roughness: u8,
+                            roundness: f64,
+                            opacity: f64,
+                            routing: ArrowRouting,
+                            start_head: Arrowhead,
+                            end_head: Arrowhead,
+                            font_size: f64,
+                            font_family: FontFamily,
+                            text_align: TextAlign,
+                        }
+
+                        let ph_vals = Memo::new(move |_| {
+                            let _ = inspector_preview_tick.get();
+                            let sel = selected_ids.get();
+                            let is_hl = active_tool.get() == WhiteboardTool::Highlighter;
+                            let def = if is_hl {
+                                highlighter_style.get()
+                            } else {
+                                default_style.get()
+                            };
+                            let mut v = PhoneVals {
+                                stroke_color: def.stroke_color,
+                                fill_color: def.fill_color,
+                                fill_style: def.fill_style,
+                                stroke_width: def.stroke_width,
+                                stroke_style: def.stroke_style,
+                                simulate_pressure: !is_hl && pressure_enabled.get(),
+                                roughness: def.roughness,
+                                roundness: def.roundness,
+                                opacity: def.opacity,
+                                routing: default_routing.get(),
+                                start_head: default_start_head.get(),
+                                end_head: default_end_head.get(),
+                                font_size: default_font_size.get(),
+                                font_family: default_font_family.get(),
+                                text_align: default_text_align.get(),
+                            };
+                            if !sel.is_empty() {
+                                notebook.with(|nb_now| {
+                                    if let Some(p) = nb_now.active_page() {
+                                        if let Some(el) = p.elements.iter().find(|e| sel.contains(&e.id)) {
+                                            v.stroke_color = el.style.stroke_color.clone();
+                                            v.fill_color = el.style.fill_color.clone();
+                                            v.fill_style = el.style.fill_style;
+                                            v.stroke_width = el.style.stroke_width;
+                                            v.stroke_style = el.style.stroke_style;
+                                            v.simulate_pressure = el.style.simulate_pressure;
+                                            v.roughness = el.style.roughness;
+                                            v.roundness = el.style.roundness;
+                                            v.opacity = el.style.opacity;
+                                            match &el.kind {
+                                                ElementKind::Arrow { routing, start_head, end_head, .. } => {
+                                                    v.routing = *routing;
+                                                    v.start_head = *start_head;
+                                                    v.end_head = *end_head;
+                                                }
+                                                ElementKind::Text { font_size, font_family, align, .. } => {
+                                                    v.font_size = *font_size;
+                                                    v.font_family = *font_family;
+                                                    v.text_align = *align;
+                                                }
+                                                ElementKind::StickyNote { font_size, font_family, .. } => {
+                                                    v.font_size = *font_size;
+                                                    v.font_family = *font_family;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            v
+                        });
+
+                        let toggle_pop = move |target: PhonePopover| {
+                            let _ = show_more_tools.try_set(false);
+                            let _ = show_menu.try_set(false);
+                            let _ = show_zoom_menu.try_set(false);
+                            let _ = phone_popover.try_update(|cur| {
+                                *cur = if *cur == target { PhonePopover::None } else { target };
+                            });
+                        };
+
+                        let p_crop_bar = Arc::clone(&p_phone);
+                        let p_pop_actions = Arc::clone(&p_phone);
+                        let req_pdf_actions = Arc::clone(&req_pdf_ph);
+                        let upd_pop = upd_ph.clone();
+                        let prev_pop = prev_ph.clone();
+                        let commit_pop = commit_ph.clone();
+                        let z_pop = z_ph.clone();
+                        let al_pop = al_ph.clone();
+                        let grp_pop = grp_ph.clone();
+                        let lck_pop = lck_ph.clone();
+                        let dup_pop = dup_ph.clone();
+                        let del_pop = del_ph.clone();
+
+                        view! {
+                            <div
+                                class="wb-phone-dock-stack"
+                                on:pointerdown=move |ev: web_sys::PointerEvent| ev.stop_propagation()
+                                on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                            >
+                                // Floating Popover Layer (anchored directly above the dock stack)
+                                {move || {
+                                    let pop = phone_popover.get();
+                                    let u_base = upd_pop.clone();
+                                    let prev_base = prev_pop.clone();
+                                    let commit_base = commit_pop.clone();
+                                    let z_base = z_pop.clone();
+                                    let al_base = al_pop.clone();
+                                    let grp_base = grp_pop.clone();
+                                    let lck_base = lck_pop.clone();
+                                    let dup_base = dup_pop.clone();
+                                    let del_base = del_pop.clone();
+                                    let p_act = Arc::clone(&p_pop_actions);
+                                    let req_pdf_act = Arc::clone(&req_pdf_actions);
+
+                                    match pop {
+                                        PhonePopover::None => None,
+
+                                        // Floating sub-tool pills (Excalidraw shots 5 & 7)
+                                        PhonePopover::ToolGroupSelect => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-select" role="toolbar" aria-label="Selection tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Select { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Selection"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Select)
+                                                ><Icon kind=IconKind::MousePointer size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Lasso { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Lasso selection"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Lasso)
+                                                ><Icon kind=IconKind::Lasso size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        PhonePopover::ToolGroupInk => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-ink" role="toolbar" aria-label="Drawing tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Pencil { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Pen"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Pencil)
+                                                ><Icon kind=IconKind::Pencil size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Highlighter { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Highlighter"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Highlighter)
+                                                ><Icon kind=IconKind::Highlighter size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        PhonePopover::ToolGroupShape => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-shape" role="toolbar" aria-label="Shape tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Rectangle { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Rectangle"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Rectangle)
+                                                ><Icon kind=IconKind::Square size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Diamond { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Diamond"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Diamond)
+                                                ><Icon kind=IconKind::Diamond size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Ellipse { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Ellipse"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Ellipse)
+                                                ><Icon kind=IconKind::Circle size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        PhonePopover::ToolGroupLine => Some(view! {
+                                            <div class="wb-tool-pill wb-pill-pos-line" role="toolbar" aria-label="Arrow and line tools">
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Arrow { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Arrow"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Arrow)
+                                                ><Icon kind=IconKind::ArrowRight size=16 /></button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tool.get() == WhiteboardTool::Line { "wb-tool-pill-btn active" } else { "wb-tool-pill-btn" }
+                                                    aria-label="Line"
+                                                    on:click=move |_| switch_tool(WhiteboardTool::Line)
+                                                ><Icon kind=IconKind::Minus size=16 /></button>
+                                            </div>
+                                        }.into_any()),
+
+                                        // Stroke Color Popover
+                                        PhonePopover::StrokeColor => {
+                                            let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                                && selected_ids.get().is_empty();
+                                            let active_col = ph_vals.get().stroke_color;
+                                            let shades = shades_for_color(&active_col);
+                                            let u_hex = u_base.clone();
+                                            let u_wheel = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Stroke color">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">{if is_hl_mode { "Highlighter" } else { "Stroke" }}</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, stroke_hex, _)| {
+                                                                let u = u_base.clone();
+                                                                let is_tr = stroke_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = ph_vals.get().stroke_color.eq_ignore_ascii_case(stroke_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { stroke_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style!(|s| s.stroke_color = stroke_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_base.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().stroke_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style!(|s| s.stroke_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.stroke_color = c.clone()));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-hex-row">
+                                                        <input
+                                                            type="text"
+                                                            class="wb-hex-input"
+                                                            aria-label="Stroke hex color"
+                                                            prop:value=move || ph_vals.get().stroke_color
+                                                            on:change=move |ev| {
+                                                                let raw = event_target_value(&ev).trim().to_string();
+                                                                if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        update_tool_style!(|s| s.stroke_color = raw);
+                                                                    } else {
+                                                                        u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
+                                                                    }
+                                                                }
+                                                            }
+                                                        />
+                                                        <input
+                                                            type="color"
+                                                            class="wb-color-picker"
+                                                            title="Custom color"
+                                                            prop:value=move || {
+                                                                let sc = ph_vals.get().stroke_color;
+                                                                if sc.starts_with('#') && sc.len() == 7 { sc } else { "#1e293b".to_string() }
+                                                            }
+                                                            on:input=move |ev| {
+                                                                let val = event_target_value(&ev);
+                                                                if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                    update_tool_style!(|s| s.stroke_color = val);
+                                                                } else {
+                                                                    u_wheel(Rc::new(move |el| el.style.stroke_color = val.clone()));
+                                                                }
+                                                            }
+                                                        />
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Background Color Popover
+                                        PhonePopover::BgColor => {
+                                            let active_bg = ph_vals.get().fill_color;
+                                            let shades = shades_for_color(&active_bg);
+                                            let u_hex = u_base.clone();
+                                            let u_wheel = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Background color">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Background"</span>
+                                                        <div class="wb-color-grid">
+                                                            {POPOVER_PRESETS.into_iter().map(|(name, _, bg_hex)| {
+                                                                let u = u_base.clone();
+                                                                let is_tr = bg_hex == "transparent";
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || {
+                                                                            let active = ph_vals.get().fill_color.eq_ignore_ascii_case(bg_hex);
+                                                                            match (active, is_tr) {
+                                                                                (true, true) => "wb-swatch transparent active",
+                                                                                (true, false) => "wb-swatch active",
+                                                                                (false, true) => "wb-swatch transparent",
+                                                                                (false, false) => "wb-swatch",
+                                                                            }
+                                                                        }
+                                                                        style:background-color=if is_tr { "" } else { bg_hex }
+                                                                        title=name
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style!(|s| s.fill_color = bg_hex.to_string());
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = bg_hex.to_string()));
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Shades"</span>
+                                                        <div class="wb-shade-row">
+                                                            {shades.into_iter().enumerate().map(|(idx, sh)| {
+                                                                let u = u_base.clone();
+                                                                let sh_click = sh.clone();
+                                                                let sh_cls = sh.clone();
+                                                                let sh_bg = sh.clone();
+                                                                let lbl = format!("S{}", idx + 1);
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().fill_color.eq_ignore_ascii_case(&sh_cls) { "wb-shade-btn active" } else { "wb-shade-btn" }
+                                                                        style:background-color=sh_bg
+                                                                        on:click=move |_| {
+                                                                            let c = sh_click.clone();
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                update_tool_style!(|s| s.fill_color = c);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| el.style.fill_color = c.clone()));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-hex-row">
+                                                        <input
+                                                            type="text"
+                                                            class="wb-hex-input"
+                                                            aria-label="Background hex color"
+                                                            prop:value=move || ph_vals.get().fill_color
+                                                            on:change=move |ev| {
+                                                                let raw = event_target_value(&ev).trim().to_string();
+                                                                if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        update_tool_style!(|s| s.fill_color = raw);
+                                                                    } else {
+                                                                        u_hex(Rc::new(move |el| el.style.fill_color = raw.clone()));
+                                                                    }
+                                                                }
+                                                            }
+                                                        />
+                                                        <input
+                                                            type="color"
+                                                            class="wb-color-picker"
+                                                            title="Custom background color"
+                                                            prop:value=move || {
+                                                                let fc = ph_vals.get().fill_color;
+                                                                if fc.starts_with('#') && fc.len() == 7 { fc } else { "#ffffff".to_string() }
+                                                            }
+                                                            on:input=move |ev| {
+                                                                let val = event_target_value(&ev);
+                                                                if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                    update_tool_style!(|s| s.fill_color = val);
+                                                                } else {
+                                                                    u_wheel(Rc::new(move |el| el.style.fill_color = val.clone()));
+                                                                }
+                                                            }
+                                                        />
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Sliders / Style Properties Popover (Excalidraw shots 3 & 8)
+                                        PhonePopover::StyleProps => {
+                                            let (has_pen, has_shape, has_line, has_arrow, _has_text, _has_sticky, has_media) = ph_ctx.get();
+                                            let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                                && selected_ids.get().is_empty();
+                                            let show_sw = has_pen || has_shape || has_line || has_arrow;
+                                            let show_ss = has_shape || has_line || has_arrow;
+                                            let show_fill = has_shape;
+                                            let show_pressure = has_pen && !is_hl_mode;
+                                            let show_slop = has_shape || has_line || has_arrow;
+                                            let show_edges = has_shape || has_media;
+                                            let u_sw = u_base.clone();
+                                            let u_ss = u_base.clone();
+                                            let u_fill = u_base.clone();
+                                            let u_pr_on = u_base.clone();
+                                            let u_pr_off = u_base.clone();
+                                            let u_rough = u_base.clone();
+                                            let u_edge = u_base.clone();
+                                            let width_presets: [(f64, &str, f64); 3] = if is_hl_mode {
+                                                [(14.0, "Thin", 1.5), (20.0, "Medium", 2.5), (28.0, "Thick", 4.0)]
+                                            } else {
+                                                [(2.0, "Thin", 1.5), (4.0, "Bold", 2.5), (8.0, "Extra bold", 4.0)]
+                                            };
+
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Style properties">
+                                                    {show_fill.then(move || {
+                                                        let u_f = u_fill.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Fill"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(FillStyle::Hachure, "Hachure", IconKind::FillHachure), (FillStyle::CrossHatch, "Cross-hatch", IconKind::FillCrossHatch), (FillStyle::Solid, "Solid", IconKind::FillSolid)].into_iter().map(|(fs, lbl, ic)| {
+                                                                        let u = u_f.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if ph_vals.get().fill_style == fs { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        update_tool_style!(|s| s.fill_style = fs);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.fill_style = fs));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_sw.then(move || {
+                                                        let u_w = u_sw.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Stroke width"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {width_presets.into_iter().map(|(w, lbl, line_h)| {
+                                                                        let u = u_w.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if (ph_vals.get().stroke_width - w).abs() < 0.9 { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        update_tool_style!(|s| s.stroke_width = w);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.stroke_width = w));
+                                                                                    }
+                                                                                }
+                                                                            >
+                                                                                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                                                                                    <line x1="2" y1="8" x2="14" y2="8" stroke="currentColor" stroke-width=format!("{line_h}") stroke-linecap="round" />
+                                                                                </svg>
+                                                                            </button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_ss.then(move || {
+                                                        let u_s = u_ss.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Stroke style"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(StrokeStyle::Solid, "Solid", IconKind::LineSolid), (StrokeStyle::Dashed, "Dashed", IconKind::LineDashed), (StrokeStyle::Dotted, "Dotted", IconKind::LineDotted)].into_iter().map(|(ss, lbl, ic)| {
+                                                                        let u = u_s.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if ph_vals.get().stroke_style == ss { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        update_tool_style!(|s| s.stroke_style = ss);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.stroke_style = ss));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_pressure.then(move || {
+                                                        let u_on = u_pr_on.clone();
+                                                        let u_off = u_pr_off.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Pressure"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().simulate_pressure { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        title="Pressure sensitivity on"
+                                                                        aria-label="Pressure sensitivity on"
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                pressure_manual_uniform.set_value(false);
+                                                                                let _ = pressure_enabled.try_set(true);
+                                                                                let _ = default_style.try_update(|s| s.simulate_pressure = true);
+                                                                            } else {
+                                                                                u_on(Rc::new(|el| el.style.simulate_pressure = true));
+                                                                            }
+                                                                        }
+                                                                    ><Icon kind=IconKind::PressureVariable size=16 /></button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if !ph_vals.get().simulate_pressure { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        title="Uniform stroke width"
+                                                                        aria-label="Uniform stroke width"
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                pressure_manual_uniform.set_value(true);
+                                                                                let _ = pressure_enabled.try_set(false);
+                                                                                let _ = default_style.try_update(|s| s.simulate_pressure = false);
+                                                                            } else {
+                                                                                u_off(Rc::new(|el| el.style.simulate_pressure = false));
+                                                                            }
+                                                                        }
+                                                                    ><Icon kind=IconKind::PressureUniform size=16 /></button>
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_slop.then(move || {
+                                                        let u_r = u_rough.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Sloppiness"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(0u8, "Architect", IconKind::RoughArchitect), (1u8, "Artist", IconKind::RoughArtist), (2u8, "Cartoonist", IconKind::RoughCartoon)].into_iter().map(|(r, lbl, ic)| {
+                                                                        let u = u_r.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if ph_vals.get().roughness == r { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        let _ = default_style.try_update(|s| s.roughness = r);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.roughness = r));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    {show_edges.then(move || {
+                                                        let u_e = u_edge.clone();
+                                                        view! {
+                                                            <div class="wb-phone-pop-sec">
+                                                                <span class="wb-phone-pop-label">"Edges"</span>
+                                                                <div class="wb-phone-opt-row">
+                                                                    {[(0.0, "Sharp", IconKind::EdgeSharp), (10.0, "Round", IconKind::EdgeRound)].into_iter().map(|(rd, lbl, ic)| {
+                                                                        let u = u_e.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class=move || if (ph_vals.get().roundness - rd).abs() < 0.5 { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                                title=lbl
+                                                                                aria-label=lbl
+                                                                                on:click=move |_| {
+                                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                        let _ = default_style.try_update(|s| s.roundness = rd);
+                                                                                    } else {
+                                                                                        u(Rc::new(move |el| el.style.roundness = rd));
+                                                                                    }
+                                                                                }
+                                                                            ><Icon kind=ic size=15 /></button>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Opacity"</span>
+                                                        <input
+                                                            type="range"
+                                                            class="wb-phone-range"
+                                                            min="10"
+                                                            max="100"
+                                                            aria-label="Opacity"
+                                                            prop:value=move || format!("{}", (ph_vals.get().opacity * 100.0).round() as i32)
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                                                    let op = (v / 100.0).clamp(0.1, 1.0);
+                                                                    if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                        update_tool_style!(|s| s.opacity = op);
+                                                                    } else {
+                                                                        prev_base(Rc::new(move |el| el.style.opacity = op));
+                                                                    }
+                                                                }
+                                                            }
+                                                            on:change=move |_| commit_base()
+                                                        />
+                                                        <div class="wb-phone-range-ends">
+                                                            <span>"0"</span>
+                                                            <span>{move || format!("{}", (ph_vals.get().opacity * 100.0).round() as i32)}</span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Arrowheads Popover (Excalidraw shot 1)
+                                        PhonePopover::ArrowHeads => {
+                                            let u_sh = u_base.clone();
+                                            let u_eh = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Arrowheads">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Start arrowhead"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "←"), (Arrowhead::Triangle, "◀"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
+                                                                let u = u_sh.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().start_head == ah { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_start_head.try_set(ah);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Arrow { start_head, .. } = &mut el.kind {
+                                                                                        *start_head = ah;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"End arrowhead"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(Arrowhead::None, "—"), (Arrowhead::Arrow, "→"), (Arrowhead::Triangle, "▶"), (Arrowhead::Dot, "•"), (Arrowhead::Bar, "|")].into_iter().map(|(ah, lbl)| {
+                                                                let u = u_eh.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().end_head == ah { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_end_head.try_set(ah);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Arrow { end_head, .. } = &mut el.kind {
+                                                                                        *end_head = ah;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Arrow Routing / Curve Popover (Excalidraw shot 1)
+                                        PhonePopover::ArrowRoute => {
+                                            let u_rt = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Arrow type">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Arrow type"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(ArrowRouting::Straight, "Sharp"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
+                                                                let u = u_rt.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().routing == rt { "wb-phone-opt-btn wide active" } else { "wb-phone-opt-btn wide" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_routing.try_set(rt);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Arrow { routing, .. } = &mut el.kind {
+                                                                                        *routing = rt;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Font Family & Alignment Popover (Excalidraw shot 2)
+                                        PhonePopover::FontFamily => {
+                                            let u_ff = u_base.clone();
+                                            let u_al = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Font family and alignment">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Font family"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(FontFamily::Hand, "Hand"), (FontFamily::Sans, "Sans"), (FontFamily::Mono, "Mono")].into_iter().map(|(ff, lbl)| {
+                                                                let u = u_ff.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().font_family == ff { "wb-phone-opt-btn wide active" } else { "wb-phone-opt-btn wide" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_font_family.try_set(ff);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    let mut is_t = false;
+                                                                                    match &mut el.kind {
+                                                                                        ElementKind::Text { font_family, .. } => { *font_family = ff; is_t = true; }
+                                                                                        ElementKind::StickyNote { font_family, .. } => { *font_family = ff; }
+                                                                                        _ => {}
+                                                                                    }
+                                                                                    if is_t { sync_text_element_bounds(el); }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Text align"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(TextAlign::Left, IconKind::AlignLeft), (TextAlign::Center, IconKind::AlignCenter), (TextAlign::Right, IconKind::AlignRight)].into_iter().map(|(al, ic)| {
+                                                                let u = u_al.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if ph_vals.get().text_align == al { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_text_align.try_set(al);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    if let ElementKind::Text { align, .. } = &mut el.kind {
+                                                                                        *align = al;
+                                                                                    }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    ><Icon kind=ic size=15 /></button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Font Size Popover (Excalidraw shot 2)
+                                        PhonePopover::FontSize => {
+                                            let u_fs = u_base.clone();
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Font size">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Font size"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            {[(16.0, "S"), (22.0, "M"), (30.0, "L"), (42.0, "XL")].into_iter().map(|(fs, lbl)| {
+                                                                let u = u_fs.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if (ph_vals.get().font_size - fs).abs() < 1.0 { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                                        on:click=move |_| {
+                                                                            if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
+                                                                                let _ = default_font_size.try_set(fs);
+                                                                            } else {
+                                                                                u(Rc::new(move |el| {
+                                                                                    let mut is_t = false;
+                                                                                    match &mut el.kind {
+                                                                                        ElementKind::Text { font_size, .. } => { *font_size = fs; is_t = true; }
+                                                                                        ElementKind::StickyNote { font_size, .. } => { *font_size = fs; }
+                                                                                        _ => {}
+                                                                                    }
+                                                                                    if is_t { sync_text_element_bounds(el); }
+                                                                                }));
+                                                                            }
+                                                                        }
+                                                                    >{lbl}</button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+
+                                        // Selection Actions Popover (Excalidraw shot 4: Layers, Align 2x3, Actions + Crop/PDF/Download)
+                                        PhonePopover::Actions => {
+                                            let sel = selected_ids.get();
+                                            let sel_count = sel.len();
+                                            if sel_count == 0 {
+                                                return None;
+                                            }
+                                            let z1 = z_base.clone();
+                                            let z2 = z_base.clone();
+                                            let z3 = z_base.clone();
+                                            let z4 = z_base.clone();
+                                            let a1 = al_base.clone();
+                                            let a2 = al_base.clone();
+                                            let a3 = al_base.clone();
+                                            let a4 = al_base.clone();
+                                            let a5 = al_base.clone();
+                                            let a6 = al_base.clone();
+
+                                            let single_image = if sel_count == 1 {
+                                                sel.iter().next().cloned().and_then(|id| {
+                                                    notebook.try_with_untracked(|nb| {
+                                                        nb.active_page()
+                                                            .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                            .and_then(|el| match &el.kind {
+                                                                ElementKind::Image { crop, .. } => Some((id.clone(), crop.is_some())),
+                                                                _ => None,
+                                                            })
+                                                    }).flatten()
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            let single_pdf = if sel_count == 1 {
+                                                sel.iter().next().cloned().and_then(|id| {
+                                                    notebook.try_with_untracked(|nb| {
+                                                        nb.active_page()
+                                                            .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                            .and_then(|el| match &el.kind {
+                                                                ElementKind::PdfDocument { pages, current_page, total_pages, asset_id, cover_asset_id, .. } => {
+                                                                    Some((id.clone(), *current_page, (*total_pages).max(pages.len()).max(1), asset_id.clone(), cover_asset_id.clone()))
+                                                                }
+                                                                _ => None,
+                                                            })
+                                                    }).flatten()
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            let single_dl = if sel_count == 1 {
+                                                sel.iter().next().cloned().and_then(|id| {
+                                                    notebook.try_with_untracked(|nb| {
+                                                        nb.active_page()
+                                                            .and_then(|p| p.elements.iter().find(|e| e.id == id))
+                                                            .and_then(extract_downloadable_media)
+                                                    }).flatten()
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            let crop_btn = single_image.as_ref().map(|(img_id, _)| {
+                                                let id_act = img_id.clone();
+                                                let id_clk = img_id.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if cropping_image_id.get().as_deref() == Some(id_act.as_str()) { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
+                                                        title="Crop image"
+                                                        aria-label="Crop image"
+                                                        on:click=move |_| {
+                                                            let cur = cropping_image_id.try_get_untracked().flatten();
+                                                            if cur.as_deref() == Some(id_clk.as_str()) {
+                                                                let _ = cropping_image_id.try_set(None);
+                                                            } else {
+                                                                let _ = cropping_image_id.try_set(Some(id_clk.clone()));
+                                                            }
+                                                            let _ = phone_popover.try_set(PhonePopover::None);
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    ><Icon kind=IconKind::Crop size=15 /></button>
+                                                }
+                                            });
+
+                                            let reset_crop_btn = single_image.and_then(|(img_id, has_crop)| {
+                                                if !has_crop { return None; }
+                                                let p_rc = Arc::clone(&p_act);
+                                                Some(view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-opt-btn"
+                                                        title="Reset crop"
+                                                        aria-label="Reset crop"
+                                                        on:click=move |_| {
+                                                            push_history();
+                                                            let ts = now_ms();
+                                                            let mut out = None;
+                                                            let _ = notebook.try_update(|nb_m| {
+                                                                if let Some(p) = nb_m.active_page_mut() {
+                                                                    if let Some(t) = p.elements.iter_mut().find(|e| e.id == img_id) {
+                                                                        geometry::reset_image_crop(t);
+                                                                        t.updated_at = ts;
+                                                                    }
+                                                                    p.updated_at = ts;
+                                                                    nb_m.updated_at = ts;
+                                                                    out = Some(nb_m.clone());
+                                                                }
+                                                            });
+                                                            if let Some(nb_s) = out { p_rc(&nb_s); }
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    ><Icon kind=IconKind::RotateCcw size=15 /></button>
+                                                })
+                                            });
+
+                                            let dl_btn = single_dl.map(|media| {
+                                                let lbl = match &media {
+                                                    DownloadableMedia::Pdf { .. } => "Download PDF",
+                                                    DownloadableMedia::Image { .. } => "Download image",
+                                                };
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-opt-btn"
+                                                        title=lbl
+                                                        aria-label=lbl
+                                                        on:click=move |_| {
+                                                            let uid_opt = auth.user.try_get_untracked().flatten().map(|u| u.uid);
+                                                            spawn_download_media(media.clone(), uid_opt, ctx_toast);
+                                                            let _ = phone_popover.try_set(PhonePopover::None);
+                                                        }
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                                            <polyline points="7 10 12 15 17 10" />
+                                                            <line x1="12" y1="15" x2="12" y2="3" />
+                                                        </svg>
+                                                    </button>
+                                                }
+                                            });
+
+                                            let pdf_nav_sec = single_pdf.map(|(pdf_id, cur_pg, total_pgs, aid, cov_aid)| {
+                                                let id_prev = pdf_id.clone();
+                                                let id_next = pdf_id;
+                                                let aid_prev = aid.clone();
+                                                let aid_next = aid;
+                                                let cov_prev = cov_aid.clone();
+                                                let cov_next = cov_aid;
+                                                let p_prev = Arc::clone(&p_act);
+                                                let p_next = Arc::clone(&p_act);
+                                                let r_prev = Arc::clone(&req_pdf_act);
+                                                let r_next = Arc::clone(&req_pdf_act);
+                                                view! {
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">{format!("PDF Page {} / {}", cur_pg + 1, total_pgs)}</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            <button
+                                                                type="button"
+                                                                class="wb-phone-opt-btn wide"
+                                                                disabled=move || cur_pg == 0
+                                                                on:click=move |_| {
+                                                                    let mut out = None;
+                                                                    let mut tgt = None;
+                                                                    let mut preload = None;
+                                                                    renderer::clear_pdf_page_failures(&id_prev);
+                                                                    let _ = notebook.try_update(|nb_m| {
+                                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_prev) {
+                                                                                if let ElementKind::PdfDocument { current_page, pages, .. } = &mut el.kind {
+                                                                                    if *current_page > 0 {
+                                                                                        *current_page -= 1;
+                                                                                        tgt = Some(*current_page);
+                                                                                        preload = pages.get(*current_page).cloned().filter(|u| !u.is_empty());
+                                                                                        el.updated_at = now_ms();
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            out = Some(nb_m.clone());
+                                                                        }
+                                                                    });
+                                                                    if let Some(nb_s) = out { p_prev(&nb_s); }
+                                                                    if let Some(pg) = tgt {
+                                                                        if preload.is_none() {
+                                                                            r_prev(id_prev.clone(), pg, aid_prev.clone(), cov_prev.clone());
+                                                                        }
+                                                                    }
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
+                                                            >"Prev"</button>
+                                                            <button
+                                                                type="button"
+                                                                class="wb-phone-opt-btn wide"
+                                                                disabled=move || cur_pg + 1 >= total_pgs
+                                                                on:click=move |_| {
+                                                                    let mut out = None;
+                                                                    let mut tgt = None;
+                                                                    let mut preload = None;
+                                                                    renderer::clear_pdf_page_failures(&id_next);
+                                                                    let _ = notebook.try_update(|nb_m| {
+                                                                        if let Some(p) = nb_m.active_page_mut() {
+                                                                            if let Some(el) = p.elements.iter_mut().find(|e| e.id == id_next) {
+                                                                                if let ElementKind::PdfDocument { current_page, pages, total_pages, .. } = &mut el.kind {
+                                                                                    let max_pg = (*total_pages).max(pages.len()).max(1);
+                                                                                    if *current_page + 1 < max_pg {
+                                                                                        *current_page += 1;
+                                                                                        tgt = Some(*current_page);
+                                                                                        preload = pages.get(*current_page).cloned().filter(|u| !u.is_empty());
+                                                                                        el.updated_at = now_ms();
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            out = Some(nb_m.clone());
+                                                                        }
+                                                                    });
+                                                                    if let Some(nb_s) = out { p_next(&nb_s); }
+                                                                    if let Some(pg) = tgt {
+                                                                        if preload.is_none() {
+                                                                            r_next(id_next.clone(), pg, aid_next.clone(), cov_next.clone());
+                                                                        }
+                                                                    }
+                                                                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                                }
+                                                            >"Next"</button>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            });
+
+                                            Some(view! {
+                                                <div class="wb-phone-popover" role="dialog" aria-label="Selection actions">
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Layers"</span>
+                                                        <div class="wb-phone-opt-row">
+                                                            <button type="button" class="wb-phone-opt-btn" title="Send to back" aria-label="Send to back" on:click=move |_| z1("back")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Send backward" aria-label="Send backward" on:click=move |_| z2("backward")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m7 14 5 5 5-5"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Bring forward" aria-label="Bring forward" on:click=move |_| z3("forward")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m7 10 5-5 5 5"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Bring to front" aria-label="Bring to front" on:click=move |_| z4("front")>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14"/><path d="M12 20V8"/><path d="m7 13 5-5 5 5"/></svg>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    {(sel_count >= 2).then(|| view! {
+                                                        <div class="wb-phone-pop-sec">
+                                                            <span class="wb-phone-pop-label">"Align"</span>
+                                                            <div class="wb-phone-align-grid">
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align left" aria-label="Align left" on:click=move |_| a1("left")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="4" x2="4" y2="20"/><rect x="8" y="6" width="12" height="4" rx="1"/><rect x="8" y="14" width="8" height="4" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align center horizontally" aria-label="Align center horizontally" on:click=move |_| a2("center-x")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="4" x2="12" y2="20"/><rect x="5" y="6" width="14" height="4" rx="1"/><rect x="7" y="14" width="10" height="4" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align right" aria-label="Align right" on:click=move |_| a3("right")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="20" y1="4" x2="20" y2="20"/><rect x="4" y="6" width="12" height="4" rx="1"/><rect x="8" y="14" width="8" height="4" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align top" aria-label="Align top" on:click=move |_| a4("top")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="4" x2="20" y2="4"/><rect x="6" y="8" width="4" height="12" rx="1"/><rect x="14" y="8" width="4" height="8" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align middle vertically" aria-label="Align middle vertically" on:click=move |_| a5("middle-y")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="12" x2="20" y2="12"/><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="7" width="4" height="10" rx="1"/></svg>
+                                                                </button>
+                                                                <button type="button" class="wb-phone-opt-btn" title="Align bottom" aria-label="Align bottom" on:click=move |_| a6("bottom")>
+                                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="20"/><rect x="6" y="4" width="4" height="12" rx="1"/><rect x="14" y="8" width="4" height="8" rx="1"/></svg>
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    })}
+                                                    {pdf_nav_sec}
+                                                    <div class="wb-phone-pop-sec">
+                                                        <span class="wb-phone-pop-label">"Actions"</span>
+                                                        <div class="wb-phone-opt-row wrap">
+                                                            {crop_btn}
+                                                            {reset_crop_btn}
+                                                            {dl_btn}
+                                                            <button type="button" class="wb-phone-opt-btn" title="Group / Ungroup" aria-label="Group or ungroup" on:click=move |_| grp_base()>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6h4a2 2 0 0 1 2 2v6"/><path d="M6 10v6a2 2 0 0 0 2 2h6"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Lock / Unlock" aria-label="Lock or unlock" on:click=move |_| lck_base()>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn" title="Duplicate" aria-label="Duplicate" on:click=move |_| { dup_base(); let _ = phone_popover.try_set(PhonePopover::None); }>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                                            </button>
+                                                            <button type="button" class="wb-phone-opt-btn danger" title="Delete" aria-label="Delete" on:click=move |_| { del_base(); let _ = phone_popover.try_set(PhonePopover::None); }>
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }.into_any())
+                                        }
+                                    }
+                                }}
+
+                                // Tier 1: Slim Contextual Submenu Row (Left: active tool/selection triggers, Right: Undo/Redo)
+                                <div class="wb-phone-subrow" role="toolbar" aria-label="Contextual properties">
+                                    <div class="wb-phone-subrow-left">
+                                        {move || {
+                                            let active_crop = cropping_image_id.get();
+                                            if let Some(crop_id) = active_crop {
+                                                let p_rc = Arc::clone(&p_crop_bar);
+                                                return view! {
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-chip active"
+                                                        on:click=move |_| {
+                                                            let _ = cropping_image_id.try_set(None);
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    >"Done crop"</button>
+                                                    <button
+                                                        type="button"
+                                                        class="wb-phone-chip"
+                                                        on:click=move |_| {
+                                                            push_history();
+                                                            let ts = now_ms();
+                                                            let mut out = None;
+                                                            let _ = notebook.try_update(|nb_m| {
+                                                                if let Some(p) = nb_m.active_page_mut() {
+                                                                    if let Some(t) = p.elements.iter_mut().find(|e| e.id == crop_id) {
+                                                                        geometry::reset_image_crop(t);
+                                                                        t.updated_at = ts;
+                                                                    }
+                                                                    p.updated_at = ts;
+                                                                    nb_m.updated_at = ts;
+                                                                    out = Some(nb_m.clone());
+                                                                }
+                                                            });
+                                                            if let Some(nb_s) = out { p_rc(&nb_s); }
+                                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                                        }
+                                                    ><Icon kind=IconKind::RotateCcw size=13 /><span>"Reset"</span></button>
+                                                }.into_any();
+                                            }
+
+                                            let tool = active_tool.get();
+                                            if tool == WhiteboardTool::Eraser {
+                                                return view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if eraser_mode.get() == EraserMode::Stroke { "wb-phone-chip active" } else { "wb-phone-chip" }
+                                                        on:click=move |_| { let _ = eraser_mode.try_set(EraserMode::Stroke); }
+                                                    >"Stroke"</button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || if eraser_mode.get() == EraserMode::Point { "wb-phone-chip active" } else { "wb-phone-chip" }
+                                                        on:click=move |_| { let _ = eraser_mode.try_set(EraserMode::Point); }
+                                                    >"Point"</button>
+                                                    {move || (eraser_mode.get() == EraserMode::Point).then(|| view! {
+                                                        <input
+                                                            type="range"
+                                                            class="wb-phone-mini-range"
+                                                            min="6"
+                                                            max="40"
+                                                            aria-label="Eraser size"
+                                                            prop:value=move || format!("{}", eraser_radius.get().round() as i32)
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                                                    let _ = eraser_radius.try_set(v.clamp(6.0, 40.0));
+                                                                }
+                                                            }
+                                                        />
+                                                    })}
+                                                }.into_any();
+                                            }
+
+                                            if tool == WhiteboardTool::Laser {
+                                                return view! {
+                                                    <span class="wb-phone-chip active">"Laser"</span>
+                                                }.into_any();
+                                            }
+
+                                            let sel_non_empty = !selected_ids.get().is_empty();
+                                            let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky, has_media) = ph_ctx.get();
+                                            let show_stroke = has_pen || has_shape || has_line || has_arrow || has_text || has_sticky;
+                                            let show_bg = has_shape || has_sticky;
+                                            let show_sliders = show_stroke || has_media;
+                                            let show_arrow = has_arrow;
+                                            let show_typo = has_text || has_sticky;
+                                            let show_actions = sel_non_empty;
+
+                                            view! {
+                                                {show_stroke.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::StrokeColor { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Stroke color"
+                                                        on:click=move |_| toggle_pop(PhonePopover::StrokeColor)
+                                                    >
+                                                        <span
+                                                            class=move || if ph_vals.get().stroke_color == "transparent" { "wb-phone-swatch transparent" } else { "wb-phone-swatch" }
+                                                            style:background-color=move || {
+                                                                let c = ph_vals.get().stroke_color;
+                                                                if c == "transparent" { String::new() } else { c }
+                                                            }
+                                                        />
+                                                    </button>
+                                                })}
+                                                {show_bg.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::BgColor { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Background color"
+                                                        on:click=move |_| toggle_pop(PhonePopover::BgColor)
+                                                    >
+                                                        <span
+                                                            class=move || if ph_vals.get().fill_color == "transparent" { "wb-phone-swatch transparent" } else { "wb-phone-swatch" }
+                                                            style:background-color=move || {
+                                                                let c = ph_vals.get().fill_color;
+                                                                if c == "transparent" { String::new() } else { c }
+                                                            }
+                                                        />
+                                                    </button>
+                                                })}
+                                                {show_sliders.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::StyleProps { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Style properties"
+                                                        on:click=move |_| toggle_pop(PhonePopover::StyleProps)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <line x1="4" y1="6" x2="20" y2="6" /><circle cx="9" cy="6" r="2" fill="var(--surface)" />
+                                                            <line x1="4" y1="12" x2="20" y2="12" /><circle cx="15" cy="12" r="2" fill="var(--surface)" />
+                                                            <line x1="4" y1="18" x2="20" y2="18" /><circle cx="10" cy="18" r="2" fill="var(--surface)" />
+                                                        </svg>
+                                                    </button>
+                                                })}
+                                                {show_arrow.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::ArrowHeads { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Arrowheads"
+                                                        on:click=move |_| toggle_pop(PhonePopover::ArrowHeads)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <path d="M5 17 17 5" /><path d="M9 5h8v8" />
+                                                        </svg>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::ArrowRoute { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Arrow routing"
+                                                        on:click=move |_| toggle_pop(PhonePopover::ArrowRoute)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <path d="M4 18c2-8 10-8 16-12" /><path d="M16 5h4v4" />
+                                                        </svg>
+                                                    </button>
+                                                })}
+                                                {show_typo.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::FontFamily { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Font family"
+                                                        on:click=move |_| toggle_pop(PhonePopover::FontFamily)
+                                                    ><span class="wb-phone-txt-ic">"A"</span></button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::FontSize { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Font size"
+                                                        on:click=move |_| toggle_pop(PhonePopover::FontSize)
+                                                    ><span class="wb-phone-txt-ic sm">"T"<sub>"T"</sub></span></button>
+                                                })}
+                                                {show_actions.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || if phone_popover.get() == PhonePopover::Actions { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                        aria-label="Layers, align and actions"
+                                                        on:click=move |_| toggle_pop(PhonePopover::Actions)
+                                                    >
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                            <circle cx="5" cy="12" r="1.5" fill="currentColor" />
+                                                            <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+                                                            <circle cx="19" cy="12" r="1.5" fill="currentColor" />
+                                                        </svg>
+                                                    </button>
+                                                })}
+                                            }.into_any()
+                                        }}
+                                    </div>
+                                    <div class="wb-phone-subrow-right">
+                                        <button
+                                            type="button"
+                                            class="wb-phone-sub-btn"
+                                            aria-label="Undo"
+                                            disabled=move || !can_undo.get()
+                                            on:click={
+                                                let u = undo_ph.clone();
+                                                move |_| u()
+                                            }
+                                        ><Icon kind=IconKind::Undo2 size=15 /></button>
+                                        <button
+                                            type="button"
+                                            class="wb-phone-sub-btn"
+                                            aria-label="Redo"
+                                            disabled=move || !can_redo.get()
+                                            on:click={
+                                                let r = redo_ph.clone();
+                                                move |_| r()
+                                            }
+                                        ><Icon kind=IconKind::Redo2 size=15 /></button>
+                                    </div>
+                                </div>
+
+                                // Tier 2: Compact Grouped Main Toolstrip (8 Equal-Sized Buttons matching Excalidraw)
+                                <div class="wb-phone-main-row" role="toolbar" aria-label="Whiteboard mobile tools">
+                                    // 1. Hand
+                                    <button
+                                        type="button"
+                                        class=move || if active_tool.get() == WhiteboardTool::Hand { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Hand (Pan)"
+                                        on:click=move |_| switch_tool(WhiteboardTool::Hand)
+                                    ><Icon kind=IconKind::Hand size=16 /></button>
+
+                                    // 2. Select / Lasso group (Excalidraw shot 7)
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Select | WhiteboardTool::Lasso) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Selection / Lasso"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Select | WhiteboardTool::Lasso) {
+                                                toggle_pop(PhonePopover::ToolGroupSelect);
+                                            } else {
+                                                switch_tool(WhiteboardTool::Select);
+                                            }
+                                        }
+                                    >
+                                        {move || if active_tool.get() == WhiteboardTool::Lasso {
+                                            view! { <Icon kind=IconKind::Lasso size=16 /> }
+                                        } else {
+                                            view! { <Icon kind=IconKind::MousePointer size=16 /> }
+                                        }}
+                                    </button>
+
+                                    // 3. Pen / Highlighter group (Excalidraw shots 3 & 6)
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Pencil | WhiteboardTool::Highlighter) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Pen / Highlighter"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
+                                                toggle_pop(PhonePopover::ToolGroupInk);
+                                            } else {
+                                                let ink = last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                                                switch_tool(ink);
+                                            }
+                                        }
+                                    >
+                                        {move || {
+                                            let cur = active_tool.get();
+                                            let is_hl = cur == WhiteboardTool::Highlighter
+                                                || (!matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
+                                                    && last_ink_tool.get() == WhiteboardTool::Highlighter);
+                                            if is_hl {
+                                                view! { <Icon kind=IconKind::Highlighter size=16 /> }
+                                            } else {
+                                                view! { <Icon kind=IconKind::Pencil size=16 /> }
+                                            }
+                                        }}
+                                    </button>
+
+                                    // 4. Eraser
+                                    <button
+                                        type="button"
+                                        class=move || if active_tool.get() == WhiteboardTool::Eraser { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Eraser"
+                                        on:click=move |_| switch_tool(WhiteboardTool::Eraser)
+                                    ><Icon kind=IconKind::Eraser size=16 /></button>
+
+                                    // 5. Shapes group: Rectangle / Diamond / Ellipse (Excalidraw shot 5)
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Rectangle | WhiteboardTool::Diamond | WhiteboardTool::Ellipse) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Shapes"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Rectangle | WhiteboardTool::Diamond | WhiteboardTool::Ellipse) {
+                                                toggle_pop(PhonePopover::ToolGroupShape);
+                                            } else {
+                                                let sh = last_shape_tool.try_get_untracked().unwrap_or(WhiteboardTool::Rectangle);
+                                                switch_tool(sh);
+                                            }
+                                        }
+                                    >
+                                        {move || {
+                                            let sh = match active_tool.get() {
+                                                WhiteboardTool::Diamond => WhiteboardTool::Diamond,
+                                                WhiteboardTool::Ellipse => WhiteboardTool::Ellipse,
+                                                WhiteboardTool::Rectangle => WhiteboardTool::Rectangle,
+                                                _ => last_shape_tool.get(),
+                                            };
+                                            match sh {
+                                                WhiteboardTool::Diamond => view! { <Icon kind=IconKind::Diamond size=16 /> },
+                                                WhiteboardTool::Ellipse => view! { <Icon kind=IconKind::Circle size=16 /> },
+                                                _ => view! { <Icon kind=IconKind::Square size=16 /> },
+                                            }
+                                        }}
+                                    </button>
+
+                                    // 6. Arrow / Line group
+                                    <button
+                                        type="button"
+                                        class=move || if matches!(active_tool.get(), WhiteboardTool::Arrow | WhiteboardTool::Line) { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Arrow / Line"
+                                        on:click=move |_| {
+                                            let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                            if matches!(cur, WhiteboardTool::Arrow | WhiteboardTool::Line) {
+                                                toggle_pop(PhonePopover::ToolGroupLine);
+                                            } else {
+                                                let ln = last_line_tool.try_get_untracked().unwrap_or(WhiteboardTool::Arrow);
+                                                switch_tool(ln);
+                                            }
+                                        }
+                                    >
+                                        {move || {
+                                            let ln = match active_tool.get() {
+                                                WhiteboardTool::Line => WhiteboardTool::Line,
+                                                WhiteboardTool::Arrow => WhiteboardTool::Arrow,
+                                                _ => last_line_tool.get(),
+                                            };
+                                            if ln == WhiteboardTool::Line {
+                                                view! { <Icon kind=IconKind::Minus size=16 /> }
+                                            } else {
+                                                view! { <Icon kind=IconKind::ArrowRight size=16 /> }
+                                            }
+                                        }}
+                                    </button>
+
+                                    // 7. Text
+                                    <button
+                                        type="button"
+                                        class=move || if active_tool.get() == WhiteboardTool::Text { "wb-phone-tool-btn active" } else { "wb-phone-tool-btn" }
+                                        aria-label="Text"
+                                        on:click=move |_| switch_tool(WhiteboardTool::Text)
+                                    ><Icon kind=IconKind::Type size=16 /></button>
+
+                                    // 8. More tools (Image, Frame, StickyNote, Laser, BucketFill, Lock, Pen mode)
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            let more_active = matches!(
+                                                active_tool.get(),
+                                                WhiteboardTool::Image
+                                                    | WhiteboardTool::Frame
+                                                    | WhiteboardTool::StickyNote
+                                                    | WhiteboardTool::Laser
+                                                    | WhiteboardTool::BucketFill
+                                            );
+                                            if show_more_tools.get() || more_active {
+                                                "wb-phone-tool-btn active"
+                                            } else {
+                                                "wb-phone-tool-btn"
+                                            }
+                                        }
+                                        aria-label="More tools"
+                                        on:click=move |_| {
+                                            let _ = phone_popover.try_set(PhonePopover::None);
+                                            let _ = show_menu.try_set(false);
+                                            let _ = show_zoom_menu.try_set(false);
+                                            let _ = show_more_tools.try_update(|v| *v = !*v);
+                                        }
+                                    ><Icon kind=IconKind::MoreVertical size=16 /></button>
+                                </div>
+                            </div>
+                        }
+                    })
+                }}
 
                 // Bottom-Center "Scroll back to content" pill (direct child of stage so left:50% centers within viewport)
                 {move || show_scroll_back.get().then(|| view! {
