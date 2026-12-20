@@ -9146,8 +9146,8 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    min-height: 34px;
+    gap: 4px;
+    min-height: 30px;
     padding: 0 4px;
   }
   .wb-phone-subrow-left,
@@ -9261,7 +9261,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   .wb-phone-popover {
     position: absolute;
     left: 0;
-    bottom: calc(100% + 8px);
+    bottom: calc(100% + 3px);
     width: min(232px, calc(100vw - 24px));
     max-height: min(52dvh, calc(100dvh - 140px));
     overflow-y: auto;
@@ -9342,7 +9342,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   }
   .wb-tool-pill {
     position: absolute;
-    bottom: calc(100% + 6px);
+    bottom: calc(100% + 2px);
     display: inline-flex;
     align-items: center;
     gap: 4px;
