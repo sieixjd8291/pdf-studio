@@ -9115,7 +9115,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   display: none;
 }
 
-@media (max-width: 560px), (max-width: 960px) and (orientation: landscape) {
+@media (max-width: 560px), (max-width: 960px) and (orientation: portrait), (max-width: 960px) and (max-height: 540px) and (orientation: landscape) {
   .wb-dock,
   .wb-props,
   .wb-eraser-bar,
@@ -9137,7 +9137,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     z-index: 62;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 2px;
     pointer-events: auto;
     user-select: none;
     -webkit-user-select: none;
