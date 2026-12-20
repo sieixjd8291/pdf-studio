@@ -2223,18 +2223,24 @@ pub fn WhiteboardView() -> impl IntoView {
         });
     };
 
-    let flush_before_unload = move || {
-        if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
-        if let Some(win) = web_sys::window() {
-            if let Some(prev) = persist_timer.get_value() {
-                win.clear_timeout_with_handle(prev);
-                persist_timer.set_value(None);
+    let flush_before_unload = {
+        let flush_persist_now = flush_persist_now.clone();
+        move || {
+            if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u| u.uid) { return; }
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = persist_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                    persist_timer.set_value(None);
+                }
+            }
+            if !local_dirty.get_value() {
+                return;
+            }
+            let _ = notebook.try_with_untracked(save_chunks);
+            if auth.user.try_get_untracked().flatten().is_some() && !upload_in_flight.get_value() {
+                flush_persist_now(local_dirty_rev.get_value(), false);
             }
         }
-        if !local_dirty.get_value() {
-            return;
-        }
-        let _ = notebook.try_with_untracked(save_chunks);
     };
 
     let schedule_persist = {
@@ -2267,7 +2273,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
                                 retry_cb.as_ref().unchecked_ref(),
-                                400,
+                                250,
                             ) {
                                 persist_timer.set_value(Some(h));
                             }
@@ -2277,7 +2283,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = 180;
+                let debounce_ms = 120;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -3957,9 +3963,16 @@ pub fn WhiteboardView() -> impl IntoView {
         let redraw = schedule_redraw.clone();
         let rect_eff = cached_canvas_rect.clone();
         let prev_sidebar = Rc::new(std::cell::Cell::new(None::<bool>));
+        let prev_view_mode = Rc::new(std::cell::Cell::new(None::<WhiteboardViewMode>));
         Effect::new(move |_| {
+            let _ = stage_ref.get();
             let _ = canvas_ref.get();
             let _ = minimap_ref.get();
+            let vm = view_mode.get();
+            if prev_view_mode.get() != Some(vm) {
+                prev_view_mode.set(Some(vm));
+                *rect_eff.borrow_mut() = None;
+            }
             notebook.with(|nb| {
                 if let Some(p) = nb.active_page() {
                     let pct = (p.camera.zoom * 100.0).round() as i32;
@@ -4184,12 +4197,14 @@ pub fn WhiteboardView() -> impl IntoView {
     {
         let redraw_ro = schedule_redraw.clone();
         let rect_ro = cached_canvas_rect.clone();
+        let unmounted_ro = Arc::clone(&is_unmounted);
         let ro_holder: StoredValue<Option<(JsValue, Closure<dyn FnMut(JsValue)>)>, LocalStorage> =
             StoredValue::new_local(None);
         Effect::new(move |_| {
             let Some(stage_el) = stage_ref.get() else {
                 return;
             };
+            let canvas_el_opt = canvas_ref.get();
             if ro_holder.with_value(|v| v.is_some()) {
                 return;
             }
@@ -4214,8 +4229,30 @@ pub fn WhiteboardView() -> impl IntoView {
                     .and_then(|v| v.dyn_into::<js_sys::Function>())
                 {
                     let _ = obs_fn.call1(&observer, stage_el.as_ref());
+                    if let Some(canvas_el) = canvas_el_opt.as_ref() {
+                        let _ = obs_fn.call1(&observer, canvas_el.as_ref());
+                    }
                     ro_holder.set_value(Some((observer, cb)));
                 }
+            }
+            // Force a fresh rect measurement and redraw immediately after observer attach
+            // and after mobile viewport/layout settles so the canvas never stays blank on load.
+            *rect_ro.borrow_mut() = None;
+            redraw_ro();
+            for delay_ms in [50, 250] {
+                let r_t = rect_ro.clone();
+                let d_t = redraw_ro.clone();
+                let um_t = Arc::clone(&unmounted_ro);
+                let settle_cb = Closure::once_into_js(move || {
+                    if !um_t.load(std::sync::atomic::Ordering::Relaxed) {
+                        *r_t.borrow_mut() = None;
+                        d_t();
+                    }
+                });
+                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    settle_cb.unchecked_ref(),
+                    delay_ms,
+                );
             }
         });
         on_cleanup(move || {

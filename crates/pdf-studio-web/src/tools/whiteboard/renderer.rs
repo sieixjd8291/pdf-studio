@@ -2127,9 +2127,10 @@ pub fn render_single_element_overlay(
     }
 }
 
-/// Acquires a cached low-latency alpha 2D context for the overlay canvas using
-/// `desynchronized: true` (Android/Chromium hardware-overlay direct-to-front-buffer inking)
-/// with automatic fallback to a standard alpha 2D context.
+/// Acquires a cached alpha 2D context for the overlay canvas.
+/// Uses standard synchronized compositing (`desynchronized: false`) because
+/// transparent `desynchronized: true` overlay canvases render as a solid black
+/// hardware overlay plane on Android Chromium GPUs, hiding the main canvas.
 fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
     OVERLAY_CTX_CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
@@ -2140,7 +2141,7 @@ fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingC
         }
         let opts = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&opts, &JsValue::from_str("alpha"), &JsValue::TRUE);
-        let _ = js_sys::Reflect::set(&opts, &JsValue::from_str("desynchronized"), &JsValue::TRUE);
+        let _ = js_sys::Reflect::set(&opts, &JsValue::from_str("desynchronized"), &JsValue::FALSE);
         let raw = canvas
             .get_context_with_context_options("2d", &opts)
             .ok()
