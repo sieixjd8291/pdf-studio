@@ -1581,17 +1581,20 @@ pub fn WhiteboardView() -> impl IntoView {
         hs.simulate_pressure = false;
         hs
     });
-    let update_tool_style = move |f: impl FnOnce(&mut ElementStyle)| {
-        if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
-            let _ = highlighter_style.try_update(|s| {
-                f(s);
-                s.is_highlighter = true;
-                s.simulate_pressure = false;
-            });
-        } else {
-            let _ = default_style.try_update(f);
-        }
-    };
+    macro_rules! update_tool_style {
+        ($f:expr) => {{
+            let f = $f;
+            if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
+                let _ = highlighter_style.try_update(|s| {
+                    f(s);
+                    s.is_highlighter = true;
+                    s.simulate_pressure = false;
+                });
+            } else {
+                let _ = default_style.try_update(f);
+            }
+        }};
+    }
     let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
     let pen_settings_open = RwSignal::new(false);
     let dock_drag_start: StoredValue<Option<(f64, f64)>> = StoredValue::new(None);
@@ -13486,7 +13489,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         title=c
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                update_tool_style(|s| s.stroke_color = c.to_string());
+                                                                update_tool_style!(|s| s.stroke_color = c.to_string());
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
                                                             }
@@ -13551,7 +13554,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         title=name
                                                                         on:click=move |_| {
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                update_tool_style(|s| s.stroke_color = stroke_hex.to_string());
+                                                                                update_tool_style!(|s| s.stroke_color = stroke_hex.to_string());
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
                                                                             }
@@ -13577,7 +13580,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                update_tool_style(|s| s.stroke_color = c);
+                                                                                update_tool_style!(|s| s.stroke_color = c);
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                             }
@@ -13597,7 +13600,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     let raw = event_target_value(&ev).trim().to_string();
                                                                     if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
                                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                            update_tool_style(|s| s.stroke_color = raw);
+                                                                            update_tool_style!(|s| s.stroke_color = raw);
                                                                         } else {
                                                                             u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
                                                                         }
@@ -13615,7 +13618,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 on:input=move |ev| {
                                                                     let c = event_target_value(&ev);
                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                        update_tool_style(|s| s.stroke_color = c);
+                                                                        update_tool_style!(|s| s.stroke_color = c);
                                                                     } else {
                                                                         u_wheel(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                     }
@@ -13871,7 +13874,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         aria-label=lbl
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                update_tool_style(|s| s.stroke_width = w);
+                                                                update_tool_style!(|s| s.stroke_width = w);
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_width = w));
                                                             }
@@ -13899,7 +13902,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                            update_tool_style(|s| s.stroke_width = w);
+                                                            update_tool_style!(|s| s.stroke_width = w);
                                                         } else {
                                                             upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
                                                         }
@@ -13921,7 +13924,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                            update_tool_style(|s| s.stroke_width = w);
+                                                            update_tool_style!(|s| s.stroke_width = w);
                                                         } else {
                                                             u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
                                                         }
@@ -13943,7 +13946,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         aria-label=lbl
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                update_tool_style(|s| s.stroke_style = ss);
+                                                                update_tool_style!(|s| s.stroke_style = ss);
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_style = ss));
                                                             }
@@ -14820,7 +14823,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                             let op = (v / 100.0).clamp(0.1, 1.0);
                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                update_tool_style(|s| s.opacity = op);
+                                                update_tool_style!(|s| s.opacity = op);
                                             } else {
                                                 upd_op_preview(Rc::new(move |el| el.style.opacity = op));
                                             }
@@ -16040,7 +16043,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         title=name
                                                                         on:click=move |_| {
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                update_tool_style(|s| s.stroke_color = stroke_hex.to_string());
+                                                                                update_tool_style!(|s| s.stroke_color = stroke_hex.to_string());
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
                                                                             }
@@ -16067,7 +16070,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                update_tool_style(|s| s.stroke_color = c);
+                                                                                update_tool_style!(|s| s.stroke_color = c);
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                             }
@@ -16087,7 +16090,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 let raw = event_target_value(&ev).trim().to_string();
                                                                 if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                        update_tool_style(|s| s.stroke_color = raw);
+                                                                        update_tool_style!(|s| s.stroke_color = raw);
                                                                     } else {
                                                                         u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
                                                                     }
@@ -16105,7 +16108,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             on:input=move |ev| {
                                                                 let val = event_target_value(&ev);
                                                                 if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                    update_tool_style(|s| s.stroke_color = val);
+                                                                    update_tool_style!(|s| s.stroke_color = val);
                                                                 } else {
                                                                     u_wheel(Rc::new(move |el| el.style.stroke_color = val.clone()));
                                                                 }
@@ -16146,7 +16149,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         title=name
                                                                         on:click=move |_| {
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                update_tool_style(|s| s.fill_color = bg_hex.to_string());
+                                                                                update_tool_style!(|s| s.fill_color = bg_hex.to_string());
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.fill_color = bg_hex.to_string()));
                                                                             }
@@ -16173,7 +16176,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                update_tool_style(|s| s.fill_color = c);
+                                                                                update_tool_style!(|s| s.fill_color = c);
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.fill_color = c.clone()));
                                                                             }
@@ -16193,7 +16196,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 let raw = event_target_value(&ev).trim().to_string();
                                                                 if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                        update_tool_style(|s| s.fill_color = raw);
+                                                                        update_tool_style!(|s| s.fill_color = raw);
                                                                     } else {
                                                                         u_hex(Rc::new(move |el| el.style.fill_color = raw.clone()));
                                                                     }
@@ -16211,7 +16214,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                             on:input=move |ev| {
                                                                 let val = event_target_value(&ev);
                                                                 if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                    update_tool_style(|s| s.fill_color = val);
+                                                                    update_tool_style!(|s| s.fill_color = val);
                                                                 } else {
                                                                     u_wheel(Rc::new(move |el| el.style.fill_color = val.clone()));
                                                                 }
@@ -16264,7 +16267,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                                 aria-label=lbl
                                                                                 on:click=move |_| {
                                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                        update_tool_style(|s| s.fill_style = fs);
+                                                                                        update_tool_style!(|s| s.fill_style = fs);
                                                                                     } else {
                                                                                         u(Rc::new(move |el| el.style.fill_style = fs));
                                                                                     }
@@ -16292,7 +16295,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                                 aria-label=lbl
                                                                                 on:click=move |_| {
                                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                        update_tool_style(|s| s.stroke_width = w);
+                                                                                        update_tool_style!(|s| s.stroke_width = w);
                                                                                     } else {
                                                                                         u(Rc::new(move |el| el.style.stroke_width = w));
                                                                                     }
@@ -16324,7 +16327,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                                 aria-label=lbl
                                                                                 on:click=move |_| {
                                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                        update_tool_style(|s| s.stroke_style = ss);
+                                                                                        update_tool_style!(|s| s.stroke_style = ss);
                                                                                     } else {
                                                                                         u(Rc::new(move |el| el.style.stroke_style = ss));
                                                                                     }
@@ -16446,7 +16449,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                                                     let op = (v / 100.0).clamp(0.1, 1.0);
                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                        update_tool_style(|s| s.opacity = op);
+                                                                        update_tool_style!(|s| s.opacity = op);
                                                                     } else {
                                                                         prev_base(Rc::new(move |el| el.style.opacity = op));
                                                                     }
@@ -16843,7 +16846,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     if let Some(nb_s) = out { p_prev(&nb_s); }
                                                                     if let Some(pg) = tgt {
                                                                         if preload.is_none() {
-                                                                            r_prev(id_prev.clone(), aid_prev.clone(), cov_prev.clone(), pg);
+                                                                            r_prev(id_prev.clone(), pg, aid_prev.clone(), cov_prev.clone());
                                                                         }
                                                                     }
                                                                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
@@ -16877,7 +16880,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     if let Some(nb_s) = out { p_next(&nb_s); }
                                                                     if let Some(pg) = tgt {
                                                                         if preload.is_none() {
-                                                                            r_next(id_next.clone(), aid_next.clone(), cov_next.clone(), pg);
+                                                                            r_next(id_next.clone(), pg, aid_next.clone(), cov_next.clone());
                                                                         }
                                                                     }
                                                                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
