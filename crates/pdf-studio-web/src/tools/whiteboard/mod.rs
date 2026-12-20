@@ -659,6 +659,25 @@ const STROKE_SWATCHES: [&str; 5] = [
     "#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00",
 ];
 
+const HIGHLIGHTER_SWATCHES: [&str; 5] = [
+    "#facc15", "#4ade80", "#38bdf8", "#f472b6", "#fb923c",
+];
+
+fn default_highlighter_style() -> ElementStyle {
+    ElementStyle {
+        stroke_color: "#facc15".to_string(),
+        fill_color: "transparent".to_string(),
+        fill_style: FillStyle::Solid,
+        stroke_width: 20.0,
+        stroke_style: StrokeStyle::Solid,
+        roughness: 0,
+        roundness: 0.0,
+        opacity: 0.38,
+        simulate_pressure: false,
+        is_highlighter: true,
+    }
+}
+
 const FILL_SWATCHES: [&str; 5] = [
     "transparent",
     "#ffc9c9",
@@ -1366,6 +1385,7 @@ pub fn WhiteboardView() -> impl IntoView {
             WhiteboardTool::Arrow => "Arrow — A",
             WhiteboardTool::Line => "Line — L",
             WhiteboardTool::Pencil => "Pencil — P",
+            WhiteboardTool::Highlighter => "Highlighter — M",
             WhiteboardTool::Text => "Text — T",
             WhiteboardTool::Eraser => "Eraser — E",
             WhiteboardTool::Image => "Insert Image",
@@ -1378,8 +1398,12 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let selected_ids = RwSignal::new(HashSet::<String>::new());
     let stylus_temp_prev_tool: StoredValue<Option<WhiteboardTool>> = StoredValue::new(None);
+    let last_ink_tool = RwSignal::new(WhiteboardTool::Pencil);
     let switch_tool = move |target: WhiteboardTool| {
         stylus_temp_prev_tool.set_value(None);
+        if matches!(target, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
+            let _ = last_ink_tool.try_set(target.clone());
+        }
         let cur = active_tool
             .try_get_untracked()
             .unwrap_or(WhiteboardTool::Select);
@@ -1459,6 +1483,8 @@ pub fn WhiteboardView() -> impl IntoView {
         stylus_hover_dot: bool,
         #[serde(default)]
         stylus_settings: StylusSettings,
+        #[serde(default = "default_highlighter_style")]
+        highlighter_style: ElementStyle,
     }
     impl Default for WhiteboardPrefs {
         fn default() -> Self {
@@ -1479,6 +1505,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 props_panel_pinned: false,
                 stylus_hover_dot: false,
                 stylus_settings: StylusSettings::default(),
+                highlighter_style: default_highlighter_style(),
             }
         }
     }
@@ -1521,6 +1548,23 @@ pub fn WhiteboardView() -> impl IntoView {
     let props_panel_pinned = RwSignal::new(saved_prefs.props_panel_pinned);
     let stylus_hover_dot = RwSignal::new(saved_prefs.stylus_hover_dot);
     let stylus_settings = RwSignal::new(saved_prefs.stylus_settings);
+    let highlighter_style = RwSignal::new({
+        let mut hs = saved_prefs.highlighter_style;
+        hs.is_highlighter = true;
+        hs.simulate_pressure = false;
+        hs
+    });
+    let update_tool_style = move |f: impl FnOnce(&mut ElementStyle)| {
+        if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
+            let _ = highlighter_style.try_update(|s| {
+                f(s);
+                s.is_highlighter = true;
+                s.simulate_pressure = false;
+            });
+        } else {
+            let _ = default_style.try_update(f);
+        }
+    };
     let menu_btn_ref = NodeRef::<leptos::html::Button>::new();
     let pen_settings_open = RwSignal::new(false);
     let dock_drag_start: StoredValue<Option<(f64, f64)>> = StoredValue::new(None);
@@ -1553,6 +1597,7 @@ pub fn WhiteboardView() -> impl IntoView {
             props_panel_pinned: props_panel_pinned.get(),
             stylus_hover_dot: stylus_hover_dot.get(),
             stylus_settings: stylus_settings.get(),
+            highlighter_style: highlighter_style.get(),
         };
         if let Ok(json) = serde_json::to_string(&prefs) {
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
@@ -2905,8 +2950,8 @@ pub fn WhiteboardView() -> impl IntoView {
                     let brush_cursor = live_pt.map(|(hx, hy, is_sty)| BrushCursorOverlay {
                         screen_x: hx,
                         screen_y: hy,
-                        radius_px: (def_style.stroke_width * 0.5 * page.camera.zoom).clamp(2.0, 64.0),
-                        color: &def_style.stroke_color,
+                        radius_px: (active_stroke.element.style.stroke_width * 0.5 * page.camera.zoom).clamp(2.0, 64.0),
+                        color: &active_stroke.element.style.stroke_color,
                         is_eraser: false,
                         is_laser: false,
                         is_stylus: is_sty,
@@ -3000,7 +3045,13 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             let dark = is_dark.try_get_untracked().unwrap_or(false);
             let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
-            let cur_style = default_style.try_get_untracked().unwrap_or_default();
+            let cur_style = if cur_tool == WhiteboardTool::Highlighter {
+                highlighter_style
+                    .try_get_untracked()
+                    .unwrap_or_else(default_highlighter_style)
+            } else {
+                default_style.try_get_untracked().unwrap_or_default()
+            };
             let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
             let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
             let cur_laser_color = laser_color
@@ -3017,7 +3068,7 @@ pub fn WhiteboardView() -> impl IntoView {
                 let zoom = nb.active_page().map(|p| p.camera.zoom).unwrap_or(1.0);
                 let brush_cursor = if !nb.view_mode && !is_space && !is_panning {
                     hover_pt.and_then(|(hx, hy, is_stylus)| match cur_tool {
-                        WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                        WhiteboardTool::Pencil | WhiteboardTool::Highlighter => Some(BrushCursorOverlay {
                             screen_x: hx,
                             screen_y: hy,
                             radius_px: (cur_style.stroke_width * zoom * 0.5).clamp(2.0, 64.0),
@@ -3436,7 +3487,13 @@ pub fn WhiteboardView() -> impl IntoView {
                         let laser_snap = laser_inner.borrow().clone();
                         let eraser_snap = eraser_inner.borrow().clone();
                         let cur_tool = active_tool.try_get_untracked().unwrap_or_default();
-                        let cur_style = default_style.try_get_untracked().unwrap_or_default();
+                        let cur_style = if cur_tool == WhiteboardTool::Highlighter {
+                            highlighter_style
+                                .try_get_untracked()
+                                .unwrap_or_else(default_highlighter_style)
+                        } else {
+                            default_style.try_get_untracked().unwrap_or_default()
+                        };
                         let cur_eraser_mode = eraser_mode.try_get_untracked().unwrap_or_default();
                         let cur_eraser_rad = eraser_radius.try_get_untracked().unwrap_or(14.0);
                         let is_space = space_down.try_get_untracked().unwrap_or(false);
@@ -3451,7 +3508,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 .borrow()
                                 .filter(|&(_, _, is_sty)| !is_sty || show_stylus_dot)
                                 .and_then(|(hx, hy, is_stylus)| match cur_tool {
-                                WhiteboardTool::Pencil => Some(BrushCursorOverlay {
+                                WhiteboardTool::Pencil | WhiteboardTool::Highlighter => Some(BrushCursorOverlay {
                                     screen_x: hx,
                                     screen_y: hy,
                                     radius_px: (cur_style.stroke_width * page.camera.zoom * 0.5)
@@ -4721,24 +4778,49 @@ pub fn WhiteboardView() -> impl IntoView {
                 }
                 stylus_temp_prev_tool.set_value(None);
                 let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
-                let is_pen_tool =
-                    |t: &WhiteboardTool| matches!(t, WhiteboardTool::Pencil | WhiteboardTool::Custom(_));
+                let is_pen_tool = |t: &WhiteboardTool| {
+                    matches!(
+                        t,
+                        WhiteboardTool::Pencil
+                            | WhiteboardTool::Highlighter
+                            | WhiteboardTool::Custom(_)
+                    )
+                };
                 if cur == WhiteboardTool::Eraser {
-                    // Strictly Eraser ⇄ Pen: return to the remembered pen-family tool.
+                    // Strictly Eraser ⇄ Pen/Highlighter: return to the remembered ink-family tool.
                     let back = last_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
                     let _ = active_tool.try_set(if is_pen_tool(&back) {
                         back
                     } else {
-                        WhiteboardTool::Pencil
+                        last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil)
                     });
                 } else {
                     let _ = last_tool.try_set(if is_pen_tool(&cur) {
                         cur
                     } else {
-                        WhiteboardTool::Pencil
+                        last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil)
                     });
                     let _ = active_tool.try_set(WhiteboardTool::Eraser);
                 }
+                if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
+                    let _ = selected_ids.try_set(HashSet::new());
+                }
+            }
+            StylusButtonAction::ToggleHighlighter => {
+                if !is_press {
+                    return;
+                }
+                stylus_temp_prev_tool.set_value(None);
+                let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil);
+                let next = if cur == WhiteboardTool::Highlighter {
+                    WhiteboardTool::Pencil
+                } else {
+                    WhiteboardTool::Highlighter
+                };
+                let _ = last_tool.try_set(cur);
+                let _ = last_ink_tool.try_set(next.clone());
+                let _ = active_tool.try_set(next.clone());
+                show_tool_tip(tool_tip_label(&next).to_string());
                 if !selected_ids.try_get_untracked().unwrap_or_default().is_empty() {
                     let _ = selected_ids.try_set(HashSet::new());
                 }
@@ -4849,14 +4931,25 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             StylusButtonAction::CyclePenColor => {
                 if is_press {
-                    let _ = default_style.try_update(|st| {
-                        let idx = STROKE_SWATCHES
-                            .iter()
-                            .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
-                            .unwrap_or(0);
-                        st.stroke_color =
-                            STROKE_SWATCHES[(idx + 1) % STROKE_SWATCHES.len()].to_string();
-                    });
+                    if active_tool.try_get_untracked() == Some(WhiteboardTool::Highlighter) {
+                        let _ = highlighter_style.try_update(|st| {
+                            let idx = HIGHLIGHTER_SWATCHES
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
+                                .unwrap_or(0);
+                            st.stroke_color =
+                                HIGHLIGHTER_SWATCHES[(idx + 1) % HIGHLIGHTER_SWATCHES.len()].to_string();
+                        });
+                    } else {
+                        let _ = default_style.try_update(|st| {
+                            let idx = STROKE_SWATCHES
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(&st.stroke_color))
+                                .unwrap_or(0);
+                            st.stroke_color =
+                                STROKE_SWATCHES[(idx + 1) % STROKE_SWATCHES.len()].to_string();
+                        });
+                    }
                 }
             }
         })
@@ -5506,7 +5599,25 @@ pub fn WhiteboardView() -> impl IntoView {
                             switch_tool(WhiteboardTool::Line);
                         }
                         "p" | "7" => {
-                            switch_tool(WhiteboardTool::Pencil);
+                            let target = last_ink_tool
+                                .try_get_untracked()
+                                .unwrap_or(WhiteboardTool::Pencil);
+                            let cur = active_tool
+                                .try_get_untracked()
+                                .unwrap_or(WhiteboardTool::Select);
+                            if matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
+                                let next = if cur == WhiteboardTool::Pencil {
+                                    WhiteboardTool::Highlighter
+                                } else {
+                                    WhiteboardTool::Pencil
+                                };
+                                switch_tool(next);
+                            } else {
+                                switch_tool(target);
+                            }
+                        }
+                        "m" => {
+                            switch_tool(WhiteboardTool::Highlighter);
                         }
                         "t" | "8" => {
                             switch_tool(WhiteboardTool::Text);
@@ -6252,7 +6363,7 @@ pub fn WhiteboardView() -> impl IntoView {
 
             // O(1) zero-clone fast path for Pencil & Pan so pointerdown NEVER clones the
             // entire NotebookWorkspace (500+ strokes + multi-MB PDF images) on every stroke!
-            if tool == WhiteboardTool::Pencil
+            if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
                 && ev.button() != 1
                 && ev.button() != 2
                 && !is_space
@@ -6282,10 +6393,18 @@ pub fn WhiteboardView() -> impl IntoView {
                     .flatten();
                 if let Some((raw_wx, raw_wy, max_z)) = start_info {
                     let id = next_uid("el");
-                    let mut style = default_style.try_get_untracked().unwrap_or_default();
+                    let is_hl = tool == WhiteboardTool::Highlighter;
+                    let mut style = if is_hl {
+                        highlighter_style
+                            .try_get_untracked()
+                            .unwrap_or_else(default_highlighter_style)
+                    } else {
+                        default_style.try_get_untracked().unwrap_or_default()
+                    };
                     let is_pen = is_stylus;
-                    let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                    let use_pressure = !is_hl && pressure_enabled.try_get_untracked().unwrap_or(false);
                     style.simulate_pressure = use_pressure;
+                    style.is_highlighter = is_hl;
                     let raw_p = ev.pressure() as f64;
                     let has_hw_pressure = is_pen
                         && raw_p.is_finite()
@@ -6420,6 +6539,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         | WhiteboardTool::Arrow
                         | WhiteboardTool::Line
                         | WhiteboardTool::Pencil
+                        | WhiteboardTool::Highlighter
                         | WhiteboardTool::Text
                         | WhiteboardTool::Image
                         | WhiteboardTool::Frame
@@ -6981,16 +7101,24 @@ pub fn WhiteboardView() -> impl IntoView {
             // Fast-path zero-lag Freehand (Pencil): keep active stroke in Rc<RefCell<...>>
             // and snapshot the existing scene once so pointermove never mutates `notebook`
             // or re-renders other elements.
-            if tool == WhiteboardTool::Pencil {
+            if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                 if page.is_notebook_mode() && page.notebook_sheet_index_at(raw_wx, raw_wy).is_none() {
                     return;
                 }
                 let id = next_uid("el");
                 let max_z = page.elements.iter().map(|e| e.z_index).max().unwrap_or(0);
-                let mut style = default_style.try_get_untracked().unwrap_or_default();
+                let is_hl = tool == WhiteboardTool::Highlighter;
+                let mut style = if is_hl {
+                    highlighter_style
+                        .try_get_untracked()
+                        .unwrap_or_else(default_highlighter_style)
+                } else {
+                    default_style.try_get_untracked().unwrap_or_default()
+                };
                 let is_pen = is_stylus;
-                let use_pressure = pressure_enabled.try_get_untracked().unwrap_or(false);
+                let use_pressure = !is_hl && pressure_enabled.try_get_untracked().unwrap_or(false);
                 style.simulate_pressure = use_pressure;
+                style.is_highlighter = is_hl;
                 let raw_p = ev.pressure() as f64;
                 let has_hw_pressure = is_pen
                     && raw_p.is_finite()
@@ -7123,12 +7251,12 @@ pub fn WhiteboardView() -> impl IntoView {
                 _ => return,
             };
 
-            let start_x = if matches!(tool, WhiteboardTool::Pencil) {
+            let start_x = if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                 raw_wx
             } else {
                 wx
             };
-            let start_y = if matches!(tool, WhiteboardTool::Pencil) {
+            let start_y = if matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                 raw_wy
             } else {
                 wy
@@ -7307,7 +7435,10 @@ pub fn WhiteboardView() -> impl IntoView {
                         if is_idle {
                             if matches!(
                                 active_tool.try_get_untracked().unwrap_or_default(),
-                                WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                                WhiteboardTool::Pencil
+                                    | WhiteboardTool::Highlighter
+                                    | WhiteboardTool::Eraser
+                                    | WhiteboardTool::Laser
                             ) {
                                 draw_hover_raf();
                                 schedule_idle_hide();
@@ -9163,7 +9294,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     let _ = last_written_element_id.try_set(Some(element_id.clone()));
                     let curr_tool = active_tool.try_get_untracked().unwrap_or_default();
-                    let convert_shape = curr_tool == WhiteboardTool::Pencil
+                    let convert_shape = matches!(curr_tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
                         && draw_to_shape.try_get_untracked().unwrap_or(false);
                     let mut did_update = false;
                     let mut open_editor: Option<TextEditState> = None;
@@ -9283,7 +9414,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let _ = editing_text.try_set(Some(ed));
                     }
                     let locked = tool_locked.try_get_untracked().unwrap_or(false);
-                    if curr_tool == WhiteboardTool::Pencil {
+                    if matches!(curr_tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter) {
                         let _ = selected_ids.try_set(HashSet::new());
                     } else if !locked {
                         let mut sel = HashSet::new();
@@ -9497,6 +9628,7 @@ pub fn WhiteboardView() -> impl IntoView {
         if matches!(
             cur_tool,
             WhiteboardTool::Pencil
+                | WhiteboardTool::Highlighter
                 | WhiteboardTool::Eraser
                 | WhiteboardTool::Laser
                 | WhiteboardTool::BucketFill
@@ -10021,7 +10153,10 @@ pub fn WhiteboardView() -> impl IntoView {
             "text"
         } else if matches!(
             active_tool.get(),
-            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+            WhiteboardTool::Pencil
+                | WhiteboardTool::Highlighter
+                | WhiteboardTool::Eraser
+                | WhiteboardTool::Laser
         ) {
             "none"
         } else {
@@ -11425,7 +11560,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     if editing_text.get().is_some()
                         || matches!(
                             active_tool.get(),
-                            WhiteboardTool::Pencil | WhiteboardTool::Eraser | WhiteboardTool::Laser
+                            WhiteboardTool::Pencil
+                                | WhiteboardTool::Highlighter
+                                | WhiteboardTool::Eraser
+                                | WhiteboardTool::Laser
                         )
                     {
                         return None;
@@ -12182,6 +12320,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 let cur = active_tool.get();
                                                 let is_active = if t_check == WhiteboardTool::Select {
                                                     matches!(cur, WhiteboardTool::Select | WhiteboardTool::Lasso)
+                                                } else if t_check == WhiteboardTool::Pencil {
+                                                    matches!(cur, WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
                                                 } else {
                                                     cur == t_check
                                                 };
@@ -12205,6 +12345,16 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     let _ = last_tool.try_set(cur);
                                                     let _ = active_tool.try_set(next.clone());
                                                     show_tool_tip(tool_tip_label(&next).to_string());
+                                                } else if t_click == WhiteboardTool::Pencil {
+                                                    let cur = active_tool.try_get_untracked().unwrap_or(WhiteboardTool::Select);
+                                                    let next = if cur == WhiteboardTool::Pencil {
+                                                        WhiteboardTool::Highlighter
+                                                    } else if cur == WhiteboardTool::Highlighter {
+                                                        WhiteboardTool::Pencil
+                                                    } else {
+                                                        last_ink_tool.try_get_untracked().unwrap_or(WhiteboardTool::Pencil)
+                                                    };
+                                                    switch_tool(next);
                                                 } else {
                                                     switch_tool(t_click.clone());
                                                 }
@@ -12215,6 +12365,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     && active_tool.get() == WhiteboardTool::Lasso
                                                 {
                                                     IconKind::Lasso
+                                                } else if t_icon == WhiteboardTool::Pencil
+                                                    && (active_tool.get() == WhiteboardTool::Highlighter
+                                                        || (!matches!(active_tool.get(), WhiteboardTool::Pencil | WhiteboardTool::Highlighter)
+                                                            && last_ink_tool.get() == WhiteboardTool::Highlighter))
+                                                {
+                                                    IconKind::Highlighter
                                                 } else {
                                                     icon
                                                 };
@@ -12917,7 +13073,12 @@ pub fn WhiteboardView() -> impl IntoView {
                             }
                         }
                         (
-                            matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Custom(_)),
+                            matches!(
+                                tool,
+                                WhiteboardTool::Pencil
+                                    | WhiteboardTool::Highlighter
+                                    | WhiteboardTool::Custom(_)
+                            ),
                             matches!(
                                 tool,
                                 WhiteboardTool::Rectangle
@@ -12956,14 +13117,19 @@ pub fn WhiteboardView() -> impl IntoView {
                     let inspector_vals = Memo::new(move |_| {
                         let _ = inspector_preview_tick.get();
                         let sel = selected_ids.get();
-                        let def_style = default_style.get();
+                        let is_hl_tool = active_tool.get() == WhiteboardTool::Highlighter;
+                        let def_style = if is_hl_tool {
+                            highlighter_style.get()
+                        } else {
+                            default_style.get()
+                        };
                         let mut vals = InspectorValues {
                             stroke_color: def_style.stroke_color,
                             fill_color: def_style.fill_color,
                             fill_style: def_style.fill_style,
                             stroke_width: def_style.stroke_width,
                             stroke_style: def_style.stroke_style,
-                            simulate_pressure: pressure_enabled.get(),
+                            simulate_pressure: !is_hl_tool && pressure_enabled.get(),
                             roughness: def_style.roughness,
                             roundness: def_style.roundness,
                             opacity: def_style.opacity,
@@ -13221,6 +13387,36 @@ pub fn WhiteboardView() -> impl IntoView {
                                 }
                             }
                         >
+                            // Quick Pen | Highlighter mode toggle when no elements are selected
+                            {move || {
+                                let tool = active_tool.get();
+                                let show_ink_switch = selected_ids.get().is_empty()
+                                    && matches!(tool, WhiteboardTool::Pencil | WhiteboardTool::Highlighter);
+                                show_ink_switch.then(move || view! {
+                                    <div class="wb-prop-group">
+                                        <div class="wb-seg wb-seg-2">
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Pencil { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                aria-label="Pen"
+                                                on:click=move |_| switch_tool(WhiteboardTool::Pencil)
+                                            >
+                                                <Icon kind=IconKind::Pencil size=14 />
+                                                <span>"Pen"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if active_tool.get() == WhiteboardTool::Highlighter { "wb-seg-btn active" } else { "wb-seg-btn" }
+                                                aria-label="Highlighter"
+                                                on:click=move |_| switch_tool(WhiteboardTool::Highlighter)
+                                            >
+                                                <Icon kind=IconKind::Highlighter size=14 />
+                                                <span>"Highlighter"</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                })
+                            }}
                             // Stroke Color (hidden for pure media selections like Image/PDF/FileCard)
                             {move || {
                                 let (has_pen, has_shape, has_line, has_arrow, has_text, has_sticky) = prop_ctx.get();
@@ -13230,11 +13426,14 @@ pub fn WhiteboardView() -> impl IntoView {
                                 show_stroke.then(move || {
                                     let u_pop = u_stroke.clone();
                                     let u_pick_pop = u_stroke_pick.clone();
+                                    let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                        && selected_ids.get().is_empty();
+                                    let swatches = if is_hl_mode { HIGHLIGHTER_SWATCHES } else { STROKE_SWATCHES };
                                     view! {
                                     <div class="wb-prop-group">
-                                        <span class="wb-prop-label">"Stroke"</span>
+                                        <span class="wb-prop-label">{if is_hl_mode { "Highlighter" } else { "Stroke" }}</span>
                                         <div class="wb-swatches">
-                                            {STROKE_SWATCHES.into_iter().map(|c| {
+                                            {swatches.into_iter().map(|c| {
                                                 let u = u_stroke.clone();
                                                 view! {
                                                     <button
@@ -13244,7 +13443,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         title=c
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                let _ = default_style.try_update(|s| s.stroke_color = c.to_string());
+                                                                update_tool_style(|s| s.stroke_color = c.to_string());
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_color = c.to_string()));
                                                             }
@@ -13309,7 +13508,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         title=name
                                                                         on:click=move |_| {
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                let _ = default_style.try_update(|s| s.stroke_color = stroke_hex.to_string());
+                                                                                update_tool_style(|s| s.stroke_color = stroke_hex.to_string());
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = stroke_hex.to_string()));
                                                                             }
@@ -13335,7 +13534,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                         on:click=move |_| {
                                                                             let c = sh_click.clone();
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                                let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                                update_tool_style(|s| s.stroke_color = c);
                                                                             } else {
                                                                                 u(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                             }
@@ -13355,7 +13554,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                     let raw = event_target_value(&ev).trim().to_string();
                                                                     if raw == "transparent" || parse_hex_rgb(&raw).is_some() {
                                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                            let _ = default_style.try_update(|s| s.stroke_color = raw);
+                                                                            update_tool_style(|s| s.stroke_color = raw);
                                                                         } else {
                                                                             u_hex(Rc::new(move |el| el.style.stroke_color = raw.clone()));
                                                                         }
@@ -13373,7 +13572,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 on:input=move |ev| {
                                                                     let c = event_target_value(&ev);
                                                                     if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                        let _ = default_style.try_update(|s| s.stroke_color = c);
+                                                                        update_tool_style(|s| s.stroke_color = c);
                                                                     } else {
                                                                         u_wheel(Rc::new(move |el| el.style.stroke_color = c.clone()));
                                                                     }
@@ -13604,14 +13803,22 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let u_sw = update_stroke.clone();
                                 let u_sw_num = upd_sw_num.clone();
                                 let u_ss = update_stroke.clone();
-                                show_width.then(move || view! {
+                                show_width.then(move || {
+                                    let is_hl_mode = active_tool.get() == WhiteboardTool::Highlighter
+                                        && selected_ids.get().is_empty();
+                                    let width_presets = if is_hl_mode {
+                                        [(12.0, "Thin", IconKind::StrokeThin), (20.0, "Medium", IconKind::StrokeBold), (32.0, "Bold", IconKind::StrokeExtra)]
+                                    } else {
+                                        [(1.5, "Thin", IconKind::StrokeThin), (2.0, "Medium", IconKind::StrokeBold), (3.0, "Bold", IconKind::StrokeExtra)]
+                                    };
+                                    view! {
                                     <div class="wb-prop-group">
                                         <div class="wb-prop-label">
-                                            <span>{if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
+                                            <span>{if is_hl_mode { "Highlighter width" } else if is_pen_only { "Brush width" } else { "Stroke width" }}</span>
                                             <span>{move || format!("{:.1}px", inspector_vals.get().stroke_width)}</span>
                                         </div>
                                         <div class="wb-seg wb-seg-3">
-                                            {[(1.5, "Thin", IconKind::StrokeThin), (2.0, "Medium", IconKind::StrokeBold), (3.0, "Bold", IconKind::StrokeExtra)].into_iter().map(|(w, lbl, icon)| {
+                                            {width_presets.into_iter().map(|(w, lbl, icon)| {
                                                 let u = u_sw.clone();
                                                 view! {
                                                     <button
@@ -13621,7 +13828,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         aria-label=lbl
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                                update_tool_style(|s| s.stroke_width = w);
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_width = w));
                                                             }
@@ -13649,7 +13856,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                            update_tool_style(|s| s.stroke_width = w);
                                                         } else {
                                                             upd_sw_slider.with_value(|f| f(Rc::new(move |el| el.style.stroke_width = w)));
                                                         }
@@ -13671,7 +13878,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     if let Ok(w) = event_target_value(&ev).parse::<f64>() {
                                                         let w = w.clamp(1.0, 64.0);
                                                         if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                            let _ = default_style.try_update(|s| s.stroke_width = w);
+                                                            update_tool_style(|s| s.stroke_width = w);
                                                         } else {
                                                             u_sw_num(Rc::new(move |el| el.style.stroke_width = w));
                                                         }
@@ -13693,7 +13900,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         aria-label=lbl
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                                let _ = default_style.try_update(|s| s.stroke_style = ss);
+                                                                update_tool_style(|s| s.stroke_style = ss);
                                                             } else {
                                                                 u(Rc::new(move |el| el.style.stroke_style = ss));
                                                             }
@@ -13703,15 +13910,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                             }).collect_view()}
                                         </div>
                                     </div>
+                                    }
                                 })
                             }}
 
                             // Pen Pressure Sensitivity (always shown under Pencil / Freehand properties)
                             {move || {
                                 let (has_pen, _, _, _, _, _) = prop_ctx.get();
+                                let hide_for_hl = active_tool.get() == WhiteboardTool::Highlighter
+                                    && selected_ids.get().is_empty();
                                 let u_press_on = update_pressure.clone();
                                 let u_press_off = update_pressure.clone();
-                                has_pen.then(move || view! {
+                                (has_pen && !hide_for_hl).then(move || view! {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Pressure"</span>
                                         <div class="wb-seg wb-seg-2">
@@ -14567,7 +14777,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                             let op = (v / 100.0).clamp(0.1, 1.0);
                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
-                                                let _ = default_style.try_update(|s| s.opacity = op);
+                                                update_tool_style(|s| s.opacity = op);
                                             } else {
                                                 upd_op_preview(Rc::new(move |el| el.style.opacity = op));
                                             }
@@ -15366,6 +15576,18 @@ pub fn WhiteboardView() -> impl IntoView {
                             <Icon kind=IconKind::Sparkles size=14 />
                             <span>"Laser pointer"</span>
                             <span class="wb-menu-kbd">"K"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tool.get() == WhiteboardTool::Highlighter { "wb-menu-item active" } else { "wb-menu-item" }
+                            on:click=move |_| {
+                                switch_tool(WhiteboardTool::Highlighter);
+                                let _ = show_more_tools.try_set(false);
+                            }
+                        >
+                            <Icon kind=IconKind::Highlighter size=14 />
+                            <span>"Highlighter"</span>
+                            <span class="wb-menu-kbd">"M"</span>
                         </button>
                         <button
                             type="button"

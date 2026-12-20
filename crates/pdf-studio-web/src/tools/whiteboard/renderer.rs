@@ -859,6 +859,7 @@ fn hash_static_element(h: &mut u64, el: &WhiteboardElement) {
         el.style.roundness.to_bits(),
         el.style.roughness as u64,
         u64::from(el.style.simulate_pressure),
+        u64::from(el.style.is_highlighter),
     ] {
         *h ^= bits;
         *h = h.wrapping_mul(0x100000001b3);
@@ -3129,7 +3130,7 @@ pub fn render_active_stroke_to_overlay(
         None
     };
 
-    if brush_cursor.is_none() {
+    if brush_cursor.is_none() && !active_el.style.is_highlighter {
         if let ElementKind::Freehand { points, pressures } = &active_el.kind {
             if points.len() >= LIVE_PREFIX_MIN_POINTS {
                 let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
@@ -3195,6 +3196,9 @@ pub fn render_active_stroke_to_overlay(
     CURRENT_RENDER_ZOOM.with(|c| c.set(page.camera.zoom));
     if let ElementKind::Freehand { points, pressures } = &active_el.kind {
         ctx.save();
+        if active_el.style.is_highlighter && !is_dark {
+            let _ = ctx.set_global_composite_operation("multiply");
+        }
         ctx.set_global_alpha(active_el.style.opacity.clamp(0.05, 1.0));
         set_stroke_dash(&ctx, active_el.style.stroke_style, active_el.style.stroke_width);
         let stroke_col = resolve_theme_stroke_str(&active_el.style.stroke_color, is_dark);
@@ -4187,6 +4191,9 @@ fn draw_element(
     hide_text: bool,
 ) {
     ctx.save();
+    if el.style.is_highlighter && !is_dark {
+        let _ = ctx.set_global_composite_operation("multiply");
+    }
     ctx.set_global_alpha(el.style.opacity.clamp(0.05, 1.0));
     let (cx, cy) = el.center();
     if el.angle.abs() > 1e-5 {
