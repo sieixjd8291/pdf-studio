@@ -38,11 +38,16 @@ fn make_path2d_from_svg_d(d: &str) -> Option<JsValue> {
     if d.is_empty() {
         return None;
     }
-    let global = js_sys::global();
-    let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("Path2D"))
-        .ok()?
-        .dyn_into::<js_sys::Function>()
-        .ok()?;
+    let ctor = CACHED_PATH2D_CTOR.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let global = js_sys::global();
+            *opt = js_sys::Reflect::get(&global, &JsValue::from_str("Path2D"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        }
+        opt.clone()
+    })?;
     let args = js_sys::Array::of1(&JsValue::from_str(d));
     js_sys::Reflect::construct(&ctor, &args).ok()
 }
@@ -83,21 +88,29 @@ fn build_centerline_path2d(pts: &[(f64, f64)]) -> Option<JsValue> {
 }
 
 fn ctx_fill_path2d(ctx: &CanvasRenderingContext2d, path: &JsValue) -> bool {
-    if let Ok(fill_fn) = js_sys::Reflect::get(ctx.as_ref(), &JsValue::from_str("fill")) {
-        if let Ok(func) = fill_fn.dyn_into::<js_sys::Function>() {
-            return func.call1(ctx.as_ref(), path).is_ok();
+    CACHED_CTX_FILL_FN.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            *opt = js_sys::Reflect::get(ctx.as_ref(), &JsValue::from_str("fill"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
         }
-    }
-    false
+        opt.as_ref()
+            .is_some_and(|func| func.call1(ctx.as_ref(), path).is_ok())
+    })
 }
 
 fn ctx_stroke_path2d(ctx: &CanvasRenderingContext2d, path: &JsValue) -> bool {
-    if let Ok(stroke_fn) = js_sys::Reflect::get(ctx.as_ref(), &JsValue::from_str("stroke")) {
-        if let Ok(func) = stroke_fn.dyn_into::<js_sys::Function>() {
-            return func.call1(ctx.as_ref(), path).is_ok();
+    CACHED_CTX_STROKE_FN.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            *opt = js_sys::Reflect::get(ctx.as_ref(), &JsValue::from_str("stroke"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
         }
-    }
-    false
+        opt.as_ref()
+            .is_some_and(|func| func.call1(ctx.as_ref(), path).is_ok())
+    })
 }
 
 struct FreehandCacheEntry {
@@ -203,28 +216,43 @@ pub fn preseed_freehand_outline_cache(el: &WhiteboardElement) {
         CachedFreehandOutline::Polygon { pts, path2d }
     };
 
-    FREEHAND_OUTLINE_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        if map.len() >= MAX_FREEHAND_CACHE {
-            map.clear();
-        }
-        map.insert(
-            key,
-            FreehandCacheEntry {
-                id: el.id.clone(),
-                point_len: n,
-                base_w_x100,
-                simulate_pressure: cache_flag,
-                geometry_sig,
-                origin_offset: offset,
-                outline,
-            },
-        );
-    });
+    insert_freehand_cache_entry(
+        key,
+        FreehandCacheEntry {
+            id: el.id.clone(),
+            point_len: n,
+            base_w_x100,
+            simulate_pressure: cache_flag,
+            geometry_sig,
+            origin_offset: offset,
+            outline,
+        },
+    );
 }
 
 const MAX_FREEHAND_CACHE: usize = 8192;
 const MAX_CACHED_IMAGES: usize = 64;
+
+fn insert_freehand_cache_entry(key: u64, entry: FreehandCacheEntry) {
+    FREEHAND_OUTLINE_CACHE.with(|cache| {
+        FREEHAND_OUTLINE_ORDER.with(|order| {
+            let mut map = cache.borrow_mut();
+            let mut q = order.borrow_mut();
+            let is_new = !map.contains_key(&key);
+            if is_new {
+                while map.len() >= MAX_FREEHAND_CACHE {
+                    if let Some(oldest) = q.pop_front() {
+                        map.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                q.push_back(key);
+            }
+            map.insert(key, entry);
+        });
+    });
+}
 
 fn freehand_cache_hash(
     id: &str,
@@ -257,6 +285,11 @@ thread_local! {
         RefCell::new(HashMap::new());
     static TEXT_MEASURE_CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
     static FREEHAND_OUTLINE_CACHE: RefCell<HashMap<u64, FreehandCacheEntry>> = RefCell::new(HashMap::new());
+    static FREEHAND_OUTLINE_ORDER: RefCell<std::collections::VecDeque<u64>> =
+        RefCell::new(std::collections::VecDeque::new());
+    static CACHED_PATH2D_CTOR: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+    static CACHED_CTX_FILL_FN: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+    static CACHED_CTX_STROKE_FN: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
     static CURRENT_RENDER_ZOOM: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
 }
 
@@ -5867,24 +5900,18 @@ fn draw_smooth_freehand(
         if !drawn_p2d {
             draw_centerline_xy(ctx, ox, oy, &pts, base_w, stroke_color);
         }
-        FREEHAND_OUTLINE_CACHE.with(|cache| {
-            let mut map = cache.borrow_mut();
-            if map.len() >= MAX_FREEHAND_CACHE {
-                map.clear();
-            }
-            map.insert(
-                key,
-                FreehandCacheEntry {
-                    id: el.id.clone(),
-                    point_len: n,
-                    base_w_x100,
-                    simulate_pressure: cache_flag,
-                    geometry_sig,
-                    origin_offset: offset,
-                    outline: CachedFreehandOutline::Centerline { pts, path2d },
-                },
-            );
-        });
+        insert_freehand_cache_entry(
+            key,
+            FreehandCacheEntry {
+                id: el.id.clone(),
+                point_len: n,
+                base_w_x100,
+                simulate_pressure: cache_flag,
+                geometry_sig,
+                origin_offset: offset,
+                outline: CachedFreehandOutline::Centerline { pts, path2d },
+            },
+        );
         return;
     }
 
@@ -5902,24 +5929,18 @@ fn draw_smooth_freehand(
     if !drawn_p2d {
         draw_pf_polygon_path(ctx, ox, oy, &outline, stroke_color);
     }
-    FREEHAND_OUTLINE_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        if map.len() >= MAX_FREEHAND_CACHE {
-            map.clear();
-        }
-        map.insert(
-            key,
-            FreehandCacheEntry {
-                id: el.id.clone(),
-                point_len: n,
-                base_w_x100,
-                simulate_pressure: cache_flag,
-                geometry_sig,
-                origin_offset: offset,
-                outline: CachedFreehandOutline::Polygon { pts: outline, path2d },
-            },
-        );
-    });
+    insert_freehand_cache_entry(
+        key,
+        FreehandCacheEntry {
+            id: el.id.clone(),
+            point_len: n,
+            base_w_x100,
+            simulate_pressure: cache_flag,
+            geometry_sig,
+            origin_offset: offset,
+            outline: CachedFreehandOutline::Polygon { pts: outline, path2d },
+        },
+    );
 }
 
 fn draw_shape_fill<F: Fn()>(
