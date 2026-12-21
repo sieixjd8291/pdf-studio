@@ -3709,15 +3709,34 @@ pub fn draw_eraser_trail(
     ctx.save();
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
+    let mut in_path = false;
+    let mut path_stroke_id = 0u64;
+    let mut max_life = 0.0f64;
+    let flush = |ctx: &CanvasRenderingContext2d, in_path: &mut bool, life: &mut f64| {
+        if *in_path && *life > 0.01 {
+            let color = if is_dark {
+                format!("rgba(248, 250, 252, {:.3})", *life * 0.30)
+            } else {
+                format!("rgba(100, 116, 139, {:.3})", *life * 0.30)
+            };
+            ctx.set_stroke_style_str(&color);
+            ctx.set_line_width((8.0 * *life + 2.5) * inv);
+            ctx.stroke();
+        }
+        *in_path = false;
+        *life = 0.0;
+    };
     for i in 1..trail.len() {
         let p0 = trail[i - 1];
         let p1 = trail[i];
         if p0.stroke_id != p1.stroke_id {
+            flush(ctx, &mut in_path, &mut max_life);
             continue;
         }
         let age = (now_ms - p1.t).max(0.0);
         let life = (1.0 - age / 280.0).clamp(0.0, 1.0);
         if life <= 0.01 {
+            flush(ctx, &mut in_path, &mut max_life);
             continue;
         }
         let (prev_x, prev_y) = if i >= 2 && trail[i - 2].stroke_id == p0.stroke_id {
@@ -3730,18 +3749,17 @@ pub fn draw_eraser_trail(
         } else {
             (p1.x, p1.y)
         };
-        let color = if is_dark {
-            format!("rgba(248, 250, 252, {:.3})", life * 0.34)
-        } else {
-            format!("rgba(100, 116, 139, {:.3})", life * 0.34)
-        };
-        ctx.begin_path();
-        ctx.move_to(prev_x, prev_y);
+        if !in_path || path_stroke_id != p1.stroke_id {
+            flush(ctx, &mut in_path, &mut max_life);
+            ctx.begin_path();
+            ctx.move_to(prev_x, prev_y);
+            in_path = true;
+            path_stroke_id = p1.stroke_id;
+        }
+        max_life = max_life.max(life);
         ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
-        ctx.set_stroke_style_str(&color);
-        ctx.set_line_width((10.0 * life + 2.5) * inv);
-        ctx.stroke();
     }
+    flush(ctx, &mut in_path, &mut max_life);
     ctx.restore();
 }
 
