@@ -5204,12 +5204,12 @@ fn pf_get_stroke_outline_points(
     let mut is_prev_point_sharp_corner = false;
     let mut first_radius = None;
 
-    let taper_start = if thinning != 0.0 && is_complete && total_length > size * 2.5 {
+    let taper_start = if thinning != 0.0 && total_length > size * 2.5 {
         (size * 1.8).min(total_length * 0.12)
     } else {
         0.0
     };
-    let taper_end = if thinning != 0.0 && is_complete && total_length > size * 2.5 {
+    let taper_end = if thinning != 0.0 && total_length > size * 2.5 {
         (size * 2.4).min(total_length * 0.16)
     } else {
         0.0
