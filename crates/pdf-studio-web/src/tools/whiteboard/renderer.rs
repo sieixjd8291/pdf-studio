@@ -2158,7 +2158,7 @@ fn get_overlay_2d_context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingC
 
 const LIVE_PREFIX_MIN_POINTS: usize = 24;
 const LIVE_TAIL_KEEP: usize = 6;
-const LIVE_BAKE_BATCH: usize = 8;
+const LIVE_BAKE_BATCH: usize = 16;
 
 #[derive(Clone, Copy)]
 struct PfOutlineState {
@@ -5479,23 +5479,26 @@ fn pf_polygon_to_svg_d(ox: f64, oy: f64, outline: &[(f64, f64)]) -> String {
     if len < 3 {
         return String::new();
     }
+    use std::fmt::Write;
     let p0 = outline[0];
     let p1 = outline[1];
     let first_mid_x = ox + (p0.0 + p1.0) * 0.5;
     let first_mid_y = oy + (p0.1 + p1.1) * 0.5;
-    let mut d = format!("M{first_mid_x:.2} {first_mid_y:.2}");
+    let mut d = String::with_capacity(len * 28 + 48);
+    let _ = write!(d, "M{first_mid_x:.2} {first_mid_y:.2}");
     for i in 1..len {
         let cur = outline[i];
         let next = outline[(i + 1) % len];
         let mx = ox + (cur.0 + next.0) * 0.5;
         let my = oy + (cur.1 + next.1) * 0.5;
-        d.push_str(&format!(" Q{:.2} {:.2} {mx:.2} {my:.2}", ox + cur.0, oy + cur.1));
+        let _ = write!(d, " Q{:.2} {:.2} {mx:.2} {my:.2}", ox + cur.0, oy + cur.1);
     }
-    d.push_str(&format!(
+    let _ = write!(
+        d,
         " Q{:.2} {:.2} {first_mid_x:.2} {first_mid_y:.2} Z",
         ox + p0.0,
         oy + p0.1
-    ));
+    );
     d
 }
 
