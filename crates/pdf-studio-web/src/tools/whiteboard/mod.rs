@@ -995,14 +995,7 @@ fn update_dom_cursor(
             ring.to_string(),
         )
     } else {
-        let stroke_col = if cur.color.eq_ignore_ascii_case("#0f172a")
-            || cur.color.eq_ignore_ascii_case("#000000")
-            || cur.color.eq_ignore_ascii_case("#111827")
-        {
-            if is_dark { "#f8fafc" } else { cur.color }
-        } else {
-            cur.color
-        };
+        let stroke_col = renderer::resolve_theme_stroke(cur.color, is_dark);
         let halo = if is_dark {
             "0 0 0 1px rgba(0,0,0,0.75)"
         } else {
@@ -1010,7 +1003,7 @@ fn update_dom_cursor(
         };
         (
             "none".to_string(),
-            stroke_col.to_string(),
+            stroke_col,
             halo.to_string(),
             false,
             stroke_col.to_string(),
