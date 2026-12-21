@@ -8969,130 +8969,6 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   }
 }
 
-/* Portrait Tablets (561px–1180px):
-   Excalidraw-style vertical contextual properties rail directly below the
-   top-left back/page controls, keeping the top tool dock and bottom-left
-   zoom/undo/minimap controls intact. */
-@media (orientation: portrait) and (min-width: 561px) and (max-width: 1180px) {
-  .wb-props,
-  .wb-eraser-bar {
-    display: none !important;
-  }
-  .wb-phone-dock-stack {
-    position: absolute;
-    left: 8px;
-    top: 58px;
-    bottom: auto;
-    right: auto;
-    transform: none;
-    width: auto;
-    z-index: 42;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    pointer-events: none;
-    user-select: none;
-    -webkit-user-select: none;
-  }
-  .wb-phone-dock-stack .wb-phone-main-row,
-  .wb-phone-dock-stack .wb-phone-subrow-right,
-  .wb-phone-dock-stack .wb-tool-pill {
-    display: none !important;
-  }
-  .wb-phone-dock-stack .wb-phone-subrow {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 0;
-    min-height: 0;
-    pointer-events: auto;
-  }
-  .wb-phone-dock-stack .wb-phone-subrow-left:empty {
-    display: none;
-  }
-  .wb-phone-dock-stack .wb-phone-subrow-left {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
-    width: 44px;
-    padding: 6px 5px;
-    border-radius: 12px;
-    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
-    background: color-mix(in srgb, var(--surface) 95%, transparent);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.05);
-    max-height: calc(100dvh - 150px);
-    overflow-y: auto;
-    scrollbar-width: none;
-  }
-  .wb-phone-dock-stack .wb-phone-subrow-left::-webkit-scrollbar {
-    display: none;
-  }
-  .wb-phone-dock-stack .wb-phone-subrow-left:has(.wb-phone-chip) {
-    width: auto;
-    min-width: 44px;
-    align-items: stretch;
-  }
-  .wb-phone-dock-stack .wb-phone-sub-btn {
-    width: 34px;
-    height: 34px;
-    min-width: 34px;
-    min-height: 34px;
-    border-radius: 8px;
-    border: 1px solid transparent;
-    background: transparent;
-    box-shadow: none;
-  }
-  .wb-phone-dock-stack .wb-phone-sub-btn:hover {
-    background: color-mix(in srgb, var(--muted) 85%, transparent);
-  }
-  .wb-phone-dock-stack .wb-phone-sub-btn.active {
-    background: color-mix(in srgb, var(--accent) 16%, var(--surface));
-    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-    color: var(--accent);
-  }
-  .wb-phone-dock-stack .wb-phone-sub-btn.danger {
-    color: #ef4444;
-  }
-  .wb-phone-dock-stack .wb-phone-sub-btn.wb-tablet-rail-only {
-    display: inline-flex;
-  }
-  .wb-phone-dock-stack .wb-phone-mini-range {
-    writing-mode: vertical-lr;
-    direction: rtl;
-    width: 22px;
-    height: 76px;
-    margin: 2px 0;
-  }
-  .wb-phone-dock-stack .wb-phone-popover {
-    position: absolute;
-    left: calc(100% + 10px);
-    top: 0;
-    bottom: auto;
-    right: auto;
-    width: min(264px, calc(100vw - 84px));
-    max-height: calc(100dvh - 140px);
-    overflow-y: auto;
-    pointer-events: auto;
-    z-index: 66;
-  }
-  .wb-color-popover {
-    top: calc(108px + env(safe-area-inset-top, 0px));
-    bottom: auto;
-    max-height: min(52dvh, calc(100dvh - 188px));
-  }
-  .wb-tool-toast {
-    top: auto;
-    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
-  }
-  .wb-tool-toast.has-subbar {
-    top: auto;
-    bottom: calc(118px + env(safe-area-inset-bottom, 0px));
-  }
-}
-
 /* Compact Phones (<= 560px) */
 @media (max-width: 560px) {
   /* Pen & Stylus drill-down on phones only (tablets keep the side flyout):
@@ -9418,6 +9294,147 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   font-size: 10.5px;
   color: var(--ink-muted, #64748b);
   margin-top: -2px;
+}
+
+/* Portrait Tablets (561px–1180px):
+   Placed after .wb-phone-dock-stack { display: none; } so it cleanly overrides
+   the default hidden rule and shows the Excalidraw-style vertical contextual
+   properties rail directly below the top-left back/page controls. */
+@media (orientation: portrait) and (min-width: 561px) and (max-width: 1180px) {
+  .wb-dock {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    align-self: center;
+    justify-self: center;
+    max-width: calc(100vw - 160px);
+  }
+  .wb-bottom-left {
+    top: auto;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: auto;
+    transform: none;
+    height: auto;
+    max-width: calc(100vw - 240px);
+    justify-content: flex-start;
+  }
+  .wb-props,
+  .wb-eraser-bar {
+    display: none !important;
+  }
+  .wb-phone-dock-stack {
+    position: absolute;
+    left: 8px;
+    top: 58px;
+    bottom: auto;
+    right: auto;
+    transform: none;
+    width: auto;
+    z-index: 42;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .wb-phone-dock-stack .wb-phone-main-row,
+  .wb-phone-dock-stack .wb-phone-subrow-right,
+  .wb-phone-dock-stack .wb-tool-pill {
+    display: none !important;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 0;
+    min-height: 0;
+    pointer-events: auto;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left:empty {
+    display: none;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    width: 44px;
+    padding: 6px 5px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: color-mix(in srgb, var(--surface) 95%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.05);
+    max-height: calc(100dvh - 150px);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left::-webkit-scrollbar {
+    display: none;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left:has(.wb-phone-chip) {
+    width: auto;
+    min-width: 44px;
+    align-items: stretch;
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    box-shadow: none;
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn:hover {
+    background: color-mix(in srgb, var(--muted) 85%, transparent);
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn.active {
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--accent);
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn.danger {
+    color: #ef4444;
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn.wb-tablet-rail-only {
+    display: inline-flex;
+  }
+  .wb-phone-dock-stack .wb-phone-mini-range {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 22px;
+    height: 76px;
+    margin: 2px 0;
+  }
+  .wb-phone-dock-stack .wb-phone-popover {
+    position: absolute;
+    left: calc(100% + 10px);
+    top: 0;
+    bottom: auto;
+    right: auto;
+    width: min(264px, calc(100vw - 84px));
+    max-height: calc(100dvh - 140px);
+    overflow-y: auto;
+    pointer-events: auto;
+    z-index: 66;
+  }
+  .wb-color-popover {
+    top: calc(108px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+    max-height: min(52dvh, calc(100dvh - 188px));
+  }
+  .wb-tool-toast {
+    top: auto;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  }
+  .wb-tool-toast.has-subbar {
+    top: auto;
+    bottom: calc(118px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 @media (max-width: 560px), (max-width: 960px) and (max-height: 540px) and (orientation: landscape) {
