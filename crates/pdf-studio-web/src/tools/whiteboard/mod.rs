@@ -9332,6 +9332,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                     .then_some((canvas, dpr))
                             });
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
+                            let el_is_translucent =
+                                el.style.is_highlighter || el.style.opacity < 0.99;
                             let mut did_update = false;
                             notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
@@ -9393,22 +9395,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                 paint_commit();
                             }
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                // Defer clearing the desynchronized overlay by one animation frame
-                                // so it stays visible until the stamped main canvas commits (no blink).
-                                let gen = clear_gen_up.get();
-                                let gen_cb = clear_gen_up.clone();
-                                let active_cb = active_fh_rc.clone();
-                                let ov_cb = ov.clone();
-                                let clear_cb = Closure::once_into_js(move || {
-                                    if gen_cb.get() == gen && active_cb.borrow().is_none() {
-                                        clear_overlay_canvas(&ov_cb);
-                                    }
-                                });
-                                let scheduled = web_sys::window().is_some_and(|win| {
-                                    win.request_animation_frame(clear_cb.unchecked_ref()).is_ok()
-                                });
-                                if !scheduled {
+                                if el_is_translucent {
+                                    // Clear immediately for translucent/highlighter strokes so the
+                                    // overlay never double-composites on top of the stamped main canvas.
                                     clear_overlay_canvas(&ov);
+                                } else {
+                                    // Defer clearing the desynchronized overlay by one animation frame
+                                    // so it stays visible until the stamped main canvas commits (no blink).
+                                    let gen = clear_gen_up.get();
+                                    let gen_cb = clear_gen_up.clone();
+                                    let active_cb = active_fh_rc.clone();
+                                    let ov_cb = ov.clone();
+                                    let clear_cb = Closure::once_into_js(move || {
+                                        if gen_cb.get() == gen && active_cb.borrow().is_none() {
+                                            clear_overlay_canvas(&ov_cb);
+                                        }
+                                    });
+                                    let scheduled = web_sys::window().is_some_and(|win| {
+                                        win.request_animation_frame(clear_cb.unchecked_ref()).is_ok()
+                                    });
+                                    if !scheduled {
+                                        clear_overlay_canvas(&ov);
+                                    }
                                 }
                             }
                             hide_dom_cursor(&cursor_dom_ref);
