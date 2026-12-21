@@ -995,14 +995,7 @@ fn update_dom_cursor(
             ring.to_string(),
         )
     } else {
-        let stroke_col = if cur.color.eq_ignore_ascii_case("#0f172a")
-            || cur.color.eq_ignore_ascii_case("#000000")
-            || cur.color.eq_ignore_ascii_case("#111827")
-        {
-            if is_dark { "#f8fafc" } else { cur.color }
-        } else {
-            cur.color
-        };
+        let stroke_col = renderer::resolve_theme_stroke(cur.color, is_dark);
         let halo = if is_dark {
             "0 0 0 1px rgba(0,0,0,0.75)"
         } else {
@@ -1010,10 +1003,10 @@ fn update_dom_cursor(
         };
         (
             "none".to_string(),
-            stroke_col.to_string(),
+            stroke_col.clone(),
             halo.to_string(),
             false,
-            stroke_col.to_string(),
+            stroke_col,
         )
     };
 
@@ -9332,6 +9325,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                     .then_some((canvas, dpr))
                             });
                             let dark = is_dark.try_get_untracked().unwrap_or(false);
+                            let el_is_translucent =
+                                el.style.is_highlighter || el.style.opacity < 0.99;
                             let mut did_update = false;
                             notebook.update_untracked(|nb| {
                                 if let Some(p) = nb.active_page_mut() {
@@ -9393,22 +9388,28 @@ pub fn WhiteboardView() -> impl IntoView {
                                 paint_commit();
                             }
                             if let Some(ov) = overlay_canvas_ref.get_untracked() {
-                                // Defer clearing the desynchronized overlay by one animation frame
-                                // so it stays visible until the stamped main canvas commits (no blink).
-                                let gen = clear_gen_up.get();
-                                let gen_cb = clear_gen_up.clone();
-                                let active_cb = active_fh_rc.clone();
-                                let ov_cb = ov.clone();
-                                let clear_cb = Closure::once_into_js(move || {
-                                    if gen_cb.get() == gen && active_cb.borrow().is_none() {
-                                        clear_overlay_canvas(&ov_cb);
-                                    }
-                                });
-                                let scheduled = web_sys::window().is_some_and(|win| {
-                                    win.request_animation_frame(clear_cb.unchecked_ref()).is_ok()
-                                });
-                                if !scheduled {
+                                if el_is_translucent {
+                                    // Clear immediately for translucent/highlighter strokes so the
+                                    // overlay never double-composites on top of the stamped main canvas.
                                     clear_overlay_canvas(&ov);
+                                } else {
+                                    // Defer clearing the desynchronized overlay by one animation frame
+                                    // so it stays visible until the stamped main canvas commits (no blink).
+                                    let gen = clear_gen_up.get();
+                                    let gen_cb = clear_gen_up.clone();
+                                    let active_cb = active_fh_rc.clone();
+                                    let ov_cb = ov.clone();
+                                    let clear_cb = Closure::once_into_js(move || {
+                                        if gen_cb.get() == gen && active_cb.borrow().is_none() {
+                                            clear_overlay_canvas(&ov_cb);
+                                        }
+                                    });
+                                    let scheduled = web_sys::window().is_some_and(|win| {
+                                        win.request_animation_frame(clear_cb.unchecked_ref()).is_ok()
+                                    });
+                                    if !scheduled {
+                                        clear_overlay_canvas(&ov);
+                                    }
                                 }
                             }
                             hide_dom_cursor(&cursor_dom_ref);

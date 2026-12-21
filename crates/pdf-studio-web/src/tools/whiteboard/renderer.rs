@@ -914,7 +914,15 @@ fn hash_static_element(h: &mut u64, el: &WhiteboardElement) {
         ElementKind::Rectangle => 1u64,
         ElementKind::Diamond => 2,
         ElementKind::Ellipse => 3,
-        ElementKind::Line { points } => (4u64 << 32) ^ points.len() as u64,
+        ElementKind::Line { points } => {
+            for pt in points {
+                *h ^= pt[0].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+                *h ^= pt[1].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            (4u64 << 32) ^ points.len() as u64
+        }
         ElementKind::Arrow {
             points,
             routing,
@@ -922,6 +930,12 @@ fn hash_static_element(h: &mut u64, el: &WhiteboardElement) {
             end_head,
             ..
         } => {
+            for pt in points {
+                *h ^= pt[0].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+                *h ^= pt[1].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+            }
             let rt = match routing {
                 ArrowRouting::Straight => 1u64,
                 ArrowRouting::Curved => 2,
@@ -2686,8 +2700,8 @@ fn try_render_incremental_live_freehand(
     let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
     let has_real_pressure = enable_thinning && has_pressure_variation(pressures);
     let simulate_pressure = enable_thinning && !has_real_pressure;
-    let streamline = if has_real_pressure { PF_STREAMLINE } else { 0.48 };
-    let smoothing = if has_real_pressure { PF_SMOOTHING } else { 0.50 };
+    let streamline = if has_real_pressure { PF_STREAMLINE } else { 0.55 };
+    let smoothing = if has_real_pressure { PF_SMOOTHING } else { 0.62 };
     let t = 0.15 + (1.0 - streamline) * 0.85;
     let min_distance = (base_w * smoothing).powi(2);
     let nb_sheet_sy_bits = nb_sheet_sy.unwrap_or(f64::NAN).to_bits();
@@ -3695,15 +3709,34 @@ pub fn draw_eraser_trail(
     ctx.save();
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
+    let mut in_path = false;
+    let mut path_stroke_id = 0u32;
+    let mut max_life = 0.0f64;
+    let flush = |ctx: &CanvasRenderingContext2d, in_path: &mut bool, life: &mut f64| {
+        if *in_path && *life > 0.01 {
+            let color = if is_dark {
+                format!("rgba(248, 250, 252, {:.3})", *life * 0.30)
+            } else {
+                format!("rgba(100, 116, 139, {:.3})", *life * 0.30)
+            };
+            ctx.set_stroke_style_str(&color);
+            ctx.set_line_width((8.0 * *life + 2.5) * inv);
+            ctx.stroke();
+        }
+        *in_path = false;
+        *life = 0.0;
+    };
     for i in 1..trail.len() {
         let p0 = trail[i - 1];
         let p1 = trail[i];
         if p0.stroke_id != p1.stroke_id {
+            flush(ctx, &mut in_path, &mut max_life);
             continue;
         }
         let age = (now_ms - p1.t).max(0.0);
         let life = (1.0 - age / 280.0).clamp(0.0, 1.0);
         if life <= 0.01 {
+            flush(ctx, &mut in_path, &mut max_life);
             continue;
         }
         let (prev_x, prev_y) = if i >= 2 && trail[i - 2].stroke_id == p0.stroke_id {
@@ -3716,18 +3749,17 @@ pub fn draw_eraser_trail(
         } else {
             (p1.x, p1.y)
         };
-        let color = if is_dark {
-            format!("rgba(248, 250, 252, {:.3})", life * 0.34)
-        } else {
-            format!("rgba(100, 116, 139, {:.3})", life * 0.34)
-        };
-        ctx.begin_path();
-        ctx.move_to(prev_x, prev_y);
+        if !in_path || path_stroke_id != p1.stroke_id {
+            flush(ctx, &mut in_path, &mut max_life);
+            ctx.begin_path();
+            ctx.move_to(prev_x, prev_y);
+            in_path = true;
+            path_stroke_id = p1.stroke_id;
+        }
+        max_life = max_life.max(life);
         ctx.quadratic_curve_to(p0.x, p0.y, mid_x, mid_y);
-        ctx.set_stroke_style_str(&color);
-        ctx.set_line_width((10.0 * life + 2.5) * inv);
-        ctx.stroke();
     }
+    flush(ctx, &mut in_path, &mut max_life);
     ctx.restore();
 }
 
@@ -5049,8 +5081,8 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
 // Expressive handwriting parameters modeled after Excalidraw's `perfect-freehand` engine:
 // snappy, fluid strokes with unmistakable width modulation in Pressure mode vs uniform Normal mode.
 const PF_THINNING: f64 = 0.6;
-const PF_SMOOTHING: f64 = 0.5;
-const PF_STREAMLINE: f64 = 0.5;
+const PF_SMOOTHING: f64 = 0.62;
+const PF_STREAMLINE: f64 = 0.55;
 const PF_RATE_OF_PRESSURE_CHANGE: f64 = 0.275;
 const PF_FIXED_PI: f64 = std::f64::consts::PI + 0.0001;
 
@@ -5436,8 +5468,8 @@ fn get_perfect_freehand_outline(
     let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
     let has_real_pen_pressure = enable_thinning && has_pressure_variation(pressures);
     let simulate_pressure = enable_thinning && !has_real_pen_pressure;
-    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.48 };
-    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.50 };
+    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.55 };
+    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.62 };
     let stroke_pts = pf_get_stroke_points(points, pressures, streamline, is_complete);
     pf_get_stroke_outline_points(
         &stroke_pts,
