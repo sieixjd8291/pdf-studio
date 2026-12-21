@@ -1545,12 +1545,15 @@ pub fn render_page_to_canvas(
         CURRENT_RENDER_ZOOM.with(|c| c.set(1.0));
     }
 
-    // Selection chrome (hidden while inline text editor is active for the selected text element)
+    // Selection chrome (hidden while inline text editor or Excalidraw-style image crop mode is active)
     if !overlay.selected_ids.is_empty() {
         let hide_for_text_edit = overlay.editing_text_id.is_some_and(|edit_id| {
             overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(edit_id)
         });
-        if !hide_for_text_edit {
+        let hide_for_image_crop = overlay.cropping_image_id.is_some_and(|crop_id| {
+            overlay.selected_ids.len() == 1 && overlay.selected_ids.contains(crop_id)
+        });
+        if !hide_for_text_edit && !hide_for_image_crop {
             let selected_els: Vec<&WhiteboardElement> = page
                 .elements
                 .iter()
