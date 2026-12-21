@@ -9388,11 +9388,11 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   }
   .wb-tool-pill {
     position: absolute;
-    bottom: calc(100% + 2px);
+    bottom: 50px;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 4px;
+    gap: 3px;
+    padding: 3px;
     border-radius: 10px;
     border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
     background: var(--surface);
@@ -9435,6 +9435,9 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   .wb-phone-tool-btn {
     height: 33px;
     min-height: 33px;
+  }
+  .wb-tool-pill {
+    bottom: 47px;
   }
   .wb-phone-sub-btn {
     width: 30px;
