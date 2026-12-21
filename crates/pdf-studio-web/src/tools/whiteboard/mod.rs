@@ -17296,19 +17296,51 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         on:click=move |_| toggle_pop(PhonePopover::FontSize)
                                                     ><span class="wb-phone-txt-ic sm">"T"<sub>"T"</sub></span></button>
                                                 })}
-                                                {show_actions.then(|| view! {
-                                                    <button
-                                                        type="button"
-                                                        class=move || if phone_popover.get() == PhonePopover::Actions { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
-                                                        aria-label="Layers, align and actions"
-                                                        on:click=move |_| toggle_pop(PhonePopover::Actions)
-                                                    >
-                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                                            <circle cx="5" cy="12" r="1.5" fill="currentColor" />
-                                                            <circle cx="12" cy="12" r="1.5" fill="currentColor" />
-                                                            <circle cx="19" cy="12" r="1.5" fill="currentColor" />
-                                                        </svg>
-                                                    </button>
+                                                {show_actions.then({
+                                                    let dup_rail = dup_ph.clone();
+                                                    let del_rail = del_ph.clone();
+                                                    move || {
+                                                        let dup_click = dup_rail.clone();
+                                                        let del_click = del_rail.clone();
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="wb-phone-sub-btn wb-tablet-rail-only"
+                                                                title="Duplicate"
+                                                                aria-label="Duplicate"
+                                                                on:click=move |_| {
+                                                                    dup_click();
+                                                                    let _ = phone_popover.try_set(PhonePopover::None);
+                                                                }
+                                                            >
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="wb-phone-sub-btn wb-tablet-rail-only danger"
+                                                                title="Delete"
+                                                                aria-label="Delete"
+                                                                on:click=move |_| {
+                                                                    del_click();
+                                                                    let _ = phone_popover.try_set(PhonePopover::None);
+                                                                }
+                                                            >
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class=move || if phone_popover.get() == PhonePopover::Actions { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
+                                                                aria-label="Layers, align and actions"
+                                                                on:click=move |_| toggle_pop(PhonePopover::Actions)
+                                                            >
+                                                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                    <circle cx="5" cy="12" r="1.5" fill="currentColor" />
+                                                                    <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+                                                                    <circle cx="19" cy="12" r="1.5" fill="currentColor" />
+                                                                </svg>
+                                                            </button>
+                                                        }
+                                                    }
                                                 })}
                                             }.into_any()
                                         }}

@@ -8970,12 +8970,113 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
 }
 
 /* Portrait Tablets (561px–1180px):
-   Place .wb-props directly below the top controls row while keeping the main
-   tool dock and Eraser mode bar at the bottom. */
+   Excalidraw-style vertical contextual properties rail directly below the
+   top-left back/page controls, keeping the top tool dock and bottom-left
+   zoom/undo/minimap controls intact. */
 @media (orientation: portrait) and (min-width: 561px) and (max-width: 1180px) {
-  .wb-props {
-    top: calc(56px + env(safe-area-inset-top, 0px));
+  .wb-props,
+  .wb-eraser-bar {
+    display: none !important;
+  }
+  .wb-phone-dock-stack {
+    position: absolute;
+    left: 8px;
+    top: 58px;
     bottom: auto;
+    right: auto;
+    transform: none;
+    width: auto;
+    z-index: 42;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .wb-phone-dock-stack .wb-phone-main-row,
+  .wb-phone-dock-stack .wb-phone-subrow-right,
+  .wb-phone-dock-stack .wb-tool-pill {
+    display: none !important;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 0;
+    min-height: 0;
+    pointer-events: auto;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left:empty {
+    display: none;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    width: 44px;
+    padding: 6px 5px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    background: color-mix(in srgb, var(--surface) 95%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.05);
+    max-height: calc(100dvh - 150px);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left::-webkit-scrollbar {
+    display: none;
+  }
+  .wb-phone-dock-stack .wb-phone-subrow-left:has(.wb-phone-chip) {
+    width: auto;
+    min-width: 44px;
+    align-items: stretch;
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    box-shadow: none;
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn:hover {
+    background: color-mix(in srgb, var(--muted) 85%, transparent);
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn.active {
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--accent);
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn.danger {
+    color: #ef4444;
+  }
+  .wb-phone-dock-stack .wb-phone-sub-btn.wb-tablet-rail-only {
+    display: inline-flex;
+  }
+  .wb-phone-dock-stack .wb-phone-mini-range {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 22px;
+    height: 76px;
+    margin: 2px 0;
+  }
+  .wb-phone-dock-stack .wb-phone-popover {
+    position: absolute;
+    left: calc(100% + 10px);
+    top: 0;
+    bottom: auto;
+    right: auto;
+    width: min(264px, calc(100vw - 84px));
+    max-height: calc(100dvh - 140px);
+    overflow-y: auto;
+    pointer-events: auto;
+    z-index: 66;
   }
   .wb-color-popover {
     top: calc(108px + env(safe-area-inset-top, 0px));
@@ -9157,11 +9258,169 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
    Hidden on desktop and tablets (tablets get a separate dedicated layout).
    ========================================================================== */
 .wb-phone-dock-stack,
-.wb-phone-only-item {
+.wb-phone-only-item,
+.wb-tablet-rail-only {
   display: none;
 }
 
-@media (max-width: 560px), (max-width: 960px) and (orientation: portrait), (max-width: 960px) and (max-height: 540px) and (orientation: landscape) {
+/* Shared contextual button & popover styling for phone dock and portrait tablet rail */
+.wb-phone-sub-btn {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.wb-phone-sub-btn.active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+.wb-phone-sub-btn:disabled {
+  opacity: 0.35;
+  pointer-events: none;
+}
+.wb-phone-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+  display: block;
+}
+.wb-phone-swatch.transparent {
+  background-image:
+    linear-gradient(45deg, #cbd5e1 25%, transparent 25%),
+    linear-gradient(-45deg, #cbd5e1 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #cbd5e1 75%),
+    linear-gradient(-45deg, transparent 75%, #cbd5e1 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+.wb-phone-txt-ic {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+}
+.wb-phone-txt-ic.sm sub {
+  font-size: 9px;
+}
+.wb-phone-chip {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.wb-phone-chip.active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+.wb-phone-mini-range {
+  width: 72px;
+  accent-color: var(--accent);
+}
+.wb-phone-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 3px);
+  width: min(232px, calc(100vw - 24px));
+  max-height: min(52dvh, calc(100dvh - 140px));
+  overflow-y: auto;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: var(--surface);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 70;
+  animation: wb-pop-in 120ms ease-out;
+}
+.wb-phone-pop-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-phone-pop-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted, #64748b);
+  line-height: 1.2;
+}
+.wb-phone-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wb-phone-opt-row.wrap {
+  flex-wrap: wrap;
+}
+.wb-phone-opt-btn {
+  width: 34px;
+  height: 32px;
+  min-width: 34px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  background: color-mix(in srgb, var(--muted) 75%, transparent);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+}
+.wb-phone-opt-btn.wide {
+  width: auto;
+  flex: 1;
+  padding: 0 8px;
+}
+.wb-phone-opt-btn.active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--accent);
+}
+.wb-phone-opt-btn.danger {
+  color: #ef4444;
+}
+.wb-phone-align-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 34px);
+  gap: 6px;
+}
+.wb-phone-range {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.wb-phone-range-ends {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--ink-muted, #64748b);
+  margin-top: -2px;
+}
+
+@media (max-width: 560px), (max-width: 960px) and (max-height: 540px) and (orientation: landscape) {
   .wb-dock,
   .wb-props,
   .wb-eraser-bar,
@@ -9219,7 +9478,10 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
     transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
   }
-  .wb-phone-sub-btn.active {
+.wb-phone-sub-btn.wb-tablet-rail-only {
+  display: none;
+}
+.wb-phone-sub-btn.active {
     background: color-mix(in srgb, var(--accent) 16%, var(--surface));
     border-color: color-mix(in srgb, var(--accent) 45%, transparent);
     color: var(--accent);
