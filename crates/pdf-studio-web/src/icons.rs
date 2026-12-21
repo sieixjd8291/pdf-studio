@@ -534,7 +534,7 @@ pub fn Icon(
             r#"<path d="M4 17h7V7h8"/><path d="M15.5 4l3.5 3-3.5 3"/>"#
         }
         IconKind::EraserStroke => {
-            r#"<path d="M3 19c2.5-3.2 5-4.8 7.5-4.8"/><path d="m11 19 8.2-8.2a2 2 0 0 0 0-2.8l-3.2-3.2a2 2 0 0 0-2.8 0L7.5 10.5a2 2 0 0 0 0 2.8L11 19Z"/><path d="M11 19h9"/>"#
+            r#"<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>"#
         }
         IconKind::EraserPoint => {
             r#"<circle cx="12" cy="12" r="8" stroke-dasharray="3 2.5"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>"#

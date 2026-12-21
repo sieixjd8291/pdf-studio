@@ -9183,7 +9183,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     z-index: 62;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 6px;
     pointer-events: auto;
     user-select: none;
     -webkit-user-select: none;
@@ -9192,21 +9192,21 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 3px;
-    min-height: 28px;
+    gap: 5px;
+    min-height: 32px;
     padding: 0 2px;
   }
   .wb-phone-subrow-left,
   .wb-phone-subrow-right {
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 5px;
   }
   .wb-phone-sub-btn {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
-    min-height: 30px;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
     border-radius: 8px;
     border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
     background: color-mix(in srgb, var(--surface) 96%, transparent);
@@ -9278,8 +9278,8 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   .wb-phone-main-row {
     display: grid;
     grid-template-columns: repeat(8, 1fr);
-    gap: 2px;
-    padding: 3px;
+    gap: 3px;
+    padding: 4px;
     border-radius: 13px;
     border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
     background: color-mix(in srgb, var(--surface) 98%, transparent);
@@ -9425,7 +9425,7 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     right: 8px;
   }
   .wb-scroll-back-pill {
-    bottom: calc(84px + env(safe-area-inset-bottom, 0px)) !important;
+    bottom: calc(104px + env(safe-area-inset-bottom, 0px)) !important;
     padding: 5px 11px;
     font-size: 11.5px;
   }
