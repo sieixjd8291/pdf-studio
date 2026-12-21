@@ -1738,6 +1738,7 @@ pub fn WhiteboardView() -> impl IntoView {
     let raf_pending: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let suppress_next_context_menu: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let persist_timer = StoredValue::new(Option::<i32>::None);
+    let local_chunk_timer = StoredValue::new(Option::<i32>::None);
     let is_drawing_freehand = StoredValue::new(false);
     let local_dirty = StoredValue::new(false);
     let local_dirty_rev = StoredValue::new(0u64);
@@ -2232,6 +2233,10 @@ pub fn WhiteboardView() -> impl IntoView {
                     win.clear_timeout_with_handle(prev);
                     persist_timer.set_value(None);
                 }
+                if let Some(prev) = local_chunk_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                    local_chunk_timer.set_value(None);
+                }
             }
             if !local_dirty.get_value() {
                 return;
@@ -2240,6 +2245,42 @@ pub fn WhiteboardView() -> impl IntoView {
             if auth.user.try_get_untracked().flatten().is_some() && !upload_in_flight.get_value() {
                 flush_persist_now(local_dirty_rev.get_value(), false);
             }
+        }
+    };
+
+    let schedule_local_chunks = move || {
+        if let Some(win) = web_sys::window() {
+            if let Some(prev) = local_chunk_timer.get_value() {
+                win.clear_timeout_with_handle(prev);
+            }
+            let cb = Closure::once(move || {
+                local_chunk_timer.set_value(None);
+                if is_drawing_freehand.get_value() {
+                    if let Some(w) = web_sys::window() {
+                        let retry_cb = Closure::once(move || {
+                            local_chunk_timer.set_value(None);
+                            let _ = notebook.try_with_untracked(save_chunks);
+                        });
+                        if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            retry_cb.as_ref().unchecked_ref(),
+                            300,
+                        ) {
+                            local_chunk_timer.set_value(Some(h));
+                        }
+                        retry_cb.forget();
+                    }
+                    return;
+                }
+                let _ = notebook.try_with_untracked(save_chunks);
+            });
+            let local_debounce_ms = 450;
+            if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                local_debounce_ms,
+            ) {
+                local_chunk_timer.set_value(Some(handle));
+            }
+            cb.forget();
         }
     };
 
@@ -2273,7 +2314,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             });
                             if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
                                 retry_cb.as_ref().unchecked_ref(),
-                                250,
+                                350,
                             ) {
                                 persist_timer.set_value(Some(h));
                             }
@@ -2283,7 +2324,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                     flush_now(local_dirty_rev.get_value(), false);
                 });
-                let debounce_ms = 120;
+                let debounce_ms = 650;
                 if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     debounce_ms,
@@ -2296,8 +2337,8 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> = {
         let schedule_persist = schedule_persist.clone();
-        Arc::new(move |nb: &NotebookWorkspace| {
-            save_chunks(nb);
+        Arc::new(move |_nb: &NotebookWorkspace| {
+            schedule_local_chunks();
             schedule_persist();
         })
     };
@@ -2316,6 +2357,13 @@ pub fn WhiteboardView() -> impl IntoView {
                     win.clear_timeout_with_handle(prev);
                     persist_timer.set_value(None);
                 }
+                if let Some(prev) = local_chunk_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                    local_chunk_timer.set_value(None);
+                }
+            }
+            if local_dirty.get_value() {
+                let _ = notebook.try_with_untracked(save_chunks);
             }
             let hydrated = cloud_hydrated_uid.get_value().as_deref() == Some(u.uid.as_str());
             if !local_dirty.get_value() || !hydrated {
@@ -2617,6 +2665,10 @@ pub fn WhiteboardView() -> impl IntoView {
             if let (Some(win),Some(timer))=(web_sys::window(),persist_timer.get_value()) {
                 win.clear_timeout_with_handle(timer);
                 persist_timer.set_value(None);
+            }
+            if let (Some(win),Some(timer))=(web_sys::window(),local_chunk_timer.get_value()) {
+                win.clear_timeout_with_handle(timer);
+                local_chunk_timer.set_value(None);
             }
             let pull = pull_on_auth.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -8023,7 +8075,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             } else if is_touch {
                                 0.60_f64
                             } else {
-                                0.25_f64
+                                // Coalesce sub-pixel mouse jitter while preserving smooth curves
+                                // and avoiding thousands of redundant points on long PC strokes.
+                                0.85_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -8168,13 +8222,19 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         if changed || ptype != "touch" {
                             let ev_ts = ev.time_stamp();
+                            // The overlay uses synchronized compositing (`desynchronized: false`),
+                            // so redrawing synchronously every few ms on high-polling PC mice only
+                            // blocks the main thread multiple times per display frame. Coalesce
+                            // mouse redraws to rAF while keeping stylus fast-path intact.
                             let paint_sync = changed
                                 && !is_touch
                                 && active_fh_rc.borrow_mut().as_mut().is_some_and(|a| {
-                                    let min_interval = if a.is_pen { 1.0 } else { 3.0 };
+                                    if !a.is_pen {
+                                        return false;
+                                    }
                                     let due = !ev_ts.is_finite()
                                         || a.last_live_draw_ms == 0.0
-                                        || (ev_ts - a.last_live_draw_ms) >= min_interval;
+                                        || (ev_ts - a.last_live_draw_ms) >= 1.0;
                                     if due && ev_ts.is_finite() {
                                         a.last_live_draw_ms = ev_ts;
                                     }

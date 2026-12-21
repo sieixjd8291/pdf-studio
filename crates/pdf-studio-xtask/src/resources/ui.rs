@@ -9318,6 +9318,25 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
     max-width: calc(100vw - 240px);
     justify-content: flex-start;
   }
+  .wb-zoom-menu {
+    top: auto;
+    bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: auto;
+    transform: none;
+  }
+  .wb-more-menu {
+    top: 58px;
+    bottom: auto;
+    right: 64px;
+    left: auto;
+    transform: none;
+    animation: wb-pop-in 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  .wb-bottom-right {
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    right: 12px;
+  }
   .wb-props,
   .wb-eraser-bar {
     display: none !important;
@@ -9413,7 +9432,8 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
   .wb-phone-dock-stack .wb-phone-popover {
     position: absolute;
     left: calc(100% + 10px);
-    top: 0;
+    top: 50%;
+    transform: translateY(-50%);
     bottom: auto;
     right: auto;
     width: min(264px, calc(100vw - 84px));
