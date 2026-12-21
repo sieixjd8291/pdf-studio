@@ -10653,8 +10653,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 } else {
                                     !cur_sel.is_empty()
                                 };
-                                let menu_w = 264.0;
-                                let menu_h = if has_sel { 530.0 } else { 392.0 };
+                                let menu_w = (rect.width() - 16.0).clamp(180.0, 268.0);
+                                let menu_h = if has_sel { 440.0 } else { 330.0 };
                                 let stage_w = rect.width().max(menu_w + 16.0);
                                 let stage_h = rect.height().max(menu_h + 16.0);
                                 let clamped_x = sx.clamp(8.0, (stage_w - menu_w - 8.0).max(8.0));
@@ -13060,22 +13060,23 @@ pub fn WhiteboardView() -> impl IntoView {
                                 type="button"
                                 class=move || if eraser_mode.get() == EraserMode::Stroke { "wb-eraser-btn active" } else { "wb-eraser-btn" }
                                 title="Stroke eraser: removes whole elements touched"
+                                aria-label="Stroke eraser"
                                 on:click=move |_| {
                                     let _ = eraser_mode.try_set(EraserMode::Stroke);
                                 }
                             >
-                                <Icon kind=IconKind::Eraser size=13 />
-                                <span>"Stroke"</span>
+                                <Icon kind=IconKind::EraserStroke size=15 />
                             </button>
                             <button
                                 type="button"
                                 class=move || if eraser_mode.get() == EraserMode::Point { "wb-eraser-btn active" } else { "wb-eraser-btn" }
                                 title="Precision point eraser: splits freehand strokes locally"
+                                aria-label="Point eraser"
                                 on:click=move |_| {
                                     let _ = eraser_mode.try_set(EraserMode::Point);
                                 }
                             >
-                                <span>"Point"</span>
+                                <Icon kind=IconKind::EraserPoint size=15 />
                             </button>
                             {move || (eraser_mode.get() == EraserMode::Point).then(|| view! {
                                 <label class="wb-eraser-size">
@@ -14168,11 +14169,17 @@ pub fn WhiteboardView() -> impl IntoView {
                                     <div class="wb-prop-group">
                                         <span class="wb-prop-label">"Arrow routing & heads"</span>
                                         <div class="wb-seg wb-seg-3">
-                                            {[(ArrowRouting::Straight, "Straight"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
+                                            {[
+                                                (ArrowRouting::Straight, "Sharp arrow", IconKind::ArrowSharp),
+                                                (ArrowRouting::Curved, "Curved arrow", IconKind::ArrowCurved),
+                                                (ArrowRouting::Elbow, "Elbow arrow", IconKind::ArrowElbow),
+                                            ].into_iter().map(|(rt, lbl, ic)| {
                                                 let u = u_route.clone();
                                                 view! {
                                                     <button
                                                         type="button"
+                                                        title=lbl
+                                                        aria-label=lbl
                                                         class=move || if inspector_vals.get().routing == rt { "wb-seg-btn active" } else { "wb-seg-btn" }
                                                         on:click=move |_| {
                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
@@ -14185,7 +14192,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                 }));
                                                             }
                                                         }
-                                                    >{lbl}</button>
+                                                    ><Icon kind=ic size=15 /></button>
                                                 }
                                             }).collect_view()}
                                         </div>
@@ -16681,12 +16688,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                     <div class="wb-phone-pop-sec">
                                                         <span class="wb-phone-pop-label">"Arrow type"</span>
                                                         <div class="wb-phone-opt-row">
-                                                            {[(ArrowRouting::Straight, "Sharp"), (ArrowRouting::Curved, "Curved"), (ArrowRouting::Elbow, "Elbow")].into_iter().map(|(rt, lbl)| {
+                                                            {[
+                                                                (ArrowRouting::Straight, "Sharp arrow", IconKind::ArrowSharp),
+                                                                (ArrowRouting::Curved, "Curved arrow", IconKind::ArrowCurved),
+                                                                (ArrowRouting::Elbow, "Elbow arrow", IconKind::ArrowElbow),
+                                                            ].into_iter().map(|(rt, lbl, ic)| {
                                                                 let u = u_rt.clone();
                                                                 view! {
                                                                     <button
                                                                         type="button"
-                                                                        class=move || if ph_vals.get().routing == rt { "wb-phone-opt-btn wide active" } else { "wb-phone-opt-btn wide" }
+                                                                        title=lbl
+                                                                        aria-label=lbl
+                                                                        class=move || if ph_vals.get().routing == rt { "wb-phone-opt-btn active" } else { "wb-phone-opt-btn" }
                                                                         on:click=move |_| {
                                                                             if selected_ids.try_get_untracked().map(|s| s.is_empty()).unwrap_or(true) {
                                                                                 let _ = default_routing.try_set(rt);
@@ -16698,7 +16711,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                                                                 }));
                                                                             }
                                                                         }
-                                                                    >{lbl}</button>
+                                                                    ><Icon kind=ic size=16 /></button>
                                                                 }
                                                             }).collect_view()}
                                                         </div>
@@ -17155,14 +17168,18 @@ pub fn WhiteboardView() -> impl IntoView {
                                                 return view! {
                                                     <button
                                                         type="button"
-                                                        class=move || if eraser_mode.get() == EraserMode::Stroke { "wb-phone-chip active" } else { "wb-phone-chip" }
+                                                        title="Stroke eraser: removes whole elements touched"
+                                                        aria-label="Stroke eraser"
+                                                        class=move || if eraser_mode.get() == EraserMode::Stroke { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
                                                         on:click=move |_| { let _ = eraser_mode.try_set(EraserMode::Stroke); }
-                                                    >"Stroke"</button>
+                                                    ><Icon kind=IconKind::EraserStroke size=15 /></button>
                                                     <button
                                                         type="button"
-                                                        class=move || if eraser_mode.get() == EraserMode::Point { "wb-phone-chip active" } else { "wb-phone-chip" }
+                                                        title="Precision point eraser: splits freehand strokes locally"
+                                                        aria-label="Point eraser"
+                                                        class=move || if eraser_mode.get() == EraserMode::Point { "wb-phone-sub-btn active" } else { "wb-phone-sub-btn" }
                                                         on:click=move |_| { let _ = eraser_mode.try_set(EraserMode::Point); }
-                                                    >"Point"</button>
+                                                    ><Icon kind=IconKind::EraserPoint size=15 /></button>
                                                     {move || (eraser_mode.get() == EraserMode::Point).then(|| view! {
                                                         <input
                                                             type="range"

@@ -143,6 +143,11 @@ pub enum IconKind {
     ExtractAllPages,
     PressureVariable,
     PressureUniform,
+    ArrowSharp,
+    ArrowCurved,
+    ArrowElbow,
+    EraserStroke,
+    EraserPoint,
 }
 
 #[component]
@@ -518,6 +523,21 @@ pub fn Icon(
         }
         IconKind::PressureUniform => {
             r#"<path d="M3 14.5c1.5-4.5 3-4.5 4.5 0s3 4.5 4.5 0 3-4.5 4.5 0 3 4.5 4.5 0" stroke-width="1.8"/>"#
+        }
+        IconKind::ArrowSharp => {
+            r#"<path d="M5 17L19 7"/><path d="M13 6.5l6 .5-.5 6"/>"#
+        }
+        IconKind::ArrowCurved => {
+            r#"<path d="M4 18C7 8 13 6 19 8"/><path d="M15 4.5l4.5 3.5-3.5 4"/>"#
+        }
+        IconKind::ArrowElbow => {
+            r#"<path d="M4 17h7V7h8"/><path d="M15.5 4l3.5 3-3.5 3"/>"#
+        }
+        IconKind::EraserStroke => {
+            r#"<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>"#
+        }
+        IconKind::EraserPoint => {
+            r#"<circle cx="12" cy="12" r="8" stroke-dasharray="3 2.5"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>"#
         }
     };
 
