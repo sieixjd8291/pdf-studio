@@ -8023,7 +8023,9 @@ pub fn WhiteboardView() -> impl IntoView {
                             } else if is_touch {
                                 0.60_f64
                             } else {
-                                0.25_f64
+                                // Coalesce sub-pixel mouse jitter while preserving smooth curves
+                                // and avoiding thousands of redundant points on long PC strokes.
+                                0.85_f64
                             };
                             let origin_x = active.element.x;
                             let origin_y = active.element.y;
@@ -8168,13 +8170,19 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         if changed || ptype != "touch" {
                             let ev_ts = ev.time_stamp();
+                            // The overlay uses synchronized compositing (`desynchronized: false`),
+                            // so redrawing synchronously every few ms on high-polling PC mice only
+                            // blocks the main thread multiple times per display frame. Coalesce
+                            // mouse redraws to rAF while keeping stylus fast-path intact.
                             let paint_sync = changed
                                 && !is_touch
                                 && active_fh_rc.borrow_mut().as_mut().is_some_and(|a| {
-                                    let min_interval = if a.is_pen { 1.0 } else { 3.0 };
+                                    if !a.is_pen {
+                                        return false;
+                                    }
                                     let due = !ev_ts.is_finite()
                                         || a.last_live_draw_ms == 0.0
-                                        || (ev_ts - a.last_live_draw_ms) >= min_interval;
+                                        || (ev_ts - a.last_live_draw_ms) >= 1.0;
                                     if due && ev_ts.is_finite() {
                                         a.last_live_draw_ms = ev_ts;
                                     }
