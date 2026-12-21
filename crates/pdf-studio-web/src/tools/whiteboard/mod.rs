@@ -9201,6 +9201,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         // => 1st Undo restores scribble + erased drawings; 2nd Undo removes scribble.
                         let scribble_targets: HashSet<String> = if !is_cancel
                             && !was_converted
+                            && active_tool.try_get_untracked() == Some(WhiteboardTool::Pencil)
                             && scribble_to_erase.try_get_untracked().unwrap_or(true)
                         {
                             let is_scribble = match &el.kind {
