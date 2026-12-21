@@ -9301,6 +9301,23 @@ input[type="number"].wb-brush-num::-webkit-outer-spin-button {
    the default hidden rule and shows the Excalidraw-style vertical contextual
    properties rail directly below the top-left back/page controls. */
 @media (orientation: portrait) and (min-width: 561px) and (max-width: 1180px) {
+  .wb-dock {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    align-self: center;
+    justify-self: center;
+    max-width: calc(100vw - 160px);
+  }
+  .wb-bottom-left {
+    top: auto;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: auto;
+    transform: none;
+    height: auto;
+    max-width: calc(100vw - 240px);
+    justify-content: flex-start;
+  }
   .wb-props,
   .wb-eraser-bar {
     display: none !important;
