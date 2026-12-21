@@ -914,7 +914,15 @@ fn hash_static_element(h: &mut u64, el: &WhiteboardElement) {
         ElementKind::Rectangle => 1u64,
         ElementKind::Diamond => 2,
         ElementKind::Ellipse => 3,
-        ElementKind::Line { points } => (4u64 << 32) ^ points.len() as u64,
+        ElementKind::Line { points } => {
+            for pt in points {
+                *h ^= pt[0].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+                *h ^= pt[1].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            (4u64 << 32) ^ points.len() as u64
+        }
         ElementKind::Arrow {
             points,
             routing,
@@ -922,6 +930,12 @@ fn hash_static_element(h: &mut u64, el: &WhiteboardElement) {
             end_head,
             ..
         } => {
+            for pt in points {
+                *h ^= pt[0].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+                *h ^= pt[1].to_bits();
+                *h = h.wrapping_mul(0x100000001b3);
+            }
             let rt = match routing {
                 ArrowRouting::Straight => 1u64,
                 ArrowRouting::Curved => 2,
