@@ -2700,8 +2700,8 @@ fn try_render_incremental_live_freehand(
     let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
     let has_real_pressure = enable_thinning && has_pressure_variation(pressures);
     let simulate_pressure = enable_thinning && !has_real_pressure;
-    let streamline = if has_real_pressure { PF_STREAMLINE } else { 0.48 };
-    let smoothing = if has_real_pressure { PF_SMOOTHING } else { 0.50 };
+    let streamline = if has_real_pressure { PF_STREAMLINE } else { 0.55 };
+    let smoothing = if has_real_pressure { PF_SMOOTHING } else { 0.62 };
     let t = 0.15 + (1.0 - streamline) * 0.85;
     let min_distance = (base_w * smoothing).powi(2);
     let nb_sheet_sy_bits = nb_sheet_sy.unwrap_or(f64::NAN).to_bits();
@@ -5081,8 +5081,8 @@ fn has_pressure_variation(pressures: &[f64]) -> bool {
 // Expressive handwriting parameters modeled after Excalidraw's `perfect-freehand` engine:
 // snappy, fluid strokes with unmistakable width modulation in Pressure mode vs uniform Normal mode.
 const PF_THINNING: f64 = 0.6;
-const PF_SMOOTHING: f64 = 0.5;
-const PF_STREAMLINE: f64 = 0.5;
+const PF_SMOOTHING: f64 = 0.62;
+const PF_STREAMLINE: f64 = 0.55;
 const PF_RATE_OF_PRESSURE_CHANGE: f64 = 0.275;
 const PF_FIXED_PI: f64 = std::f64::consts::PI + 0.0001;
 
@@ -5468,8 +5468,8 @@ fn get_perfect_freehand_outline(
     let thinning = if enable_thinning { PF_THINNING } else { 0.0 };
     let has_real_pen_pressure = enable_thinning && has_pressure_variation(pressures);
     let simulate_pressure = enable_thinning && !has_real_pen_pressure;
-    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.48 };
-    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.50 };
+    let streamline = if has_real_pen_pressure { PF_STREAMLINE } else { 0.55 };
+    let smoothing = if has_real_pen_pressure { PF_SMOOTHING } else { 0.62 };
     let stroke_pts = pf_get_stroke_points(points, pressures, streamline, is_complete);
     pf_get_stroke_outline_points(
         &stroke_pts,
