@@ -1003,10 +1003,10 @@ fn update_dom_cursor(
         };
         (
             "none".to_string(),
-            stroke_col,
+            stroke_col.clone(),
             halo.to_string(),
             false,
-            stroke_col.to_string(),
+            stroke_col,
         )
     };
 

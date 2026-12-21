@@ -3710,7 +3710,7 @@ pub fn draw_eraser_trail(
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
     let mut in_path = false;
-    let mut path_stroke_id = 0u64;
+    let mut path_stroke_id = 0u32;
     let mut max_life = 0.0f64;
     let flush = |ctx: &CanvasRenderingContext2d, in_path: &mut bool, life: &mut f64| {
         if *in_path && *life > 0.01 {
