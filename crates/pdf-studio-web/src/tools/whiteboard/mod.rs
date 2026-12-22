@@ -195,6 +195,8 @@ struct ActiveFreehandStroke {
     max_x: f64,
     max_y: f64,
     predicted_pts: Vec<[f64; 2]>,
+    /// Unfiltered mouse position, applied only on release: drawing it live makes the tip jitter.
+    mouse_tip: Option<[f64; 2]>,
     last_live_draw_ms: f64,
     hold_converted: bool,
     hold_anchor_sx: f64,
@@ -6630,6 +6632,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         max_x: 0.0,
                         max_y: 0.0,
                         predicted_pts: Vec::new(),
+                        mouse_tip: None,
                         last_live_draw_ms: start_ts,
                         hold_converted: false,
                         hold_anchor_sx: sx,
@@ -7344,6 +7347,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     max_x: 0.0,
                     max_y: 0.0,
                     predicted_pts: Vec::new(),
+                    mouse_tip: None,
                     last_live_draw_ms: start_ts,
                     hold_converted: false,
                     hold_anchor_sx: sx,
@@ -8089,7 +8093,6 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let ElementKind::Freehand { points, pressures } =
                                 &mut active.element.kind
                             {
-                                let mut mouse_tip: Option<[f64; 2]> = None;
                                 for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
                                     let (mut rw_x, mut rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
                                     if let Some(sidx) = nb_sheet_idx {
@@ -8112,7 +8115,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         let alpha = 1.0 - (-step_px / 4.0).exp();
                                         active.glide_x += (raw_rx - active.glide_x) * alpha;
                                         active.glide_y += (raw_ry - active.glide_y) * alpha;
-                                        mouse_tip = Some([raw_rx, raw_ry]);
+                                        active.mouse_tip = Some([raw_rx, raw_ry]);
                                         (active.glide_x, active.glide_y)
                                     } else {
                                         let raw_step_px = (raw_rx - active.glide_x)
@@ -8175,11 +8178,6 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }
                                 active.predicted_pts.clear();
-                                // Keep the live ink attached to the real cursor despite the low-pass.
-                                if let Some(tip) = mouse_tip {
-                                    active.predicted_pts.push(tip);
-                                    changed = true;
-                                }
                                 if is_pen {
                                     if let Some(last_pt) = points.last().copied() {
                                         let max_pred_jump = 80.0 / cam.zoom.max(0.25);
@@ -9243,7 +9241,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         let mut was_converted = active.hold_converted;
                         if !active.is_pen && !was_converted {
                             if let ElementKind::Freehand { points, pressures } = &mut el.kind {
-                                if let Some(tip) = active.predicted_pts.last().copied() {
+                                if let Some(tip) = active.mouse_tip {
                                     pressures.push(pressures.last().copied().unwrap_or(0.5));
                                     points.push(tip);
                                 }
