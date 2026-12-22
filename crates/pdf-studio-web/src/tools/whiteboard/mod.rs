@@ -8089,6 +8089,7 @@ pub fn WhiteboardView() -> impl IntoView {
                             if let ElementKind::Freehand { points, pressures } =
                                 &mut active.element.kind
                             {
+                                let mut mouse_tip: Option<[f64; 2]> = None;
                                 for (sample_sx, sample_sy, raw_p, sample_ts) in samples {
                                     let (mut rw_x, mut rw_y) = screen_to_world(&cam, sample_sx, sample_sy);
                                     if let Some(sidx) = nb_sheet_idx {
@@ -8098,10 +8099,21 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                     let raw_rx = rw_x - origin_x;
                                     let raw_ry = rw_y - origin_y;
-                                    let (rx, ry) = if is_pen || !is_touch {
+                                    let (rx, ry) = if is_pen {
                                         active.glide_x = raw_rx;
                                         active.glide_y = raw_ry;
                                         (raw_rx, raw_ry)
+                                    } else if !is_touch {
+                                        // Distance-based low-pass: removes integer-pixel stair-steps equally
+                                        // at any mouse polling rate, while fast motion passes through unfiltered.
+                                        let step_px = (raw_rx - active.glide_x)
+                                            .hypot(raw_ry - active.glide_y)
+                                            * cam.zoom.max(0.05);
+                                        let alpha = 1.0 - (-step_px / 4.0).exp();
+                                        active.glide_x += (raw_rx - active.glide_x) * alpha;
+                                        active.glide_y += (raw_ry - active.glide_y) * alpha;
+                                        mouse_tip = Some([raw_rx, raw_ry]);
+                                        (active.glide_x, active.glide_y)
                                     } else {
                                         let raw_step_px = (raw_rx - active.glide_x)
                                             .hypot(raw_ry - active.glide_y)
@@ -8163,6 +8175,11 @@ pub fn WhiteboardView() -> impl IntoView {
                                     }
                                 }
                                 active.predicted_pts.clear();
+                                // Keep the live ink attached to the real cursor despite the low-pass.
+                                if let Some(tip) = mouse_tip {
+                                    active.predicted_pts.push(tip);
+                                    changed = true;
+                                }
                                 if is_pen {
                                     if let Some(last_pt) = points.last().copied() {
                                         let max_pred_jump = 80.0 / cam.zoom.max(0.25);
@@ -9224,6 +9241,14 @@ pub fn WhiteboardView() -> impl IntoView {
                             !is_cancel && draw_to_shape.try_get_untracked().unwrap_or(false);
                         let mut el = active.element;
                         let mut was_converted = active.hold_converted;
+                        if !active.is_pen && !was_converted {
+                            if let ElementKind::Freehand { points, pressures } = &mut el.kind {
+                                if let Some(tip) = active.predicted_pts.last().copied() {
+                                    pressures.push(pressures.last().copied().unwrap_or(0.5));
+                                    points.push(tip);
+                                }
+                            }
+                        }
                         if !was_converted {
                             if convert_shape {
                                 if let ElementKind::Freehand { ref points, .. } = el.kind {
