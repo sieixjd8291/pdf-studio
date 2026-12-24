@@ -771,15 +771,28 @@ async fn yield_to_ui() {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+fn add_asset_to_zip(zip: &mut StoredZipWriter, path: &str, ext: &str, raw_bytes: &[u8]) {
+    let compressible = matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf" | "svg" | "json" | "txt" | "xml" | "csv" | "html" | "md" | "bmp" | "bin"
+    );
+    if compressible {
+        zip.add_file_deflated_fast(path, raw_bytes);
+    } else {
+        zip.add_file(path, raw_bytes);
+    }
+}
+
 /// Package a Whiteboard workspace (or subset) into a compact, zero-duplication `.zip` backup (`WBBackup v2`):
-/// - `manifest.json` (DEFLATE fast): hierarchy, metadata, page list & asset index
+/// - `manifest.json` (DEFLATE fast): hierarchy, metadata, page list & asset index (excludes Bin by default)
 /// - `pages/<page_id>.wbpg` (DEFLATE fast): binary `WBPG\x03` style-dedup delta-varint strokes
-/// - `assets/<sha256>.<ext>` (STORE method 0): 100% untouched original PNG/JPEG/WebP/PDF/file binaries
+/// - `assets/<sha256>.<ext>`: DEFLATE fast for compressible binaries (PDF/SVG/text/raw), STORE for already-compressed images
 pub async fn export_workspace_to_zip_bytes(
     workspace: &NotebookWorkspace,
     _is_dark: bool,
 ) -> Result<Vec<u8>, String> {
     let mut export_ws = workspace.clone();
+    export_ws.deleted_pages.clear();
     crate::storage::chunks::hydrate_workspace_pages_from_idb(&mut export_ws).await;
     let mut zip = StoredZipWriter::with_capacity(64 * 1024, export_ws.pages.len() + 16);
     let mut written_assets: HashMap<String, String> = HashMap::new();
@@ -790,12 +803,13 @@ pub async fn export_workspace_to_zip_bytes(
         for (hash, raw_bytes, mime) in extract_inline_assets(page) {
             if !written_assets.contains_key(&hash) {
                 let ext = zip_mime_to_ext(&mime).to_string();
-                zip.add_file(&format!("assets/{hash}.{ext}"), &raw_bytes);
+                add_asset_to_zip(&mut zip, &format!("assets/{hash}.{ext}"), &ext, &raw_bytes);
                 written_assets.insert(hash, ext);
             }
         }
 
         // 2. Collect all asset IDs referenced by Image, PdfDocument, and FileCard on this page.
+        //    For PdfDocument, skip redundant rasterized page-cache images when the source PDF is present.
         let mut referenced_ids: Vec<String> = Vec::new();
         for el in &page.elements {
             match &el.kind {
@@ -810,15 +824,18 @@ pub async fn export_workspace_to_zip_bytes(
                     pages,
                     ..
                 } => {
+                    let has_source_pdf = asset_id.as_deref().is_some_and(|s| !s.is_empty());
                     if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
                         referenced_ids.push(aid.to_string());
                     }
                     if let Some(cid) = cover_asset_id.as_deref().filter(|s| !s.is_empty()) {
                         referenced_ids.push(cid.to_string());
                     }
-                    for url in pages {
-                        if let Some(pid) = url.strip_prefix("wb:").filter(|s| !s.is_empty()) {
-                            referenced_ids.push(pid.to_string());
+                    if !has_source_pdf {
+                        for url in pages {
+                            if let Some(pid) = url.strip_prefix("wb:").filter(|s| !s.is_empty()) {
+                                referenced_ids.push(pid.to_string());
+                            }
                         }
                     }
                 }
@@ -839,7 +856,7 @@ pub async fn export_workspace_to_zip_bytes(
                 let hash = compute_content_hash(&raw_bytes);
                 if !written_assets.contains_key(&hash) {
                     let ext = zip_mime_to_ext(&mime).to_string();
-                    zip.add_file(&format!("assets/{hash}.{ext}"), &raw_bytes);
+                    add_asset_to_zip(&mut zip, &format!("assets/{hash}.{ext}"), &ext, &raw_bytes);
                     written_assets.insert(hash.clone(), ext);
                 }
                 if hash != aid {
