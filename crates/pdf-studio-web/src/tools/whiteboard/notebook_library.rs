@@ -2,9 +2,9 @@
 
 use super::export::{
     export_folder_to_zip_bytes, export_notebook_to_json, export_notebook_to_zip_bytes,
-    export_workspace_to_zip_bytes, import_wbpg_bytes, import_whiteboard_json,
+    export_workspace_to_zip_bytes_with_options, import_wbpg_bytes, import_whiteboard_json,
     import_workspace_from_zip_bytes, merge_restored_backup, save_backup_bytes,
-    trigger_download_bytes, SaveBackupOutcome,
+    trigger_download_bytes, BackupOptions, SaveBackupOutcome,
 };
 use super::sidebar::SidebarTab;
 use crate::cloud_storage::{
@@ -752,20 +752,48 @@ pub fn NotebookLibrary(
                                                     io_menu_open.set(false);
                                                     let dark = is_dark_theme();
                                                     let nb_clone = notebook.get_untracked();
-                                                    show_status(format!("Syncing backup to {pname}…"));
+                                                    show_status(format!("Syncing notes-only backup to {pname}…"));
                                                     wasm_bindgen_futures::spawn_local(async move {
-                                                        match export_workspace_to_zip_bytes(&nb_clone, dark).await {
-                                                            Ok(bytes) => match upload_backup(prov, &bytes).await {
-                                                                Ok(()) => show_status(format!("Synced backup to {pname}.")),
-                                                                Err(e) => show_status(e),
-                                                            },
+                                                        match export_workspace_to_zip_bytes_with_options(&nb_clone, dark, BackupOptions::notes_only()).await {
+                                                            Ok(bytes) => {
+                                                                let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+                                                                match upload_backup(prov, &bytes).await {
+                                                                    Ok(()) => show_status(format!("Synced notes-only backup ({mb:.1} MB) to {pname}.")),
+                                                                    Err(e) => show_status(e),
+                                                                }
+                                                            }
                                                             Err(e) => show_status(format!("Backup error: {e}")),
                                                         }
                                                     });
                                                 }
                                             >
                                                 <Icon kind=IconKind::Cloud size=13 />
-                                                <span>{format!("Sync Backup Now ({pname})")}</span>
+                                                <span>{format!("Sync Notes-only Backup ({pname})")}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    io_menu_open.set(false);
+                                                    let dark = is_dark_theme();
+                                                    let nb_clone = notebook.get_untracked();
+                                                    show_status(format!("Syncing full backup to {pname}…"));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match export_workspace_to_zip_bytes_with_options(&nb_clone, dark, BackupOptions::full()).await {
+                                                            Ok(bytes) => {
+                                                                let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+                                                                match upload_backup(prov, &bytes).await {
+                                                                    Ok(()) => show_status(format!("Synced full backup ({mb:.1} MB) to {pname}.")),
+                                                                    Err(e) => show_status(e),
+                                                                }
+                                                            }
+                                                            Err(e) => show_status(format!("Backup error: {e}")),
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Cloud size=13 />
+                                                <span>{format!("Sync Full Backup with PDFs ({pname})")}</span>
                                             </button>
                                             <button
                                                 type="button"
@@ -861,14 +889,15 @@ pub fn NotebookLibrary(
                                         io_menu_open.set(false);
                                         let dark = is_dark_theme();
                                         let nb_clone = notebook.get_untracked();
-                                        show_status("Preparing library backup…".to_string());
+                                        show_status("Preparing notes-only backup…".to_string());
                                         wasm_bindgen_futures::spawn_local(async move {
-                                            match export_workspace_to_zip_bytes(&nb_clone, dark).await {
+                                            match export_workspace_to_zip_bytes_with_options(&nb_clone, dark, BackupOptions::notes_only()).await {
                                                 Ok(bytes) => {
-                                                    match save_backup_bytes(&bytes, "application/zip", "pdf-studio-library.pdfstudio.zip").await {
-                                                        SaveBackupOutcome::SavedToPicker => show_status("Saved library backup.".to_string()),
-                                                        SaveBackupOutcome::Shared => show_status("Shared library backup.".to_string()),
-                                                        SaveBackupOutcome::Downloaded => show_status("Downloaded library backup (.pdfstudio.zip).".to_string()),
+                                                    let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+                                                    match save_backup_bytes(&bytes, "application/zip", "pdf-studio-notes.pdfstudio.zip").await {
+                                                        SaveBackupOutcome::SavedToPicker => show_status(format!("Saved notes-only backup ({mb:.1} MB).")),
+                                                        SaveBackupOutcome::Shared => show_status(format!("Shared notes-only backup ({mb:.1} MB).")),
+                                                        SaveBackupOutcome::Downloaded => show_status(format!("Downloaded notes-only backup ({mb:.1} MB).")),
                                                         SaveBackupOutcome::Cancelled => status_msg.set(None),
                                                     }
                                                 }
@@ -878,7 +907,34 @@ pub fn NotebookLibrary(
                                     }
                                 >
                                     <Icon kind=IconKind::FolderArchive size=13 />
-                                    <span>"Save Library Backup (Drive / OneDrive / Files)"</span>
+                                    <span>"Save Notes-only Backup (fast, small)"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="wb-menu-item"
+                                    on:click=move |_| {
+                                        io_menu_open.set(false);
+                                        let dark = is_dark_theme();
+                                        let nb_clone = notebook.get_untracked();
+                                        show_status("Preparing full library backup…".to_string());
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            match export_workspace_to_zip_bytes_with_options(&nb_clone, dark, BackupOptions::full()).await {
+                                                Ok(bytes) => {
+                                                    let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+                                                    match save_backup_bytes(&bytes, "application/zip", "pdf-studio-library.pdfstudio.zip").await {
+                                                        SaveBackupOutcome::SavedToPicker => show_status(format!("Saved full backup ({mb:.1} MB).")),
+                                                        SaveBackupOutcome::Shared => show_status(format!("Shared full backup ({mb:.1} MB).")),
+                                                        SaveBackupOutcome::Downloaded => show_status(format!("Downloaded full backup ({mb:.1} MB).")),
+                                                        SaveBackupOutcome::Cancelled => status_msg.set(None),
+                                                    }
+                                                }
+                                                Err(e) => show_status(format!("Backup error: {e}")),
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon kind=IconKind::FolderArchive size=13 />
+                                    <span>"Save Full Backup (with PDFs)"</span>
                                 </button>
                                 <button
                                     type="button"
