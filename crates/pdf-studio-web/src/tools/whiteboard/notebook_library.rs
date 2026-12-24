@@ -2,8 +2,9 @@
 
 use super::export::{
     export_folder_to_zip_bytes, export_notebook_to_json, export_notebook_to_zip_bytes,
-    export_workspace_to_zip_bytes, import_whiteboard_json, import_workspace_from_zip_bytes,
-    merge_imported_workspace, trigger_download_bytes,
+    export_workspace_to_zip_bytes, import_wbpg_bytes, import_whiteboard_json,
+    import_workspace_from_zip_bytes, merge_restored_backup, save_backup_bytes,
+    trigger_download_bytes, SaveBackupOutcome,
 };
 use super::sidebar::SidebarTab;
 use crate::icons::{Icon, IconKind};
@@ -464,6 +465,8 @@ pub fn NotebookLibrary(
         let persist = Arc::clone(&persist_import);
         wasm_bindgen_futures::spawn_local(async move {
             let mut total_pages = 0usize;
+            let mut total_books = 0usize;
+            let mut total_skipped = 0usize;
             let mut errors = Vec::new();
             for file in collected {
                 let name = file.name();
@@ -477,30 +480,47 @@ pub fn NotebookLibrary(
                 let parsed = if lower.ends_with(".zip") {
                     let tombs = page_tombstones.get_value();
                     import_workspace_from_zip_bytes(&bytes, ts, &tombs).await
+                } else if lower.ends_with(".wbpg") {
+                    page_tombstones.with_value(|t| import_wbpg_bytes(&bytes, ts, &name, t))
                 } else {
                     match String::from_utf8(bytes) {
                         Ok(txt) => page_tombstones.with_value(|t| import_whiteboard_json(&txt, ts, t)),
-                        Err(_) => Err("File is not valid UTF-8 JSON or ZIP.".to_string()),
+                        Err(_) => Err("Unsupported backup file (expected .pdfstudio.zip, .zip, .wbpg, or .json).".to_string()),
                     }
                 };
                 match parsed {
                     Ok(ws) => {
-                        let mut added = 0usize;
+                        let mut summary = Default::default();
                         notebook.update(|nb| {
                             page_tombstones.with_value(|t| {
-                                added = merge_imported_workspace(nb, ws, ts, t);
+                                summary = merge_restored_backup(nb, ws, ts, t);
                             });
                         });
-                        notebook.with_untracked(|nb| persist(nb));
-                        total_pages += added;
+                        if summary.pages_added > 0 || summary.notebooks_added > 0 {
+                            notebook.with_untracked(|nb| persist(nb));
+                        }
+                        total_books += summary.notebooks_added;
+                        total_pages += summary.pages_added;
+                        total_skipped += summary.pages_skipped;
                     }
                     Err(e) => errors.push(format!("{name}: {e}")),
                 }
             }
             if total_pages > 0 {
-                show_status(format!("Imported {total_pages} page(s)."));
+                let msg = if total_books > 0 && total_skipped > 0 {
+                    format!("Restored {total_books} notebook(s), {total_pages} page(s) ({total_skipped} already up to date).")
+                } else if total_books > 0 {
+                    format!("Restored {total_books} notebook(s), {total_pages} page(s).")
+                } else if total_skipped > 0 {
+                    format!("Restored {total_pages} page(s) ({total_skipped} already up to date).")
+                } else {
+                    format!("Restored {total_pages} page(s).")
+                };
+                show_status(msg);
+            } else if total_skipped > 0 && errors.is_empty() {
+                show_status(format!("Backup already up to date ({total_skipped} page(s) unchanged)."));
             } else if let Some(err) = errors.first() {
-                show_status(format!("Import failed: {err}"));
+                show_status(format!("Restore failed: {err}"));
             }
         });
     };
@@ -599,7 +619,7 @@ pub fn NotebookLibrary(
         <div class="wb-lib-shell" role="region" aria-label="Notebook Library">
             <input
                 type="file"
-                accept=".zip,.json,.excalidraw,application/zip,application/json"
+                accept=".zip,.pdfstudio.zip,.wbpg,.json,.excalidraw,application/zip,application/json,application/octet-stream"
                 multiple=true
                 class="wb-hidden-input"
                 node_ref=import_input_ref
@@ -708,8 +728,8 @@ pub fn NotebookLibrary(
                         <button
                             type="button"
                             class="wb-lib-btn"
-                            title="Import & Export"
-                            aria-label="Import and export"
+                            title="Cloud Backup & Restore (Drive / OneDrive / Files)"
+                            aria-label="Cloud backup and restore"
                             on:click=move |_| io_menu_open.update(|v| *v = !*v)
                         >
                             <Icon kind=IconKind::FolderArchive size=14 />
@@ -727,7 +747,7 @@ pub fn NotebookLibrary(
                                     }
                                 >
                                     <Icon kind=IconKind::Upload size=13 />
-                                    <span>"Import ZIP / JSON / .excalidraw"</span>
+                                    <span>"Restore from Backup (.pdfstudio.zip / .wbpg / .json)"</span>
                                 </button>
                                 <button
                                     type="button"
@@ -736,20 +756,24 @@ pub fn NotebookLibrary(
                                         io_menu_open.set(false);
                                         let dark = is_dark_theme();
                                         let nb_clone = notebook.get_untracked();
-                                        show_status("Packing workspace ZIP…".to_string());
+                                        show_status("Preparing library backup…".to_string());
                                         wasm_bindgen_futures::spawn_local(async move {
                                             match export_workspace_to_zip_bytes(&nb_clone, dark).await {
                                                 Ok(bytes) => {
-                                                    trigger_download_bytes(&bytes, "application/zip", "whiteboard-workspace.zip");
-                                                    show_status("Exported workspace ZIP.".to_string());
+                                                    match save_backup_bytes(&bytes, "application/zip", "pdf-studio-library.pdfstudio.zip").await {
+                                                        SaveBackupOutcome::SavedToPicker => show_status("Saved library backup.".to_string()),
+                                                        SaveBackupOutcome::Shared => show_status("Shared library backup.".to_string()),
+                                                        SaveBackupOutcome::Downloaded => show_status("Downloaded library backup (.pdfstudio.zip).".to_string()),
+                                                        SaveBackupOutcome::Cancelled => status_msg.set(None),
+                                                    }
                                                 }
-                                                Err(e) => show_status(format!("Export error: {e}")),
+                                                Err(e) => show_status(format!("Backup error: {e}")),
                                             }
                                         });
                                     }
                                 >
                                     <Icon kind=IconKind::FolderArchive size=13 />
-                                    <span>"Export Workspace (.zip)"</span>
+                                    <span>"Save Library Backup (Drive / OneDrive / Files)"</span>
                                 </button>
                                 <button
                                     type="button"
@@ -1419,19 +1443,24 @@ pub fn NotebookLibrary(
                                                                             }>
                                                                                 <Icon kind=IconKind::Pencil size=12 />
                                                                             </button>
-                                                                            <button type="button" class="wb-tree-mini-btn" title="Export folder (.zip)" aria-label="Export folder" on:click=move |_| {
+                                                                            <button type="button" class="wb-tree-mini-btn" title="Save folder backup (Drive / OneDrive / Files)" aria-label="Backup folder" on:click=move |_| {
                                                                                 let dark = is_dark_theme();
                                                                                 let nb_clone = notebook.get_untracked();
                                                                                 let id_c = fid_exp.clone();
                                                                                 let nm_c = fname_exp.clone();
-                                                                                show_status(format!("Packing {nm_c}…"));
+                                                                                show_status(format!("Preparing backup for {nm_c}…"));
                                                                                 wasm_bindgen_futures::spawn_local(async move {
                                                                                     match export_folder_to_zip_bytes(&nb_clone, &id_c, dark).await {
                                                                                         Ok(bytes) => {
-                                                                                            trigger_download_bytes(&bytes, "application/zip", &format!("{}.zip", safe_filename(&nm_c, "folder")));
-                                                                                            show_status("Exported folder ZIP.".to_string());
+                                                                                            let fname = format!("{}.pdfstudio.zip", safe_filename(&nm_c, "folder"));
+                                                                                            match save_backup_bytes(&bytes, "application/zip", &fname).await {
+                                                                                                SaveBackupOutcome::SavedToPicker => show_status("Saved folder backup.".to_string()),
+                                                                                                SaveBackupOutcome::Shared => show_status("Shared folder backup.".to_string()),
+                                                                                                SaveBackupOutcome::Downloaded => show_status("Downloaded folder backup (.pdfstudio.zip).".to_string()),
+                                                                                                SaveBackupOutcome::Cancelled => status_msg.set(None),
+                                                                                            }
                                                                                         }
-                                                                                        Err(e) => show_status(format!("Export error: {e}")),
+                                                                                        Err(e) => show_status(format!("Backup error: {e}")),
                                                                                     }
                                                                                 });
                                                                             }>
@@ -1609,19 +1638,24 @@ pub fn NotebookLibrary(
                                                                             }>
                                                                                 <Icon kind=IconKind::Pencil size=12 />
                                                                             </button>
-                                                                            <button type="button" class="wb-tree-mini-btn" title="Export notebook (.zip)" aria-label="Export notebook ZIP" on:click=move |_| {
+                                                                            <button type="button" class="wb-tree-mini-btn" title="Save notebook backup (Drive / OneDrive / Files)" aria-label="Backup notebook" on:click=move |_| {
                                                                                 let dark = is_dark_theme();
                                                                                 let nb_clone = notebook.get_untracked();
                                                                                 let id_c = bid_exp.clone();
                                                                                 let nm_c = bname_exp.clone();
-                                                                                show_status(format!("Packing {nm_c}…"));
+                                                                                show_status(format!("Preparing backup for {nm_c}…"));
                                                                                 wasm_bindgen_futures::spawn_local(async move {
                                                                                     match export_notebook_to_zip_bytes(&nb_clone, &id_c, dark).await {
                                                                                         Ok(bytes) => {
-                                                                                            trigger_download_bytes(&bytes, "application/zip", &format!("{}.zip", safe_filename(&nm_c, "notebook")));
-                                                                                            show_status("Exported notebook ZIP.".to_string());
+                                                                                            let fname = format!("{}.pdfstudio.zip", safe_filename(&nm_c, "notebook"));
+                                                                                            match save_backup_bytes(&bytes, "application/zip", &fname).await {
+                                                                                                SaveBackupOutcome::SavedToPicker => show_status("Saved notebook backup.".to_string()),
+                                                                                                SaveBackupOutcome::Shared => show_status("Shared notebook backup.".to_string()),
+                                                                                                SaveBackupOutcome::Downloaded => show_status("Downloaded notebook backup (.pdfstudio.zip).".to_string()),
+                                                                                                SaveBackupOutcome::Cancelled => status_msg.set(None),
+                                                                                            }
                                                                                         }
-                                                                                        Err(e) => show_status(format!("Export error: {e}")),
+                                                                                        Err(e) => show_status(format!("Backup error: {e}")),
                                                                                     }
                                                                                 });
                                                                             }>
