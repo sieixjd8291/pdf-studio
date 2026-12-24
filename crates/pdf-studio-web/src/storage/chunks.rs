@@ -132,6 +132,14 @@ pub async fn idb_load_asset(id:&str)->Option<(String,Vec<u8>)>{
 fn idb_save_page_chunk(rows:&mut Batch,uid:&str,id:&str,meta:&PageChunkMeta,bytes:&[u8]){
     rows.push(("pages",format!("{uid}:{id}"),binary(&meta.hash,bytes)));
 }
+pub async fn idb_cache_page_chunks(uid:&str,items:&[(String,PageChunkMeta,Vec<u8>)]){
+    if items.is_empty(){return}
+    let mut rows=Vec::with_capacity(items.len());
+    for (id,meta,bytes) in items {
+        idb_save_page_chunk(&mut rows,uid,id,meta,bytes);
+    }
+    let _=commit(rows).await;
+}
 pub async fn idb_load_page_chunk(uid:&str,id:&str,meta:&PageChunkMeta)->Option<Vec<u8>>{
     let row=read("pages",&format!("{uid}:{id}")).await.ok()?.dyn_into::<Array>().ok()?;
     if row.get(0).as_string()?!=meta.hash{return None}
