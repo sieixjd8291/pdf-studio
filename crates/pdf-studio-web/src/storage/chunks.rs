@@ -241,9 +241,8 @@ pub async fn hydrate_workspace_pages_from_idb(ws: &mut NotebookWorkspace) {
     if !uids.iter().any(|u| u.is_empty()) {
         uids.push(String::new());
     }
-    let allowed_books: BTreeSet<String> = ws.notebooks.iter().map(|b| b.id.clone()).collect();
     let deleted_ids: BTreeSet<String> = ws.deleted_pages.iter().map(|r| r.page.id.clone()).collect();
-    let mut existing_idx: HashMap<String, usize> = ws
+    let existing_idx: HashMap<String, usize> = ws
         .pages
         .iter()
         .enumerate()
@@ -267,21 +266,6 @@ pub async fn hydrate_workspace_pages_from_idb(ws: &mut NotebookWorkspace) {
                     if let Ok(page) = unpack(pid, meta, &data) {
                         if current.elements.is_empty() || page.updated_at > current.updated_at {
                             ws.pages[idx] = page;
-                        }
-                    }
-                }
-            } else if m.page_ids.iter().any(|id| id == pid) {
-                if let Some(data) = idb_load_page_chunk(&uid, pid, meta).await {
-                    if let Ok(page) = unpack(pid, meta, &data) {
-                        let belongs = allowed_books.is_empty()
-                            || page
-                                .notebook_id
-                                .as_deref()
-                                .is_some_and(|bid| allowed_books.contains(bid));
-                        if belongs {
-                            let new_idx = ws.pages.len();
-                            existing_idx.insert(page.id.clone(), new_idx);
-                            ws.pages.push(page);
                         }
                     }
                 }
