@@ -1,5 +1,9 @@
 //! Signed-in User Profile dialog with Cloud Sync status, Sign Out, and Delete Account (`UserProfile.tsx` port).
 
+use crate::cloud_storage::{
+    disconnect_provider, is_provider_configured, is_provider_connected, start_pkce_connect,
+    try_complete_oauth_redirect, CloudProvider,
+};
 use crate::components::modal::ConfirmDialog;
 use crate::icons::{Icon, IconKind};
 use crate::supabase::{
@@ -16,6 +20,27 @@ pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl Into
     let now_tick = RwSignal::new(0u64);
     let show_delete_confirm = RwSignal::new(false);
     let is_deleting = RwSignal::new(false);
+    let gdrive_connected = RwSignal::new(is_provider_connected(CloudProvider::GoogleDrive));
+    let onedrive_connected = RwSignal::new(is_provider_connected(CloudProvider::OneDrive));
+    let cloud_msg = RwSignal::new(Option::<String>::None);
+
+    // Complete any pending OAuth2 PKCE redirect callback once.
+    Effect::new(move |_| {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Some(res) = try_complete_oauth_redirect().await {
+                match res {
+                    Ok(prov) => {
+                        match prov {
+                            CloudProvider::GoogleDrive => gdrive_connected.set(true),
+                            CloudProvider::OneDrive => onedrive_connected.set(true),
+                        }
+                        cloud_msg.set(Some(format!("Connected {} successfully.", prov.display_name())));
+                    }
+                    Err(err) => cloud_msg.set(Some(err)),
+                }
+            }
+        });
+    });
 
     // Refresh the relative "Synced X ago" timestamp every 5s while the modal is open.
     Effect::new(move |_| {
@@ -205,6 +230,63 @@ pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl Into
                                     <span style="font-weight:500;color:var(--primary);">
                                         {if validation.valid { "Approved Official" } else { "Registered" }}
                                     </span>
+                                </div>
+                                <div style="display:flex;flex-direction:column;gap:6px;padding:9px 10px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line);">
+                                    <span style="font-weight:600;color:var(--primary);display:flex;align-items:center;gap:6px;">
+                                        <Icon kind=IconKind::Cloud size=13 />
+                                        "Cloud Backup Storage"
+                                    </span>
+                                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                        <button
+                                            type="button"
+                                            class="btn secondary"
+                                            style="flex:1;justify-content:center;font-size:11.5px;padding:5px 8px;"
+                                            on:click=move |_| {
+                                                if gdrive_connected.get_untracked() {
+                                                    disconnect_provider(CloudProvider::GoogleDrive);
+                                                    gdrive_connected.set(false);
+                                                    cloud_msg.set(Some("Disconnected Google Drive.".to_string()));
+                                                } else if !is_provider_configured(CloudProvider::GoogleDrive) {
+                                                    cloud_msg.set(Some("Set VITE_GOOGLE_CLIENT_ID to enable Google Drive linking.".to_string()));
+                                                } else {
+                                                    cloud_msg.set(Some("Opening Google Drive sign-in…".to_string()));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match start_pkce_connect(CloudProvider::GoogleDrive).await {
+                                                            Ok(msg) | Err(msg) => cloud_msg.set(Some(msg)),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            {move || if gdrive_connected.get() { "Disconnect Drive" } else { "Connect Google Drive" }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="btn secondary"
+                                            style="flex:1;justify-content:center;font-size:11.5px;padding:5px 8px;"
+                                            on:click=move |_| {
+                                                if onedrive_connected.get_untracked() {
+                                                    disconnect_provider(CloudProvider::OneDrive);
+                                                    onedrive_connected.set(false);
+                                                    cloud_msg.set(Some("Disconnected OneDrive.".to_string()));
+                                                } else if !is_provider_configured(CloudProvider::OneDrive) {
+                                                    cloud_msg.set(Some("Set VITE_ONEDRIVE_CLIENT_ID to enable OneDrive linking.".to_string()));
+                                                } else {
+                                                    cloud_msg.set(Some("Opening OneDrive sign-in…".to_string()));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match start_pkce_connect(CloudProvider::OneDrive).await {
+                                                            Ok(msg) | Err(msg) => cloud_msg.set(Some(msg)),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            {move || if onedrive_connected.get() { "Disconnect OneDrive" } else { "Connect OneDrive" }}
+                                        </button>
+                                    </div>
+                                    {move || cloud_msg.get().map(|msg| view! {
+                                        <div style="font-size:11px;color:var(--secondary);">{msg}</div>
+                                    })}
                                 </div>
                             </div>
 

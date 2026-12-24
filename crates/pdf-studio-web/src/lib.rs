@@ -1,4 +1,5 @@
 pub mod app;
+pub mod cloud_storage;
 pub mod components;
 pub mod icons;
 pub mod pdf_interop;

@@ -219,6 +219,22 @@ fn build_env_map(root: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default();
     map.insert("VITE_R2_WORKER_URL".to_string(), r2_worker_url);
 
+    let google_client_id = map
+        .get("VITE_GOOGLE_CLIENT_ID")
+        .or_else(|| map.get("NEXT_PUBLIC_GOOGLE_CLIENT_ID"))
+        .or_else(|| map.get("GOOGLE_CLIENT_ID"))
+        .cloned()
+        .unwrap_or_default();
+    map.insert("VITE_GOOGLE_CLIENT_ID".to_string(), google_client_id);
+
+    let onedrive_client_id = map
+        .get("VITE_ONEDRIVE_CLIENT_ID")
+        .or_else(|| map.get("NEXT_PUBLIC_ONEDRIVE_CLIENT_ID"))
+        .or_else(|| map.get("ONEDRIVE_CLIENT_ID"))
+        .cloned()
+        .unwrap_or_default();
+    map.insert("VITE_ONEDRIVE_CLIENT_ID".to_string(), onedrive_client_id);
+
     map.entry("PORT".to_string())
         .or_insert_with(|| "3000".to_string());
     map.insert(
