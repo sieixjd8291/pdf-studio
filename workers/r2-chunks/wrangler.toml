@@ -1,0 +1,16 @@
+name = "pdf-studio-r2-chunks"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[[r2_buckets]]
+binding = "CHUNKS_BUCKET"
+bucket_name = "pdf-studio-chunks"
+
+[vars]
+# Replace with your Supabase project URL (used for JWKS verification: <SUPABASE_URL>/auth/v1/.well-known/jwks.json)
+SUPABASE_URL = "https://your-project.supabase.co"
+# Comma-separated list of allowed browser origins for CORS (or "*" for open access)
+ALLOWED_ORIGINS = "https://your-app.vercel.app,http://localhost:3000,http://localhost:8080"
+
+# Optional secret (only required if your Supabase project signs JWTs with HS256 instead of ES256/RS256 JWKS):
+#   wrangler secret put SUPABASE_JWT_SECRET
