@@ -776,19 +776,20 @@ pub fn NotebookLibrary(
                                                     show_status(format!("Restoring from {pname}…"));
                                                     wasm_bindgen_futures::spawn_local(async move {
                                                         match download_backup(prov).await {
-                                                            Ok(bytes) => match import_workspace_from_zip_bytes(&bytes) {
-                                                                Ok(restored) => {
-                                                                    let ts = now_ms();
-                                                                    notebook.update(|nb| {
-                                                                        page_tombstones.with_value(|t| {
-                                                                            merge_restored_backup(nb, restored, ts, t);
+                                                            Ok(bytes) => {
+                                                                let ts = now_ms();
+                                                                let tombstones = page_tombstones.get_value();
+                                                                match import_workspace_from_zip_bytes(&bytes, ts, &tombstones).await {
+                                                                    Ok(restored) => {
+                                                                        notebook.update(|nb| {
+                                                                            merge_restored_backup(nb, restored, ts, &tombstones);
                                                                         });
-                                                                    });
-                                                                    notebook.with_untracked(|nb| persist_cb(nb));
-                                                                    show_status(format!("Restored backup from {pname}."));
+                                                                        notebook.with_untracked(|nb| persist_cb(nb));
+                                                                        show_status(format!("Restored backup from {pname}."));
+                                                                    }
+                                                                    Err(e) => show_status(format!("Restore error: {e}")),
                                                                 }
-                                                                Err(e) => show_status(format!("Restore error: {e}")),
-                                                            },
+                                                            }
                                                             Err(e) => show_status(e),
                                                         }
                                                     });

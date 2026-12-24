@@ -221,25 +221,30 @@ fn url_encode_component(s: &str) -> String {
 
 #[cfg(target_arch = "wasm32")]
 async fn sha256_challenge(verifier: &str) -> Result<String, String> {
-    use wasm_bindgen::JsCast;
+    use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
     let win = web_sys::window().ok_or("No browser window")?;
-    let subtle = win
-        .crypto()
-        .map_err(|_| "Web Crypto unavailable")?
-        .subtle();
+    let crypto = js_sys::Reflect::get(&win, &JsValue::from_str("crypto"))
+        .map_err(|_| "Web Crypto unavailable")?;
+    let subtle = js_sys::Reflect::get(&crypto, &JsValue::from_str("subtle"))
+        .map_err(|_| "Web Crypto subtle unavailable")?;
+    let digest_fn = js_sys::Reflect::get(&subtle, &JsValue::from_str("digest"))
+        .map_err(|_| "Web Crypto digest unavailable")?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| "Web Crypto digest is not a function")?;
     let data = js_sys::Uint8Array::from(verifier.as_bytes());
-    let promise = subtle
-        .digest_with_str_and_buffer_source("SHA-256", &data)
-        .map_err(|_| "Failed to compute SHA-256 PKCE challenge")?;
+    let promise = digest_fn
+        .call2(&subtle, &JsValue::from_str("SHA-256"), &data)
+        .map_err(|_| "Failed to compute SHA-256 PKCE challenge")?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "SHA-256 digest did not return a Promise")?;
     let buf = JsFuture::from(promise)
         .await
         .map_err(|_| "SHA-256 digest failed")?;
     let arr = js_sys::Uint8Array::new(&buf);
     let mut bytes = vec![0u8; arr.length() as usize];
     arr.copy_to(&mut bytes);
-    let _ = buf.dyn_ref::<js_sys::ArrayBuffer>();
     Ok(base64_url_encode(&bytes))
 }
 
