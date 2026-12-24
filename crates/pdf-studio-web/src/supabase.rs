@@ -134,6 +134,52 @@ fn resolve_supabase_config() -> (String, String) {
     )
 }
 
+fn resolve_r2_worker_url() -> Option<String> {
+    let mut url = option_env!("VITE_R2_WORKER_URL")
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if let Some(win) = web_sys::window() {
+        if let Ok(env_obj) = js_sys::Reflect::get(
+            &win,
+            &wasm_bindgen::JsValue::from_str("__PDF_STUDIO_ENV__"),
+        ) {
+            if env_obj.is_object() {
+                if let Ok(u) = js_sys::Reflect::get(
+                    &env_obj,
+                    &wasm_bindgen::JsValue::from_str("VITE_R2_WORKER_URL"),
+                ) {
+                    if let Some(s) = u.as_string() {
+                        if !s.trim().is_empty() {
+                            url = s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let clean = url.trim().trim_end_matches('/').to_string();
+    if clean.starts_with("https://") || clean.starts_with("http://") {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn resolve_wb_storage_target(base_url: &str, uid: &str, path: &str) -> (String, bool) {
+    if path.starts_with("wb_v2/") {
+        if let Some(worker_url) = resolve_r2_worker_url() {
+            return (format!("{worker_url}/workspaces/{uid}/{path}"), true);
+        }
+    }
+    (
+        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}"),
+        false,
+    )
+}
+
 fn current_origin() -> String {
     web_sys::window()
         .and_then(|w| w.location().origin().ok())
@@ -1369,14 +1415,16 @@ async fn wb_asset_exists_in_cloud(
     asset_id: &str,
 ) -> bool {
     let Ok(path) = chunks::asset_path(asset_id) else {return false};
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
+    let (url, is_r2) = resolve_wb_storage_target(base_url, uid, &path);
     let opts = web_sys::RequestInit::new();
     opts.set_method("HEAD");
     opts.set_mode(web_sys::RequestMode::Cors);
     let Ok(headers) = web_sys::Headers::new() else {
         return false;
     };
-    let _ = headers.set("apikey", anon_key);
+    if !is_r2 {
+        let _ = headers.set("apikey", anon_key);
+    }
     let bearer = get_access_token().unwrap_or_else(|| anon_key.to_string());
     let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
     opts.set_headers(&headers);
@@ -1431,21 +1479,24 @@ pub async fn upload_wb_asset_bytes(
     } else {
         clean_mime
     };
-    let url = format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{}", chunks::asset_path(asset_id)?);
+    let path = chunks::asset_path(asset_id)?;
+    let (url, is_r2) = resolve_wb_storage_target(&base_url, uid, &path);
     let mut content_type = initial_ct;
 
     for attempt in 0..3 {
         let u8_arr = js_sys::Uint8Array::from(bytes);
         let opts = web_sys::RequestInit::new();
-        opts.set_method("POST");
+        opts.set_method(if is_r2 { "PUT" } else { "POST" });
         opts.set_mode(web_sys::RequestMode::Cors);
         let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
-        let _ = headers.set("apikey", &anon_key);
+        if !is_r2 {
+            let _ = headers.set("apikey", &anon_key);
+            let _ = headers.set("x-upsert", "true");
+            let _ = headers.set("cache-control", "31536000");
+        }
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
         let _ = headers.set("Content-Type", content_type);
-        let _ = headers.set("x-upsert", "true");
-        let _ = headers.set("cache-control", "31536000");
         opts.set_headers(&headers);
         opts.set_body(&u8_arr.into());
 
@@ -1505,8 +1556,8 @@ pub async fn download_wb_asset_bytes(
     let Some(win) = web_sys::window() else {
         return Err("Window unavailable".into());
     };
-    let base_asset_url =
-        format!("{base_url}/storage/v1/object/{BUCKET}/workspaces/{uid}/{}", chunks::asset_path(asset_id)?);
+    let path = chunks::asset_path(asset_id)?;
+    let (base_asset_url, is_r2) = resolve_wb_storage_target(&base_url, uid, &path);
 
     for attempt in 0..4 {
         let url = if attempt == 0 {
@@ -1524,7 +1575,9 @@ pub async fn download_wb_asset_bytes(
             &wasm_bindgen::JsValue::from_str(cache_mode),
         );
         let headers = web_sys::Headers::new().map_err(|_| "Headers error")?;
-        let _ = headers.set("apikey", &anon_key);
+        if !is_r2 {
+            let _ = headers.set("apikey", &anon_key);
+        }
         let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
         let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
         opts.set_headers(&headers);

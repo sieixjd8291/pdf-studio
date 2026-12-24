@@ -211,6 +211,14 @@ fn build_env_map(root: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default();
     map.insert("VITE_SUPABASE_ANON_KEY".to_string(), supa_anon);
 
+    let r2_worker_url = map
+        .get("VITE_R2_WORKER_URL")
+        .or_else(|| map.get("NEXT_PUBLIC_R2_WORKER_URL"))
+        .or_else(|| map.get("R2_WORKER_URL"))
+        .cloned()
+        .unwrap_or_default();
+    map.insert("VITE_R2_WORKER_URL".to_string(), r2_worker_url);
+
     map.entry("PORT".to_string())
         .or_insert_with(|| "3000".to_string());
     map.insert(

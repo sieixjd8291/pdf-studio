@@ -66,7 +66,7 @@ async fn object_get(
     }
     let win = web_sys::window().ok_or("No window")?;
     let immutable = is_immutable_path(path);
-    let url = format!("{base}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
+    let (url, is_r2) = resolve_wb_storage_target(&base, uid, path);
     for attempt in 0..2 {
         if get_access_token().is_none() && get_refresh_token().is_some() {
             let _ = refresh_supabase_session().await;
@@ -81,12 +81,14 @@ async fn object_get(
             &JsValue::from_str(cache_mode),
         );
         let headers = web_sys::Headers::new().map_err(|_| "Headers unavailable")?;
-        for (k, v) in [
-            ("apikey", key.as_str()),
-            ("Authorization", &format!("Bearer {token}")),
-        ] {
-            headers.set(k, v).map_err(|_| "Invalid headers")?;
+        if !is_r2 {
+            headers
+                .set("apikey", key.as_str())
+                .map_err(|_| "Invalid headers")?;
         }
+        headers
+            .set("Authorization", &format!("Bearer {token}"))
+            .map_err(|_| "Invalid headers")?;
         if let Some(etag) = if_none_match.filter(|s| !s.is_empty()) {
             headers
                 .set("If-None-Match", etag)
@@ -131,22 +133,29 @@ async fn object_put(uid: &str, path: &str, data: &[u8]) -> Result<(), String> {
     }
     let win = web_sys::window().ok_or("No window")?;
     let immutable = is_immutable_path(path);
-    let url = format!("{base}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
+    let (url, is_r2) = resolve_wb_storage_target(&base, uid, path);
     for attempt in 0..2 {
         if get_access_token().is_none() && get_refresh_token().is_some() {
             let _ = refresh_supabase_session().await;
         }
         let token = get_access_token().ok_or("Sign in to sync")?;
         let opts = web_sys::RequestInit::new();
-        opts.set_method("POST");
+        opts.set_method(if is_r2 { "PUT" } else { "POST" });
         opts.set_body(&js_sys::Uint8Array::from(data).into());
         let headers = web_sys::Headers::new().map_err(|_| "Headers unavailable")?;
+        if !is_r2 {
+            for (k, v) in [
+                ("apikey", key.as_str()),
+                ("cache-control", if immutable { "31536000" } else { "0" }),
+                ("x-upsert", "true"),
+            ] {
+                headers.set(k, v).map_err(|_| "Invalid headers")?;
+            }
+        }
+        let auth = format!("Bearer {token}");
         for (k, v) in [
-            ("apikey", key.as_str()),
-            ("Authorization", &format!("Bearer {token}")),
+            ("Authorization", auth.as_str()),
             ("Content-Type", "application/gzip"),
-            ("cache-control", if immutable { "31536000" } else { "0" }),
-            ("x-upsert", "true"),
         ] {
             headers.set(k, v).map_err(|_| "Invalid headers")?;
         }
