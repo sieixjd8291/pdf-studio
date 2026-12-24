@@ -236,6 +236,60 @@ pub async fn restore(uid:&str)->Result<Option<(NotebookWorkspace,HashMap<String,
     CACHE.with(|c|c.borrow_mut().insert(uid.to_owned(),snapshot));
     Ok(Some((ws,m.tombstones.into_iter().collect(),pending)))
 }
+pub async fn hydrate_workspace_pages_from_idb(ws: &mut NotebookWorkspace) {
+    let mut uids: Vec<String> = CACHE.with(|c| c.borrow().keys().cloned().collect());
+    if !uids.iter().any(|u| u.is_empty()) {
+        uids.push(String::new());
+    }
+    let allowed_books: BTreeSet<String> = ws.notebooks.iter().map(|b| b.id.clone()).collect();
+    let deleted_ids: BTreeSet<String> = ws.deleted_pages.iter().map(|r| r.page.id.clone()).collect();
+    let mut existing_idx: HashMap<String, usize> = ws
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.clone(), i))
+        .collect();
+
+    for uid in uids {
+        let Ok(Some(m)) = idb_load_manifest(&uid).await else {
+            continue;
+        };
+        for (pid, meta) in &m.page_hashes {
+            if deleted_ids.contains(pid) {
+                continue;
+            }
+            if let Some(&idx) = existing_idx.get(pid) {
+                let current = &ws.pages[idx];
+                if !current.elements.is_empty() && current.updated_at >= meta.updated_at {
+                    continue;
+                }
+                if let Some(data) = idb_load_page_chunk(&uid, pid, meta).await {
+                    if let Ok(page) = unpack(pid, meta, &data) {
+                        if current.elements.is_empty() || page.updated_at > current.updated_at {
+                            ws.pages[idx] = page;
+                        }
+                    }
+                }
+            } else if m.page_ids.iter().any(|id| id == pid) {
+                if let Some(data) = idb_load_page_chunk(&uid, pid, meta).await {
+                    if let Ok(page) = unpack(pid, meta, &data) {
+                        let belongs = allowed_books.is_empty()
+                            || page
+                                .notebook_id
+                                .as_deref()
+                                .is_some_and(|bid| allowed_books.contains(bid));
+                        if belongs {
+                            let new_idx = ws.pages.len();
+                            existing_idx.insert(page.id.clone(), new_idx);
+                            ws.pages.push(page);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn cached_meta(uid:&str,page:&WhiteboardPage)->Option<PageChunkMeta>{
     CACHE.with(|c|c.borrow().get(uid)?.pages.get(&page.id).filter(|(p,_)|p==page).map(|(_,m)|m.clone()))
 }

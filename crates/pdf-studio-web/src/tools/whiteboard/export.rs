@@ -12,7 +12,8 @@ use pdf_studio_core::whiteboard::{
     WhiteboardNotebook, WhiteboardPage,
 };
 use pdf_studio_core::whiteboard_codec::{
-    compute_content_hash, decode_page_chunk, encode_page_chunk_v3, extract_inline_assets,
+    compute_content_hash, decode_page_chunk, encode_page_chunk_v3, extract_inline_assets, inflate,
+    is_hash,
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
 use pdf_studio_export::zip_writer::StoredZipWriter;
@@ -779,6 +780,7 @@ pub async fn export_workspace_to_zip_bytes(
     _is_dark: bool,
 ) -> Result<Vec<u8>, String> {
     let mut export_ws = workspace.clone();
+    crate::storage::chunks::hydrate_workspace_pages_from_idb(&mut export_ws).await;
     let mut zip = StoredZipWriter::with_capacity(64 * 1024, export_ws.pages.len() + 16);
     let mut written_assets: HashMap<String, String> = HashMap::new();
     let mut id_remap: HashMap<String, String> = HashMap::new();
@@ -1025,30 +1027,91 @@ pub fn import_whiteboard_json(
 
 async fn rehydrate_zip_assets(
     entries: &[pdf_studio_core::archive_import::RawZipEntry<'_>],
-) {
+) -> Result<usize, String> {
     let mut count = 0usize;
     for entry in entries {
         if let Some(rest) = entry.name.strip_prefix("assets/") {
             if let Some((aid, ext)) = rest.rsplit_once('.') {
                 if !aid.is_empty() {
-                    if let Some(data) = entry.read() {
-                        if !data.is_empty() {
-                            let mime = zip_ext_to_mime(ext);
-                            let _ = crate::storage::chunks::idb_save_asset(aid, mime, &data).await;
-                            crate::storage::cache_wb_asset_bytes(aid, mime, data);
-                            count += 1;
-                            if count % 8 == 0 {
-                                yield_to_ui().await;
-                            }
+                    let data = entry
+                        .read()
+                        .ok_or_else(|| format!("Corrupt asset entry 'assets/{rest}' in backup"))?;
+                    if !data.is_empty() {
+                        if is_hash(aid) && compute_content_hash(&data) != aid {
+                            return Err(format!(
+                                "Backup integrity check failed: asset '{aid}' checksum mismatch"
+                            ));
+                        }
+                        let mime = zip_ext_to_mime(ext);
+                        let _ = crate::storage::chunks::idb_save_asset(aid, mime, &data).await;
+                        crate::storage::cache_wb_asset_bytes(aid, mime, data);
+                        count += 1;
+                        if count % 8 == 0 {
+                            yield_to_ui().await;
                         }
                     }
                 }
             }
         }
     }
+    Ok(count)
 }
 
-/// Import a Whiteboard workspace from a `.zip` backup:
+/// Import a standalone `.wbpg` (raw or gzipped WBPG v2/v3) page backup into a workspace wrapper.
+pub fn import_wbpg_bytes(
+    bytes: &[u8],
+    now: u64,
+    filename: &str,
+    tombstones: &HashMap<String, u64>,
+) -> Result<NotebookWorkspace, String> {
+    if bytes.is_empty() {
+        return Err("Backup file is empty".to_string());
+    }
+    let decoded_raw = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        inflate(bytes)?
+    } else {
+        bytes.to_vec()
+    };
+    let mut page = decode_page_chunk(&decoded_raw)
+        .map_err(|e| format!("Invalid .wbpg backup: {e}"))?;
+    if page.id.trim().is_empty() {
+        page.id = format!("page_wbpg_{now}");
+    }
+    let stem = filename
+        .strip_suffix(".wbpg")
+        .or_else(|| filename.strip_suffix(".WBPG"))
+        .unwrap_or(filename)
+        .trim();
+    if page.name.trim().is_empty() && !stem.is_empty() {
+        page.name = stem.to_string();
+    }
+    let book_id = page
+        .notebook_id
+        .clone()
+        .unwrap_or_else(|| format!("book_wbpg_{now}"));
+    let book_name = if stem.is_empty() {
+        "Restored Notebook".to_string()
+    } else {
+        stem.to_string()
+    };
+    page.notebook_id = Some(book_id.clone());
+    page.is_draft = false;
+    let mut ws = NotebookWorkspace::fresh(now);
+    ws.notebooks.push(WhiteboardNotebook {
+        id: book_id,
+        name: book_name,
+        folder_id: None,
+        order: 0,
+        collapsed: false,
+        updated_at: now,
+    });
+    ws.active_page_id = Some(page.id.clone());
+    ws.pages.push(page);
+    ws.normalize_hierarchy(tombstones);
+    Ok(ws)
+}
+
+/// Import a Whiteboard workspace from a `.zip` / `.pdfstudio.zip` backup:
 /// - Fast path (v2): reads `manifest.json` + `pages/<id>.wbpg` + `assets/<sha256>.<ext>` lazily
 /// - Legacy v1 fallback: reads only `workspace.json` + `assets/*` (skips duplicate page JSONs)
 /// - Generic fallback: scans `.json` / `.excalidraw` entries lazily
@@ -1057,8 +1120,11 @@ pub async fn import_workspace_from_zip_bytes(
     now: u64,
     tombstones: &HashMap<String, u64>,
 ) -> Result<NotebookWorkspace, String> {
+    if bytes.len() < 4 || (&bytes[0..4] != b"PK\x03\x04" && &bytes[0..4] != b"PK\x05\x06") {
+        return Err("Invalid backup archive: expected a .pdfstudio.zip or .zip file".to_string());
+    }
     let entries = list_zip_raw_entries(bytes)?;
-    rehydrate_zip_assets(&entries).await;
+    rehydrate_zip_assets(&entries).await?;
 
     // Fast path: WBBackup v2 (`manifest.json` + `pages/<id>.wbpg`)
     if let Some(manifest_entry) = entries
@@ -1068,44 +1134,50 @@ pub async fn import_workspace_from_zip_bytes(
         let manifest_bytes = manifest_entry
             .read()
             .ok_or_else(|| "Failed to decompress manifest.json".to_string())?;
-        if let Ok(manifest) = serde_json::from_slice::<BackupManifestV2>(&manifest_bytes) {
-            if manifest.schema_version == 2 {
-                let mut page_entries: HashMap<&str, &pdf_studio_core::archive_import::RawZipEntry<'_>> =
-                    HashMap::new();
-                for entry in &entries {
-                    if let Some(rest) = entry.name.strip_prefix("pages/") {
-                        if let Some(pid) = rest.strip_suffix(".wbpg") {
-                            page_entries.insert(pid, entry);
-                        }
-                    }
+        let manifest: BackupManifestV2 = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| format!("Invalid backup manifest.json: {e}"))?;
+        if manifest.schema_version != 2 {
+            return Err(format!(
+                "Unsupported backup schema version {}",
+                manifest.schema_version
+            ));
+        }
+        let mut page_entries: HashMap<&str, &pdf_studio_core::archive_import::RawZipEntry<'_>> =
+            HashMap::new();
+        for entry in &entries {
+            if let Some(rest) = entry.name.strip_prefix("pages/") {
+                if let Some(pid) = rest.strip_suffix(".wbpg") {
+                    page_entries.insert(pid, entry);
                 }
-                let mut pages = Vec::with_capacity(manifest.page_ids.len());
-                for (idx, pid) in manifest.page_ids.iter().enumerate() {
-                    if let Some(pe) = page_entries.get(pid.as_str()) {
-                        let raw_chunk = pe
-                            .read()
-                            .ok_or_else(|| format!("Failed to decompress page '{pid}'"))?;
-                        let page = decode_page_chunk(&raw_chunk)?;
-                        pages.push(page);
-                        if idx % 4 == 3 {
-                            yield_to_ui().await;
-                        }
-                    }
-                }
-                let mut ws = NotebookWorkspace::fresh(manifest.updated_at.max(now));
-                ws.active_page_id = manifest.active_page_id;
-                ws.folders = manifest.folders;
-                ws.notebooks = manifest.notebooks;
-                ws.quick_notes = manifest.quick_notes;
-                ws.deleted_pages = manifest.deleted_pages;
-                ws.pages = pages;
-                if ws.pages.is_empty() {
-                    return Err("No whiteboard pages found inside v2 ZIP backup".to_string());
-                }
-                ws.normalize_hierarchy(tombstones);
-                return Ok(ws);
             }
         }
+        let mut pages = Vec::with_capacity(manifest.page_ids.len());
+        for (idx, pid) in manifest.page_ids.iter().enumerate() {
+            let pe = page_entries
+                .get(pid.as_str())
+                .ok_or_else(|| format!("Backup is incomplete: missing page chunk '{pid}'"))?;
+            let raw_chunk = pe
+                .read()
+                .ok_or_else(|| format!("Failed to decompress page '{pid}'"))?;
+            let page = decode_page_chunk(&raw_chunk)
+                .map_err(|e| format!("Corrupt page chunk '{pid}': {e}"))?;
+            pages.push(page);
+            if idx % 4 == 3 {
+                yield_to_ui().await;
+            }
+        }
+        let mut ws = NotebookWorkspace::fresh(manifest.updated_at.max(now));
+        ws.active_page_id = manifest.active_page_id;
+        ws.folders = manifest.folders;
+        ws.notebooks = manifest.notebooks;
+        ws.quick_notes = manifest.quick_notes;
+        ws.deleted_pages = manifest.deleted_pages;
+        ws.pages = pages;
+        if ws.pages.is_empty() {
+            return Err("No whiteboard pages found inside v2 ZIP backup".to_string());
+        }
+        ws.normalize_hierarchy(tombstones);
+        return Ok(ws);
     }
 
     // Legacy v1 fallback: inflate ONLY `workspace.json` (skipping redundant `<Folder>/<Notebook>/<Page>.json`)
@@ -1313,6 +1385,331 @@ pub fn merge_imported_workspace(
     target.updated_at = now;
     target.normalize_hierarchy(tombstones);
     count
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreSummary {
+    pub notebooks_added: usize,
+    pub pages_added: usize,
+    pub pages_skipped: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveBackupOutcome {
+    SavedToPicker,
+    Shared,
+    Downloaded,
+    Cancelled,
+}
+
+/// Safely restore an imported backup workspace into `target` without overwriting
+/// existing notebooks/pages or duplicating identical pages already present.
+pub fn merge_restored_backup(
+    target: &mut NotebookWorkspace,
+    incoming: NotebookWorkspace,
+    now: u64,
+    tombstones: &HashMap<String, u64>,
+) -> RestoreSummary {
+    let mut summary = RestoreSummary::default();
+
+    let mut folder_remap: HashMap<String, String> = HashMap::new();
+    for mut folder in incoming.folders {
+        if let Some(existing) = target
+            .folders
+            .iter()
+            .find(|f| f.id == folder.id || f.name.eq_ignore_ascii_case(&folder.name))
+        {
+            folder_remap.insert(folder.id, existing.id.clone());
+        } else {
+            folder.order = target
+                .folders
+                .iter()
+                .map(|f| f.order)
+                .max()
+                .unwrap_or(-1)
+                .saturating_add(1);
+            folder.updated_at = now;
+            folder_remap.insert(folder.id.clone(), folder.id.clone());
+            target.folders.push(folder);
+        }
+    }
+
+    // Index existing page content hashes by page ID to skip exact duplicates without overwriting.
+    let existing_page_hashes: HashMap<String, String> = target
+        .pages
+        .iter()
+        .map(|p| (p.id.clone(), compute_content_hash(&encode_page_chunk_v3(p))))
+        .collect();
+
+    // Determine which incoming pages are new or modified vs exact duplicates.
+    let mut pages_to_import: Vec<(WhiteboardPage, bool)> = Vec::new();
+    for page in incoming.pages {
+        if let Some(existing_hash) = existing_page_hashes.get(&page.id) {
+            let incoming_hash = compute_content_hash(&encode_page_chunk_v3(&page));
+            if &incoming_hash == existing_hash {
+                summary.pages_skipped += 1;
+                continue;
+            }
+            pages_to_import.push((page, true));
+        } else {
+            pages_to_import.push((page, false));
+        }
+    }
+
+    if pages_to_import.is_empty() {
+        return summary;
+    }
+
+    let needed_book_ids: HashSet<String> = pages_to_import
+        .iter()
+        .filter_map(|(p, _)| p.notebook_id.clone())
+        .collect();
+
+    let mut book_remap: HashMap<String, String> = HashMap::new();
+    for (bidx, mut book) in incoming.notebooks.into_iter().enumerate() {
+        if !needed_book_ids.contains(&book.id) {
+            continue;
+        }
+        let mapped_folder = book
+            .folder_id
+            .as_ref()
+            .and_then(|fid| folder_remap.get(fid).cloned())
+            .or(book.folder_id);
+        if let Some(existing) = target.notebooks.iter().find(|b| b.id == book.id) {
+            book_remap.insert(book.id, existing.id.clone());
+        } else {
+            let name_conflict = target
+                .notebooks
+                .iter()
+                .any(|b| b.folder_id == mapped_folder && b.name.eq_ignore_ascii_case(&book.name));
+            if name_conflict {
+                book.name = format!("{} (Restored)", book.name);
+            }
+            if target.notebooks.iter().any(|b| b.id == book.id) {
+                book.id = format!("{}_restored_{now}_{bidx}", book.id);
+            }
+            book.folder_id = mapped_folder;
+            book.order = target
+                .notebooks
+                .iter()
+                .map(|b| b.order)
+                .max()
+                .unwrap_or(-1)
+                .saturating_add(1);
+            book.updated_at = now;
+            let orig_id = book.id.clone();
+            book_remap.insert(orig_id.clone(), orig_id);
+            target.notebooks.push(book);
+            summary.notebooks_added += 1;
+        }
+    }
+
+    let mut first_imported: Option<String> = None;
+    for (idx, (mut page, had_id_conflict)) in pages_to_import.into_iter().enumerate() {
+        let mapped_book = page
+            .notebook_id
+            .as_ref()
+            .and_then(|bid| book_remap.get(bid).cloned())
+            .or(page.notebook_id);
+        let mapped_folder = mapped_book
+            .as_ref()
+            .and_then(|bid| target.notebooks.iter().find(|b| &b.id == bid))
+            .and_then(|b| b.folder_id.clone());
+        if had_id_conflict || target.pages.iter().any(|p| p.id == page.id) {
+            page.id = format!("{}_restored_{now}_{idx}", page.id);
+            if !page.name.ends_with("(Restored)") {
+                page.name = format!("{} (Restored)", page.name);
+            }
+        }
+        page.notebook_id = mapped_book;
+        page.folder_id = mapped_folder;
+        page.is_draft = false;
+        page.order = target
+            .pages
+            .iter()
+            .filter(|p| p.notebook_id == page.notebook_id)
+            .map(|p| p.order)
+            .max()
+            .unwrap_or(-1)
+            .saturating_add(1);
+        page.updated_at = now;
+        if first_imported.is_none() {
+            first_imported = Some(page.id.clone());
+        }
+        target.pages.push(page);
+        summary.pages_added += 1;
+    }
+
+    for mut note in incoming.quick_notes {
+        if !target.quick_notes.iter().any(|n| n.id == note.id) {
+            note.updated_at = now;
+            target.quick_notes.push(note);
+        }
+    }
+
+    if let Some(pid) = first_imported {
+        target.active_page_id = Some(pid);
+    }
+    target.updated_at = now;
+    target.normalize_hierarchy(tombstones);
+    summary
+}
+
+fn is_abort_error(err: &wasm_bindgen::JsValue) -> bool {
+    js_sys::Reflect::get(err, &"name".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .as_deref()
+        == Some("AbortError")
+}
+
+/// Universal Cloud Backup save transport (zero OAuth):
+/// 1. Desktop `window.showSaveFilePicker` when available (save directly to Drive/OneDrive/local folders).
+/// 2. Mobile `navigator.share({ files })` when `showSaveFilePicker` is unavailable (Drive/OneDrive/Files share sheet).
+/// 3. Silent cancel on `AbortError`; automatic fallback to `trigger_download_bytes` on `NotAllowedError` or any other error.
+pub async fn save_backup_bytes(
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+) -> SaveBackupOutcome {
+    let Some(win) = web_sys::window() else {
+        trigger_download_bytes(bytes, mime, filename);
+        return SaveBackupOutcome::Downloaded;
+    };
+
+    // 1. Desktop File System Access API (`showSaveFilePicker`) first when available.
+    if let Ok(picker_val) = js_sys::Reflect::get(&win, &"showSaveFilePicker".into()) {
+        if let Ok(picker_fn) = picker_val.dyn_into::<js_sys::Function>() {
+            let opts = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&opts, &"suggestedName".into(), &filename.into());
+            let ext = if filename.to_lowercase().ends_with(".wbpg") {
+                ".wbpg"
+            } else if filename.to_lowercase().ends_with(".json") {
+                ".json"
+            } else {
+                ".zip"
+            };
+            let exts = js_sys::Array::new();
+            exts.push(&ext.into());
+            let accept = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&accept, &mime.into(), &exts);
+            let file_type = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(
+                &file_type,
+                &"description".into(),
+                &"PDF Studio Backup".into(),
+            );
+            let _ = js_sys::Reflect::set(&file_type, &"accept".into(), &accept);
+            let types = js_sys::Array::new();
+            types.push(&file_type);
+            let _ = js_sys::Reflect::set(&opts, &"types".into(), &types);
+
+            if let Ok(promise_val) = picker_fn.call1(&win, &opts) {
+                if let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() {
+                    match wasm_bindgen_futures::JsFuture::from(promise).await {
+                        Ok(handle) => {
+                            let write_res: Result<(), wasm_bindgen::JsValue> = async {
+                                let create_fn: js_sys::Function =
+                                    js_sys::Reflect::get(&handle, &"createWritable".into())?
+                                        .dyn_into()?;
+                                let w_prom: js_sys::Promise =
+                                    create_fn.call0(&handle)?.dyn_into()?;
+                                let writable =
+                                    wasm_bindgen_futures::JsFuture::from(w_prom).await?;
+                                let write_fn: js_sys::Function =
+                                    js_sys::Reflect::get(&writable, &"write".into())?
+                                        .dyn_into()?;
+                                let u8_arr = js_sys::Uint8Array::from(bytes);
+                                let wr_prom: js_sys::Promise =
+                                    write_fn.call1(&writable, &u8_arr)?.dyn_into()?;
+                                wasm_bindgen_futures::JsFuture::from(wr_prom).await?;
+                                let close_fn: js_sys::Function =
+                                    js_sys::Reflect::get(&writable, &"close".into())?
+                                        .dyn_into()?;
+                                let cl_prom: js_sys::Promise =
+                                    close_fn.call0(&writable)?.dyn_into()?;
+                                wasm_bindgen_futures::JsFuture::from(cl_prom).await?;
+                                Ok(())
+                            }
+                            .await;
+                            match write_res {
+                                Ok(()) => return SaveBackupOutcome::SavedToPicker,
+                                Err(e) if is_abort_error(&e) => {
+                                    return SaveBackupOutcome::Cancelled;
+                                }
+                                Err(_) => {
+                                    trigger_download_bytes(bytes, mime, filename);
+                                    return SaveBackupOutcome::Downloaded;
+                                }
+                            }
+                        }
+                        Err(e) if is_abort_error(&e) => {
+                            return SaveBackupOutcome::Cancelled;
+                        }
+                        Err(_) => {
+                            trigger_download_bytes(bytes, mime, filename);
+                            return SaveBackupOutcome::Downloaded;
+                        }
+                    }
+                }
+            }
+            trigger_download_bytes(bytes, mime, filename);
+            return SaveBackupOutcome::Downloaded;
+        }
+    }
+
+    // 2. Mobile / Web Share API (`navigator.share` with files) when `showSaveFilePicker` is unavailable.
+    let nav = win.navigator();
+    if let (Ok(can_share_val), Ok(share_val), Ok(file_ctor_val)) = (
+        js_sys::Reflect::get(&nav, &"canShare".into()),
+        js_sys::Reflect::get(&nav, &"share".into()),
+        js_sys::Reflect::get(&js_sys::global(), &"File".into()),
+    ) {
+        if let (Ok(can_share_fn), Ok(share_fn), Ok(file_ctor)) = (
+            can_share_val.dyn_into::<js_sys::Function>(),
+            share_val.dyn_into::<js_sys::Function>(),
+            file_ctor_val.dyn_into::<js_sys::Function>(),
+        ) {
+            let u8_arr = js_sys::Uint8Array::from(bytes);
+            let parts = js_sys::Array::new();
+            parts.push(&u8_arr.buffer());
+            let file_opts = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&file_opts, &"type".into(), &mime.into());
+            let ctor_args = js_sys::Array::new();
+            ctor_args.push(&parts);
+            ctor_args.push(&filename.into());
+            ctor_args.push(&file_opts);
+            if let Ok(file_obj) = js_sys::Reflect::construct(&file_ctor, &ctor_args) {
+                let files_arr = js_sys::Array::new();
+                files_arr.push(&file_obj);
+                let share_data = js_sys::Object::new();
+                let _ = js_sys::Reflect::set(&share_data, &"files".into(), &files_arr);
+                let _ = js_sys::Reflect::set(&share_data, &"title".into(), &filename.into());
+                let can_share = can_share_fn
+                    .call1(&nav, &share_data)
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if can_share {
+                    if let Ok(prom_val) = share_fn.call1(&nav, &share_data) {
+                        if let Ok(prom) = prom_val.dyn_into::<js_sys::Promise>() {
+                            match wasm_bindgen_futures::JsFuture::from(prom).await {
+                                Ok(_) => return SaveBackupOutcome::Shared,
+                                Err(e) if is_abort_error(&e) => {
+                                    return SaveBackupOutcome::Cancelled;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to standard browser download.
+    trigger_download_bytes(bytes, mime, filename);
+    SaveBackupOutcome::Downloaded
 }
 
 pub fn trigger_download_bytes(bytes: &[u8], mime: &str, filename: &str) {
