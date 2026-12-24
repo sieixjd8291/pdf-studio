@@ -2798,6 +2798,7 @@ pub fn WhiteboardView() -> impl IntoView {
             let pull_flag_watchdog = pull_in_flight.clone();
             let pull_started_watchdog = pull_started_ms.clone();
             let drag_interval = drag_state.clone();
+            let last_fallback_poll_ms: StoredValue<u64> = StoredValue::new(now_ms());
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
                     .and_then(|w| w.document())
@@ -2837,6 +2838,7 @@ pub fn WhiteboardView() -> impl IntoView {
                         && pending_remote_pull.get_value()
                     {
                         pending_remote_pull.set_value(false);
+                        last_fallback_poll_ms.set_value(now_ms());
                         pull_interval(false);
                     } else if cloud_status.try_get_untracked() == Some("syncing")
                         && no_timer
@@ -2851,7 +2853,15 @@ pub fn WhiteboardView() -> impl IntoView {
                         } else {
                             let _ = cloud_status.try_set("synced");
                         }
-                    } else {
+                    } else if !dirty
+                        && no_timer
+                        && not_uploading
+                        && !pull_flag_watchdog.get()
+                        && auth.user.try_get_untracked().flatten().is_some()
+                        && now_ms().saturating_sub(last_fallback_poll_ms.get_value()) >= 90_000
+                    {
+                        // Conservative 90s fallback poll (Realtime/focus/visibility/online handle instant sync).
+                        last_fallback_poll_ms.set_value(now_ms());
                         pull_interval(false);
                     }
                 }

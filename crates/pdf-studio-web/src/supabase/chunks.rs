@@ -10,6 +10,27 @@ use wasm_bindgen::JsValue;
 
 const INDEX: &str = "wb_v2/manifest.json.gz";
 const CHUNK_CONCURRENCY: usize = 4;
+
+thread_local! {
+    static MANIFEST_HTTP_ETAG: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+enum ObjectFetch {
+    Found { data: Vec<u8>, etag: Option<String> },
+    NotModified,
+    NotFound,
+}
+
+enum IndexFetch {
+    Found(Manifest),
+    NotModified,
+    NotFound,
+}
+
+fn is_immutable_path(path: &str) -> bool {
+    path.starts_with("wb_v2/pages/") || path.starts_with("wb_v2/assets/")
+}
+
 fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
@@ -34,22 +55,31 @@ pub(super) fn asset_path(id: &str) -> Result<String, String> {
         format!("wb_assets/{id}")
     })
 }
-async fn object(uid: &str, path: &str, body: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+async fn object_get(
+    uid: &str,
+    path: &str,
+    if_none_match: Option<&str>,
+) -> Result<ObjectFetch, String> {
     let (base, key) = resolve_supabase_config();
     if !valid(uid) || !is_supabase_configured(&base, &key) || !is_online() {
         return Err("Cloud unavailable".into());
     }
     let win = web_sys::window().ok_or("No window")?;
-    let mut url = format!("{base}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
-    if body.is_none() {
-        url.push_str(&format!("?t={}", now_ms()))
-    }
+    let immutable = is_immutable_path(path);
+    let url = format!("{base}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
     for attempt in 0..2 {
         if get_access_token().is_none() && get_refresh_token().is_some() {
             let _ = refresh_supabase_session().await;
         }
         let token = get_access_token().ok_or("Sign in to sync")?;
         let opts = web_sys::RequestInit::new();
+        opts.set_method("GET");
+        let cache_mode = if immutable { "force-cache" } else { "no-cache" };
+        let _ = js_sys::Reflect::set(
+            opts.as_ref(),
+            &JsValue::from_str("cache"),
+            &JsValue::from_str(cache_mode),
+        );
         let headers = web_sys::Headers::new().map_err(|_| "Headers unavailable")?;
         for (k, v) in [
             ("apikey", key.as_str()),
@@ -57,42 +87,33 @@ async fn object(uid: &str, path: &str, body: Option<&[u8]>) -> Result<Option<Vec
         ] {
             headers.set(k, v).map_err(|_| "Invalid headers")?;
         }
-        if let Some(data) = body {
-            opts.set_method("POST");
-            opts.set_body(&js_sys::Uint8Array::from(data).into());
+        if let Some(etag) = if_none_match.filter(|s| !s.is_empty()) {
             headers
-                .set("Content-Type", "application/gzip")
-                .map_err(|_| "Invalid content type")?;
-            headers
-                .set("cache-control", "0")
-                .map_err(|_| "Invalid cache control")?;
-            headers
-                .set("x-upsert", "true")
-                .map_err(|_| "Invalid upload")?;
+                .set("If-None-Match", etag)
+                .map_err(|_| "Invalid etag header")?;
         }
         opts.set_headers(&headers);
         let resp = fetch_with_timeout(&win, &url, &opts, 30000).await?;
         let status = resp.status();
-        if resp.ok() && body.is_some() {
-            return Ok(None);
+        if status == 304 {
+            return Ok(ObjectFetch::NotModified);
         }
-        if body.is_none() && status == 404 {
-            return Ok(None);
+        if status == 404 {
+            return Ok(ObjectFetch::NotFound);
         }
         if resp.ok() || status == 400 {
+            let etag = resp.headers().get("etag").ok().flatten();
             let buf = JsFuture::from(resp.array_buffer().map_err(|_| "Missing response")?)
                 .await
                 .map_err(|_| "Incomplete response")?;
             let data = js_sys::Uint8Array::new(&buf).to_vec();
             if resp.ok() {
-                return Ok(Some(data));
+                return Ok(ObjectFetch::Found { data, etag });
             }
-            if body.is_none()
-                && serde_json::from_slice::<serde_json::Value>(&data).is_ok_and(|e| {
-                    e["statusCode"] == "404" || e["statusCode"] == 404 || e["code"] == "NoSuchKey"
-                })
-            {
-                return Ok(None);
+            if serde_json::from_slice::<serde_json::Value>(&data).is_ok_and(|e| {
+                e["statusCode"] == "404" || e["statusCode"] == 404 || e["code"] == "NoSuchKey"
+            }) {
+                return Ok(ObjectFetch::NotFound);
             }
         }
         if attempt == 0 && matches!(status, 400 | 401 | 403) && get_refresh_token().is_some() {
@@ -103,9 +124,61 @@ async fn object(uid: &str, path: &str, body: Option<&[u8]>) -> Result<Option<Vec
     }
     Err("Session expired".into())
 }
-async fn index(uid: &str) -> Result<Option<Manifest>, String> {
-    let Some(data) = object(uid, INDEX, None).await? else {
-        return Ok(None);
+async fn object_put(uid: &str, path: &str, data: &[u8]) -> Result<(), String> {
+    let (base, key) = resolve_supabase_config();
+    if !valid(uid) || !is_supabase_configured(&base, &key) || !is_online() {
+        return Err("Cloud unavailable".into());
+    }
+    let win = web_sys::window().ok_or("No window")?;
+    let immutable = is_immutable_path(path);
+    let url = format!("{base}/storage/v1/object/{BUCKET}/workspaces/{uid}/{path}");
+    for attempt in 0..2 {
+        if get_access_token().is_none() && get_refresh_token().is_some() {
+            let _ = refresh_supabase_session().await;
+        }
+        let token = get_access_token().ok_or("Sign in to sync")?;
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("POST");
+        opts.set_body(&js_sys::Uint8Array::from(data).into());
+        let headers = web_sys::Headers::new().map_err(|_| "Headers unavailable")?;
+        for (k, v) in [
+            ("apikey", key.as_str()),
+            ("Authorization", &format!("Bearer {token}")),
+            ("Content-Type", "application/gzip"),
+            ("cache-control", if immutable { "31536000" } else { "0" }),
+            ("x-upsert", "true"),
+        ] {
+            headers.set(k, v).map_err(|_| "Invalid headers")?;
+        }
+        opts.set_headers(&headers);
+        let resp = fetch_with_timeout(&win, &url, &opts, 30000).await?;
+        let status = resp.status();
+        if resp.ok() {
+            return Ok(());
+        }
+        if attempt == 0 && matches!(status, 400 | 401 | 403) && get_refresh_token().is_some() {
+            let _ = refresh_supabase_session().await;
+            continue;
+        }
+        return Err(format!("Notebook storage HTTP {status}"));
+    }
+    Err("Session expired".into())
+}
+async fn index_conditional(uid: &str, use_http_etag: bool) -> Result<IndexFetch, String> {
+    let known_http_etag = if use_http_etag {
+        MANIFEST_HTTP_ETAG.with(|m| m.borrow().get(uid).cloned())
+    } else {
+        None
+    };
+    let (data, etag) = match object_get(uid, INDEX, known_http_etag.as_deref()).await? {
+        ObjectFetch::NotModified => return Ok(IndexFetch::NotModified),
+        ObjectFetch::NotFound => {
+            MANIFEST_HTTP_ETAG.with(|m| {
+                m.borrow_mut().remove(uid);
+            });
+            return Ok(IndexFetch::NotFound);
+        }
+        ObjectFetch::Found { data, etag } => (data, etag),
     };
     let m: Manifest = serde_json::from_slice(&inflate(&data)?).map_err(|e| e.to_string())?;
     if m.schema_version != 2
@@ -118,7 +191,18 @@ async fn index(uid: &str) -> Result<Option<Manifest>, String> {
     {
         return Err("Invalid notebook index".into());
     }
-    Ok(Some(m))
+    if let Some(etag) = etag {
+        MANIFEST_HTTP_ETAG.with(|map| {
+            map.borrow_mut().insert(uid.to_string(), etag);
+        });
+    }
+    Ok(IndexFetch::Found(m))
+}
+async fn index(uid: &str) -> Result<Option<Manifest>, String> {
+    match index_conditional(uid, false).await? {
+        IndexFetch::Found(m) => Ok(Some(m)),
+        IndexFetch::NotFound | IndexFetch::NotModified => Ok(None),
+    }
 }
 async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
     let mut loaded = HashMap::new();
@@ -134,15 +218,20 @@ async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
             }
         }
     }
+    let mut to_cache = Vec::with_capacity(missing.len());
     for batch in missing.chunks(CHUNK_CONCURRENCY) {
         let promises = js_sys::Array::new();
         for (_, path, _) in batch {
             let uid_owned = uid.to_string();
             let path_owned = path.clone();
             let p = wasm_bindgen_futures::future_to_promise(async move {
-                match object(&uid_owned, &path_owned, None).await {
-                    Ok(Some(bytes)) => Ok(js_sys::Uint8Array::from(bytes.as_slice()).into()),
-                    Ok(None) => Err(JsValue::from_str("Missing remote page")),
+                match object_get(&uid_owned, &path_owned, None).await {
+                    Ok(ObjectFetch::Found { data, .. }) => {
+                        Ok(js_sys::Uint8Array::from(data.as_slice()).into())
+                    }
+                    Ok(ObjectFetch::NotFound | ObjectFetch::NotModified) => {
+                        Err(JsValue::from_str("Missing remote page"))
+                    }
                     Err(e) => Err(JsValue::from_str(&e)),
                 }
             });
@@ -158,7 +247,11 @@ async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
         for (idx, (id, _, meta)) in batch.iter().enumerate() {
             let data = js_sys::Uint8Array::new(&arr.get(idx as u32)).to_vec();
             loaded.insert(id.clone(), db::unpack(id, meta, &data)?);
+            to_cache.push((id.clone(), meta.clone(), data));
         }
+    }
+    if !to_cache.is_empty() {
+        db::idb_cache_page_chunks(uid, &to_cache).await;
     }
     Ok(CloudNotebookPayload {
         notebook: db::assemble(m, loaded)?,
@@ -166,8 +259,9 @@ async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
     })
 }
 async fn legacy(uid: &str) -> Result<Option<(CloudNotebookPayload, String)>, String> {
-    let Some(bytes) = object(uid, CLOUD_NOTEBOOK_FILE_ID, None).await? else {
-        return Ok(None);
+    let bytes = match object_get(uid, CLOUD_NOTEBOOK_FILE_ID, None).await? {
+        ObjectFetch::Found { data, .. } => data,
+        ObjectFetch::NotFound | ObjectFetch::NotModified => return Ok(None),
     };
     let etag = format!("legacy:{}", compute_content_hash(&bytes));
     let mut payload: CloudNotebookPayload =
@@ -237,18 +331,22 @@ pub(super) async fn pull_whiteboard_chunks_from_cloud(
     uid: &str,
     known: Option<&str>,
 ) -> Result<CloudNotebookFetch, String> {
-    let Some(m) = index(uid).await? else {
-        let Some((old, etag)) = legacy(uid).await? else {
-            return Ok(CloudNotebookFetch::NotFound);
-        };
-        if known == Some(etag.as_str()) {
-            return Ok(CloudNotebookFetch::NotModified);
+    let m = match index_conditional(uid, known.is_some()).await? {
+        IndexFetch::NotModified => return Ok(CloudNotebookFetch::NotModified),
+        IndexFetch::Found(m) => m,
+        IndexFetch::NotFound => {
+            let Some((old, etag)) = legacy(uid).await? else {
+                return Ok(CloudNotebookFetch::NotFound);
+            };
+            if known == Some(etag.as_str()) {
+                return Ok(CloudNotebookFetch::NotModified);
+            }
+            return Ok(CloudNotebookFetch::Updated {
+                notebook: old.notebook,
+                tombstones: old.tombstones,
+                etag: Some(etag),
+            });
         }
-        return Ok(CloudNotebookFetch::Updated {
-            notebook: old.notebook,
-            tombstones: old.tombstones,
-            etag: Some(etag),
-        });
     };
     let etag = tag(&m)?;
     if known == Some(etag.as_str()) {
@@ -340,7 +438,7 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
                 let path_owned = path.clone();
                 let data_owned = data.clone();
                 let p = wasm_bindgen_futures::future_to_promise(async move {
-                    match object(&uid_owned, &path_owned, Some(&data_owned)).await {
+                    match object_put(&uid_owned, &path_owned, &data_owned).await {
                         Ok(_) => Ok(JsValue::UNDEFINED),
                         Err(e) => Err(JsValue::from_str(&e)),
                     }
@@ -356,11 +454,19 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
         }
         let new_etag = tag(&m)?;
         if base.as_ref() != Some(&m) {
-            if index(uid).await? != base {
+            let unchanged = match index_conditional(uid, base.is_some()).await? {
+                IndexFetch::NotModified => base.is_some(),
+                IndexFetch::NotFound => base.is_none(),
+                IndexFetch::Found(latest) => base.as_ref() == Some(&latest),
+            };
+            if !unchanged {
                 continue;
             }
             let data = gzip(&serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
-            object(uid, INDEX, Some(&data)).await?;
+            object_put(uid, INDEX, &data).await?;
+            MANIFEST_HTTP_ETAG.with(|map| {
+                map.borrow_mut().remove(uid);
+            });
             notify_whiteboard_realtime(uid, m.updated_at, Some(&new_etag));
         }
         set_last_notebook_etag(uid, new_etag.clone());
