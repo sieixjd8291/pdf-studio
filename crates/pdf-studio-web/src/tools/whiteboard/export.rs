@@ -783,13 +783,153 @@ fn add_asset_to_zip(zip: &mut StoredZipWriter, path: &str, ext: &str, raw_bytes:
     }
 }
 
+/// Options controlling backup archive size and contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupOptions {
+    /// Include full source PDFs (`PdfDocument.asset_id`), `FileCard` binaries, and rasterized PDF page caches.
+    pub include_heavy_pdfs: bool,
+    /// Downscale & recompress large PNG/image assets (>1600px or >400KB) as JPEG/WebP inside the backup.
+    pub compress_large_images: bool,
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        Self {
+            include_heavy_pdfs: true,
+            compress_large_images: true,
+        }
+    }
+}
+
+impl BackupOptions {
+    pub fn notes_only() -> Self {
+        Self {
+            include_heavy_pdfs: false,
+            compress_large_images: true,
+        }
+    }
+
+    pub fn full() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+const IMAGE_MAX_DIM_PX: u32 = 1600;
+#[cfg(target_arch = "wasm32")]
+const IMAGE_RECOMPRESS_THRESHOLD_BYTES: usize = 400 * 1024;
+
+#[cfg(target_arch = "wasm32")]
+fn decode_base64_simple(b64: &str) -> Option<Vec<u8>> {
+    let win = web_sys::window()?;
+    let bin = win.atob(b64).ok()?;
+    Some(bin.bytes().collect())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn maybe_recompress_image_asset(mime: &str, raw_bytes: &[u8]) -> (String, Vec<u8>) {
+    use wasm_bindgen_futures::JsFuture;
+
+    let is_png = mime.eq_ignore_ascii_case("image/png");
+    if !is_png || raw_bytes.len() <= IMAGE_RECOMPRESS_THRESHOLD_BYTES {
+        return (mime.to_string(), raw_bytes.to_vec());
+    }
+    let Some(win) = web_sys::window() else {
+        return (mime.to_string(), raw_bytes.to_vec());
+    };
+    let Some(doc) = win.document() else {
+        return (mime.to_string(), raw_bytes.to_vec());
+    };
+    let arr = js_sys::Array::of1(&js_sys::Uint8Array::from(raw_bytes));
+    let bag = BlobPropertyBag::new();
+    bag.set_type(mime);
+    let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&arr, &bag) else {
+        return (mime.to_string(), raw_bytes.to_vec());
+    };
+    let Ok(obj_url) = Url::create_object_url_with_blob(&blob) else {
+        return (mime.to_string(), raw_bytes.to_vec());
+    };
+
+    let res: Option<(String, Vec<u8>)> = async {
+        let img = web_sys::HtmlImageElement::new().ok()?;
+        img.set_cross_origin(Some("anonymous"));
+        img.set_src(&obj_url);
+        JsFuture::from(img.decode()).await.ok()?;
+
+        let nw = img.natural_width();
+        let nh = img.natural_height();
+        if nw == 0 || nh == 0 {
+            return None;
+        }
+        let max_edge = nw.max(nh);
+        let scale = if max_edge > IMAGE_MAX_DIM_PX {
+            IMAGE_MAX_DIM_PX as f64 / max_edge as f64
+        } else {
+            1.0
+        };
+        let tw = ((nw as f64 * scale).round() as u32).max(1);
+        let th = ((nh as f64 * scale).round() as u32).max(1);
+
+        let canvas: HtmlCanvasElement = doc.create_element("canvas").ok()?.dyn_into().ok()?;
+        canvas.set_width(tw);
+        canvas.set_height(th);
+        let ctx: CanvasRenderingContext2d = canvas
+            .get_context("2d")
+            .ok()??
+            .dyn_into()
+            .ok()?;
+        ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, 0.0, 0.0, tw as f64, th as f64)
+            .ok()?;
+
+        // Prefer WebP if supported and smaller, otherwise JPEG at quality 0.82.
+        let mut best: Option<(String, Vec<u8>)> = None;
+        for target_mime in ["image/webp", "image/jpeg"] {
+            if let Ok(data_url) = canvas.to_data_url_with_type_and_encoder_options(
+                target_mime,
+                &wasm_bindgen::JsValue::from_f64(0.82),
+            ) {
+                if let Some((hdr, b64)) = data_url.split_once(',') {
+                    if hdr.starts_with(&format!("data:{target_mime};base64")) {
+                        if let Some(bytes) = decode_base64_simple(b64) {
+                            if bytes.len() < raw_bytes.len()
+                                && best.as_ref().is_none_or(|(_, b)| bytes.len() < b.len())
+                            {
+                                best = Some((target_mime.to_string(), bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+    .await;
+
+    let _ = Url::revoke_object_url(&obj_url);
+    res.unwrap_or_else(|| (mime.to_string(), raw_bytes.to_vec()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn maybe_recompress_image_asset(mime: &str, raw_bytes: &[u8]) -> (String, Vec<u8>) {
+    (mime.to_string(), raw_bytes.to_vec())
+}
+
 /// Package a Whiteboard workspace (or subset) into a compact, zero-duplication `.zip` backup (`WBBackup v2`):
 /// - `manifest.json` (DEFLATE fast): hierarchy, metadata, page list & asset index (excludes Bin by default)
 /// - `pages/<page_id>.wbpg` (DEFLATE fast): binary `WBPG\x03` style-dedup delta-varint strokes
 /// - `assets/<sha256>.<ext>`: DEFLATE fast for compressible binaries (PDF/SVG/text/raw), STORE for already-compressed images
 pub async fn export_workspace_to_zip_bytes(
     workspace: &NotebookWorkspace,
+    is_dark: bool,
+) -> Result<Vec<u8>, String> {
+    export_workspace_to_zip_bytes_with_options(workspace, is_dark, BackupOptions::full()).await
+}
+
+/// Configurable variant supporting Notes-only backups (`include_heavy_pdfs: false`) and image recompression.
+pub async fn export_workspace_to_zip_bytes_with_options(
+    workspace: &NotebookWorkspace,
     _is_dark: bool,
+    options: BackupOptions,
 ) -> Result<Vec<u8>, String> {
     let mut export_ws = workspace.clone();
     export_ws.deleted_pages.clear();
@@ -802,20 +942,34 @@ pub async fn export_workspace_to_zip_bytes(
         // 1. Extract any remaining inline `data:` URLs (Image / PdfDocument cover & pages) by SHA-256.
         for (hash, raw_bytes, mime) in extract_inline_assets(page) {
             if !written_assets.contains_key(&hash) {
-                let ext = zip_mime_to_ext(&mime).to_string();
-                add_asset_to_zip(&mut zip, &format!("assets/{hash}.{ext}"), &ext, &raw_bytes);
+                let (eff_mime, eff_bytes) = if options.compress_large_images {
+                    maybe_recompress_image_asset(&mime, &raw_bytes).await
+                } else {
+                    (mime, raw_bytes)
+                };
+                let ext = zip_mime_to_ext(&eff_mime).to_string();
+                add_asset_to_zip(&mut zip, &format!("assets/{hash}.{ext}"), &ext, &eff_bytes);
                 written_assets.insert(hash, ext);
             }
         }
 
-        // 2. Collect all asset IDs referenced by Image, PdfDocument, and FileCard on this page.
-        //    For PdfDocument, skip redundant rasterized page-cache images when the source PDF is present.
+        // 2. Collect asset IDs actively referenced by this non-deleted page.
+        //    In Notes-only mode (`include_heavy_pdfs: false`), skip source PDFs, FileCard binaries,
+        //    and rasterized PDF page caches while keeping element `asset_id` intact so restoring onto
+        //    a device with local IndexedDB PDFs seamlessly relinks them.
         let mut referenced_ids: Vec<String> = Vec::new();
         for el in &page.elements {
             match &el.kind {
-                ElementKind::Image { asset_id, .. } | ElementKind::FileCard { asset_id, .. } => {
+                ElementKind::Image { asset_id, .. } => {
                     if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
                         referenced_ids.push(aid.to_string());
+                    }
+                }
+                ElementKind::FileCard { asset_id, .. } => {
+                    if options.include_heavy_pdfs {
+                        if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
+                            referenced_ids.push(aid.to_string());
+                        }
                     }
                 }
                 ElementKind::PdfDocument {
@@ -825,13 +979,15 @@ pub async fn export_workspace_to_zip_bytes(
                     ..
                 } => {
                     let has_source_pdf = asset_id.as_deref().is_some_and(|s| !s.is_empty());
-                    if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
-                        referenced_ids.push(aid.to_string());
+                    if options.include_heavy_pdfs {
+                        if let Some(aid) = asset_id.as_deref().filter(|s| !s.is_empty()) {
+                            referenced_ids.push(aid.to_string());
+                        }
                     }
                     if let Some(cid) = cover_asset_id.as_deref().filter(|s| !s.is_empty()) {
                         referenced_ids.push(cid.to_string());
                     }
-                    if !has_source_pdf {
+                    if options.include_heavy_pdfs && !has_source_pdf {
                         for url in pages {
                             if let Some(pid) = url.strip_prefix("wb:").filter(|s| !s.is_empty()) {
                                 referenced_ids.push(pid.to_string());
@@ -843,8 +999,8 @@ pub async fn export_workspace_to_zip_bytes(
             }
         }
 
-        // 3. Fetch raw binary bytes directly from RAM/IndexedDB (zero base64 round-trip)
-        //    and globally deduplicate by SHA-256 content hash.
+        // 3. Fetch raw binary bytes directly from RAM/IndexedDB (zero base64 round-trip),
+        //    optionally downscale/recompress large PNGs, and deduplicate by SHA-256 content hash.
         for aid in referenced_ids {
             if written_assets.contains_key(&aid) || id_remap.contains_key(&aid) {
                 continue;
@@ -853,10 +1009,18 @@ pub async fn export_workspace_to_zip_bytes(
                 if raw_bytes.is_empty() {
                     continue;
                 }
+                if !options.include_heavy_pdfs && mime.eq_ignore_ascii_case("application/pdf") {
+                    continue;
+                }
                 let hash = compute_content_hash(&raw_bytes);
                 if !written_assets.contains_key(&hash) {
-                    let ext = zip_mime_to_ext(&mime).to_string();
-                    add_asset_to_zip(&mut zip, &format!("assets/{hash}.{ext}"), &ext, &raw_bytes);
+                    let (eff_mime, eff_bytes) = if options.compress_large_images {
+                        maybe_recompress_image_asset(&mime, &raw_bytes).await
+                    } else {
+                        (mime, raw_bytes)
+                    };
+                    let ext = zip_mime_to_ext(&eff_mime).to_string();
+                    add_asset_to_zip(&mut zip, &format!("assets/{hash}.{ext}"), &ext, &eff_bytes);
                     written_assets.insert(hash.clone(), ext);
                 }
                 if hash != aid {
