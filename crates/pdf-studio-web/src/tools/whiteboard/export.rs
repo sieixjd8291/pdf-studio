@@ -814,7 +814,9 @@ impl BackupOptions {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 const IMAGE_MAX_DIM_PX: u32 = 1600;
+#[cfg(target_arch = "wasm32")]
 const IMAGE_RECOMPRESS_THRESHOLD_BYTES: usize = 400 * 1024;
 
 #[cfg(target_arch = "wasm32")]
@@ -882,9 +884,10 @@ async fn maybe_recompress_image_asset(mime: &str, raw_bytes: &[u8]) -> (String, 
         // Prefer WebP if supported and smaller, otherwise JPEG at quality 0.82.
         let mut best: Option<(String, Vec<u8>)> = None;
         for target_mime in ["image/webp", "image/jpeg"] {
-            if let Ok(data_url) =
-                canvas.to_data_url_with_type_and_encoder_options(target_mime, 0.82)
-            {
+            if let Ok(data_url) = canvas.to_data_url_with_type_and_encoder_options(
+                target_mime,
+                &wasm_bindgen::JsValue::from_f64(0.82),
+            ) {
                 if let Some((hdr, b64)) = data_url.split_once(',') {
                     if hdr.starts_with(&format!("data:{target_mime};base64")) {
                         if let Some(bytes) = decode_base64_simple(b64) {
