@@ -7,6 +7,10 @@ use super::export::{
     trigger_download_bytes, SaveBackupOutcome,
 };
 use super::sidebar::SidebarTab;
+use crate::cloud_storage::{
+    active_provider, download_backup, is_provider_configured, start_pkce_connect, upload_backup,
+    CloudProvider,
+};
 use crate::icons::{Icon, IconKind};
 use crate::storage::{next_uid, now_ms};
 use leptos::prelude::*;
@@ -736,6 +740,106 @@ pub fn NotebookLibrary(
                         </button>
                         {move || io_menu_open.get().then(|| view! {
                             <div class="wb-menu wb-sidebar-io-menu" role="menu">
+                                {match active_provider() {
+                                    Some(prov) => {
+                                        let persist_restore = Arc::clone(&persist_notebook);
+                                        let pname = prov.display_name();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    io_menu_open.set(false);
+                                                    let dark = is_dark_theme();
+                                                    let nb_clone = notebook.get_untracked();
+                                                    show_status(format!("Syncing backup to {pname}…"));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match export_workspace_to_zip_bytes(&nb_clone, dark).await {
+                                                            Ok(bytes) => match upload_backup(prov, &bytes).await {
+                                                                Ok(()) => show_status(format!("Synced backup to {pname}.")),
+                                                                Err(e) => show_status(e),
+                                                            },
+                                                            Err(e) => show_status(format!("Backup error: {e}")),
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Cloud size=13 />
+                                                <span>{format!("Sync Backup Now ({pname})")}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="wb-menu-item"
+                                                on:click=move |_| {
+                                                    io_menu_open.set(false);
+                                                    let persist_cb = Arc::clone(&persist_restore);
+                                                    show_status(format!("Restoring from {pname}…"));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match download_backup(prov).await {
+                                                            Ok(bytes) => match import_workspace_from_zip_bytes(&bytes) {
+                                                                Ok(restored) => {
+                                                                    let ts = now_ms();
+                                                                    notebook.update(|nb| {
+                                                                        page_tombstones.with_value(|t| {
+                                                                            merge_restored_backup(nb, restored, ts, t);
+                                                                        });
+                                                                    });
+                                                                    notebook.with_untracked(|nb| persist_cb(nb));
+                                                                    show_status(format!("Restored backup from {pname}."));
+                                                                }
+                                                                Err(e) => show_status(format!("Restore error: {e}")),
+                                                            },
+                                                            Err(e) => show_status(e),
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Upload size=13 />
+                                                <span>{format!("Restore from Connected Cloud ({pname})")}</span>
+                                            </button>
+                                        }.into_any()
+                                    }
+                                    None => view! {
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                io_menu_open.set(false);
+                                                if !is_provider_configured(CloudProvider::GoogleDrive) {
+                                                    show_status("Set VITE_GOOGLE_CLIENT_ID to enable Google Drive linking.".to_string());
+                                                } else {
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match start_pkce_connect(CloudProvider::GoogleDrive).await {
+                                                            Ok(msg) | Err(msg) => show_status(msg),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Cloud size=13 />
+                                            <span>"Connect Google Drive"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="wb-menu-item"
+                                            on:click=move |_| {
+                                                io_menu_open.set(false);
+                                                if !is_provider_configured(CloudProvider::OneDrive) {
+                                                    show_status("Set VITE_ONEDRIVE_CLIENT_ID to enable OneDrive linking.".to_string());
+                                                } else {
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match start_pkce_connect(CloudProvider::OneDrive).await {
+                                                            Ok(msg) | Err(msg) => show_status(msg),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Cloud size=13 />
+                                            <span>"Connect OneDrive"</span>
+                                        </button>
+                                    }.into_any(),
+                                }}
                                 <button
                                     type="button"
                                     class="wb-menu-item"
