@@ -152,8 +152,9 @@ async fn object_put(uid: &str, path: &str, data: &[u8]) -> Result<(), String> {
                 headers.set(k, v).map_err(|_| "Invalid headers")?;
             }
         }
+        let auth = format!("Bearer {token}");
         for (k, v) in [
-            ("Authorization", &format!("Bearer {token}")),
+            ("Authorization", auth.as_str()),
             ("Content-Type", "application/gzip"),
         ] {
             headers.set(k, v).map_err(|_| "Invalid headers")?;
