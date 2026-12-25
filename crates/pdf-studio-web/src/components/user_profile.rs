@@ -241,15 +241,16 @@ pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl Into
                                             type="button"
                                             class="btn secondary"
                                             style="flex:1;justify-content:center;font-size:11.5px;padding:5px 8px;"
+                                            disabled=move || !gdrive_connected.get() && !is_provider_configured(CloudProvider::GoogleDrive)
                                             on:click=move |_| {
                                                 if gdrive_connected.get_untracked() {
                                                     disconnect_provider(CloudProvider::GoogleDrive);
                                                     gdrive_connected.set(false);
                                                     cloud_msg.set(Some("Disconnected Google Drive.".to_string()));
                                                 } else if !is_provider_configured(CloudProvider::GoogleDrive) {
-                                                    cloud_msg.set(Some("Set VITE_GOOGLE_CLIENT_ID to enable Google Drive linking.".to_string()));
+                                                    cloud_msg.set(Some("Google Drive is not configured.".to_string()));
                                                 } else {
-                                                    cloud_msg.set(Some("Opening Google Drive sign-in…".to_string()));
+                                                    cloud_msg.set(Some("Redirecting to Google Drive sign-in…".to_string()));
                                                     wasm_bindgen_futures::spawn_local(async move {
                                                         match start_pkce_connect(CloudProvider::GoogleDrive).await {
                                                             Ok(msg) | Err(msg) => cloud_msg.set(Some(msg)),
@@ -258,21 +259,30 @@ pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl Into
                                                 }
                                             }
                                         >
-                                            {move || if gdrive_connected.get() { "Disconnect Drive" } else { "Connect Google Drive" }}
+                                            {move || {
+                                                if gdrive_connected.get() {
+                                                    "Disconnect Drive"
+                                                } else if is_provider_configured(CloudProvider::GoogleDrive) {
+                                                    "Connect Google Drive"
+                                                } else {
+                                                    "Drive (Not configured)"
+                                                }
+                                            }}
                                         </button>
                                         <button
                                             type="button"
                                             class="btn secondary"
                                             style="flex:1;justify-content:center;font-size:11.5px;padding:5px 8px;"
+                                            disabled=move || !onedrive_connected.get() && !is_provider_configured(CloudProvider::OneDrive)
                                             on:click=move |_| {
                                                 if onedrive_connected.get_untracked() {
                                                     disconnect_provider(CloudProvider::OneDrive);
                                                     onedrive_connected.set(false);
                                                     cloud_msg.set(Some("Disconnected OneDrive.".to_string()));
                                                 } else if !is_provider_configured(CloudProvider::OneDrive) {
-                                                    cloud_msg.set(Some("Set VITE_ONEDRIVE_CLIENT_ID to enable OneDrive linking.".to_string()));
+                                                    cloud_msg.set(Some("OneDrive is not configured.".to_string()));
                                                 } else {
-                                                    cloud_msg.set(Some("Opening OneDrive sign-in…".to_string()));
+                                                    cloud_msg.set(Some("Redirecting to OneDrive sign-in…".to_string()));
                                                     wasm_bindgen_futures::spawn_local(async move {
                                                         match start_pkce_connect(CloudProvider::OneDrive).await {
                                                             Ok(msg) | Err(msg) => cloud_msg.set(Some(msg)),
@@ -281,7 +291,15 @@ pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl Into
                                                 }
                                             }
                                         >
-                                            {move || if onedrive_connected.get() { "Disconnect OneDrive" } else { "Connect OneDrive" }}
+                                            {move || {
+                                                if onedrive_connected.get() {
+                                                    "Disconnect OneDrive"
+                                                } else if is_provider_configured(CloudProvider::OneDrive) {
+                                                    "Connect OneDrive"
+                                                } else {
+                                                    "OneDrive (Not configured)"
+                                                }
+                                            }}
                                         </button>
                                     </div>
                                     {move || cloud_msg.get().map(|msg| view! {

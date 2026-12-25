@@ -617,7 +617,7 @@ pub fn NotebookLibrary(
 
     let persist_for_body = Arc::clone(&persist_notebook);
     let persist_for_sub = Arc::clone(&persist_notebook);
-    let sync_btn_cb = Arc::clone(&on_sync_now);
+    let _ = &on_sync_now;
 
     view! {
         <div class="wb-lib-shell" role="region" aria-label="Notebook Library">
@@ -717,16 +717,6 @@ pub fn NotebookLibrary(
                         </div>
                     })}
                 </div>
-
-                <button
-                    type="button"
-                    class="wb-lib-btn"
-                    title="Sync with cloud now"
-                    aria-label="Sync with cloud now"
-                    on:click=move |_| sync_btn_cb()
-                >
-                    <Icon kind=IconKind::Cloud size=14 />
-                </button>
 
                 <div class="wb-sidebar-io-wrap">
                         <button
@@ -828,14 +818,18 @@ pub fn NotebookLibrary(
                                             </button>
                                         }.into_any()
                                     }
-                                    None => view! {
+                                    None => {
+                                        let gdrive_ready = is_provider_configured(CloudProvider::GoogleDrive);
+                                        let onedrive_ready = is_provider_configured(CloudProvider::OneDrive);
+                                        view! {
                                         <button
                                             type="button"
                                             class="wb-menu-item"
+                                            disabled=!gdrive_ready
                                             on:click=move |_| {
                                                 io_menu_open.set(false);
                                                 if !is_provider_configured(CloudProvider::GoogleDrive) {
-                                                    show_status("Set VITE_GOOGLE_CLIENT_ID to enable Google Drive linking.".to_string());
+                                                    show_status("Google Drive is not configured.".to_string());
                                                 } else {
                                                     wasm_bindgen_futures::spawn_local(async move {
                                                         match start_pkce_connect(CloudProvider::GoogleDrive).await {
@@ -846,15 +840,16 @@ pub fn NotebookLibrary(
                                             }
                                         >
                                             <Icon kind=IconKind::Cloud size=13 />
-                                            <span>"Connect Google Drive"</span>
+                                            <span>{if gdrive_ready { "Connect Google Drive" } else { "Google Drive (Not configured)" }}</span>
                                         </button>
                                         <button
                                             type="button"
                                             class="wb-menu-item"
+                                            disabled=!onedrive_ready
                                             on:click=move |_| {
                                                 io_menu_open.set(false);
                                                 if !is_provider_configured(CloudProvider::OneDrive) {
-                                                    show_status("Set VITE_ONEDRIVE_CLIENT_ID to enable OneDrive linking.".to_string());
+                                                    show_status("OneDrive is not configured.".to_string());
                                                 } else {
                                                     wasm_bindgen_futures::spawn_local(async move {
                                                         match start_pkce_connect(CloudProvider::OneDrive).await {
@@ -865,9 +860,10 @@ pub fn NotebookLibrary(
                                             }
                                         >
                                             <Icon kind=IconKind::Cloud size=13 />
-                                            <span>"Connect OneDrive"</span>
+                                            <span>{if onedrive_ready { "Connect OneDrive" } else { "OneDrive (Not configured)" }}</span>
                                         </button>
-                                    }.into_any(),
+                                    }.into_any()
+                                    }
                                 }}
                                 <button
                                     type="button"
