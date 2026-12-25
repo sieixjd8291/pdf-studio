@@ -210,14 +210,37 @@ async fn index_conditional(uid: &str, use_http_etag: bool) -> Result<IndexFetch,
 async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
     let mut loaded = HashMap::new();
     let mut missing = Vec::new();
-    for (id, meta) in &m.page_hashes {
-        let path = page_path(id, &meta.hash)?;
-        match db::idb_load_page_chunk(uid, id, meta).await {
-            Some(bytes) => {
+    let entries: Vec<(String, String, pdf_studio_core::whiteboard_codec::PageChunkMeta)> = m
+        .page_hashes
+        .iter()
+        .map(|(id, meta)| Ok((id.clone(), page_path(id, &meta.hash)?, meta.clone())))
+        .collect::<Result<Vec<_>, String>>()?;
+
+    for batch in entries.chunks(CHUNK_CONCURRENCY * 2) {
+        let promises = js_sys::Array::new();
+        for (id, _, meta) in batch {
+            let uid_owned = uid.to_string();
+            let id_owned = id.clone();
+            let meta_owned = meta.clone();
+            let p = wasm_bindgen_futures::future_to_promise(async move {
+                match db::idb_load_page_chunk(&uid_owned, &id_owned, &meta_owned).await {
+                    Some(bytes) => Ok(js_sys::Uint8Array::from(bytes.as_slice()).into()),
+                    None => Ok(JsValue::NULL),
+                }
+            });
+            promises.push(&p);
+        }
+        let all = JsFuture::from(js_sys::Promise::all(&promises))
+            .await
+            .map_err(|_| "Failed to read cached notebook pages".to_string())?;
+        let arr = js_sys::Array::from(&all);
+        for (idx, (id, path, meta)) in batch.iter().enumerate() {
+            let val = arr.get(idx as u32);
+            if val.is_null() || val.is_undefined() {
+                missing.push((id.clone(), path.clone(), meta.clone()));
+            } else {
+                let bytes = js_sys::Uint8Array::new(&val).to_vec();
                 loaded.insert(id.clone(), db::unpack(id, meta, &bytes)?);
-            }
-            None => {
-                missing.push((id.clone(), path, meta.clone()));
             }
         }
     }
@@ -384,16 +407,42 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             None => legacy(uid).await?.map(|(payload, _)| payload),
         };
         if let Some(remote) = remote {
-            let prev_nb = local.notebook.clone();
-            let prev_tombs = local.tombstones.clone();
+            let mut tombs_changed = false;
             for (id, ts) in remote.tombstones {
                 let v = local.tombstones.entry(id).or_default();
-                *v = (*v).max(ts);
+                if ts > *v {
+                    *v = ts;
+                    tombs_changed = true;
+                }
             }
-            local.notebook = merge_notebooks(&local.notebook, &remote.notebook, &local.tombstones);
-            if local.notebook != prev_nb || local.tombstones != prev_tombs {
-                did_merge_remote = true;
+            let pages_already_match = !tombs_changed
+                && remote.notebook.updated_at <= local.notebook.updated_at
+                && remote.notebook.pages.len() == local.notebook.pages.len()
+                && remote.notebook.deleted_pages.len() == local.notebook.deleted_pages.len()
+                && remote.notebook.folders == local.notebook.folders
+                && remote.notebook.notebooks == local.notebook.notebooks
+                && remote.notebook.quick_notes == local.notebook.quick_notes
+                && remote.notebook.pages.iter().all(|rp| {
+                    local
+                        .notebook
+                        .pages
+                        .iter()
+                        .find(|lp| lp.id == rp.id)
+                        .is_some_and(|lp| {
+                            lp.updated_at >= rp.updated_at && lp.elements.len() == rp.elements.len()
+                        })
+                });
+            if !pages_already_match {
+                let merged = merge_notebooks(&local.notebook, &remote.notebook, &local.tombstones);
+                if tombs_changed || merged != local.notebook {
+                    did_merge_remote = true;
+                }
+                local.notebook = merged;
             }
+        }
+        yield_to_frame().await;
+        if !is_online() {
+            return Err("Offline — saved locally.".into());
         }
         let ws = &mut local.notebook;
         storage::offload_notebook_media_in_place(ws);
@@ -412,6 +461,10 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             let meta = match cached {
                 Some(meta) if Some(&meta) == previous => meta,
                 _ => {
+                    yield_to_frame().await;
+                    if !is_online() {
+                        return Err("Offline — saved locally.".into());
+                    }
                     let (meta, data) = db::pack(page)?;
                     if Some(&meta) != previous {
                         changes.push((page_path(&page.id, &meta.hash)?, data));
@@ -472,6 +525,10 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
             };
             if !unchanged {
                 continue;
+            }
+            yield_to_frame().await;
+            if !is_online() {
+                return Err("Offline — saved locally.".into());
             }
             let data = gzip(&serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
             object_put(uid, INDEX, &data).await?;
