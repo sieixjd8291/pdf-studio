@@ -1962,7 +1962,7 @@ pub(crate) async fn yield_to_frame() {
         let resolve_raf = resolve.clone();
         if !hidden {
             let cb = Closure::once(move || {
-                let _ = resolve_raf.call0(&JsValue::NULL);
+                let _ = resolve_raf.call0(&wasm_bindgen::JsValue::NULL);
             });
             if win
                 .request_animation_frame(cb.as_ref().unchecked_ref())
@@ -1973,7 +1973,7 @@ pub(crate) async fn yield_to_frame() {
             }
         }
         let cb = Closure::once(move || {
-            let _ = resolve.call0(&JsValue::NULL);
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
         });
         let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
             cb.as_ref().unchecked_ref(),
