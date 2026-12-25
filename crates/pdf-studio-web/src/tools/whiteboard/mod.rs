@@ -2080,6 +2080,32 @@ pub fn WhiteboardView() -> impl IntoView {
     };
     let pull_trigger = StoredValue::new_local(Option::<Rc<dyn Fn(bool)>>::None);
     let pending_remote_pull = StoredValue::new(false);
+    let active_fh_store = StoredValue::new_local(active_freehand.clone());
+    let drag_state_store = StoredValue::new_local(drag_state.clone());
+    let is_canvas_interacting = move || {
+        is_drawing_freehand.get_value()
+            || active_fh_store.with_value(|fh| fh.borrow().is_some())
+            || drag_state_store.with_value(|ds| !matches!(*ds.borrow(), DragAction::None))
+            || editing_text.try_get_untracked().flatten().is_some()
+    };
+    fn page_visual_content_differs(
+        a: Option<&pdf_studio_core::whiteboard::WhiteboardPage>,
+        b: Option<&pdf_studio_core::whiteboard::WhiteboardPage>,
+    ) -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(pa), Some(pb)) => {
+                pa.id != pb.id
+                    || pa.elements != pb.elements
+                    || pa.background_color != pb.background_color
+                    || pa.sheet_count != pb.sheet_count
+                    || pa.page_mode != pb.page_mode
+                    || pa.grid_enabled != pb.grid_enabled
+                    || pa.grid_size != pb.grid_size
+            }
+        }
+    }
     let flush_persist_now = move |expected_rev: u64, show_error_toast: bool| {
         if restoring.get_value() || active_mode_uid.get_value() != auth.user.try_get_untracked().flatten().map(|u|u.uid) { return; }
         let _ = notebook.try_with_untracked(|latest| {
@@ -2113,13 +2139,12 @@ pub fn WhiteboardView() -> impl IntoView {
                                 if outcome.etag.is_some() {
                                     last_cloud_etag.set_value(outcome.etag.clone());
                                 }
-                                if local_dirty_rev.get_value() != expected_rev || is_drawing_freehand.get_value() || editing_text.try_get_untracked().flatten().is_some() {
+                                if local_dirty_rev.get_value() != expected_rev || is_canvas_interacting() {
                                     upload_in_flight.set_value(false);
                                     return;
                                 }
                                 if let Some((mut merged_nb, merged_tombs)) = outcome.merged_remote {
-                                    if !is_drawing_freehand.get_value()
-                                        && editing_text.try_get_untracked().flatten().is_none()
+                                    if !is_canvas_interacting()
                                         && local_dirty_rev.get_value() == expected_rev
                                         // Skip a stale snapshot if a pull applied newer remote
                                         // state while this upload was in flight.
@@ -2127,6 +2152,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                     {
                                         // Preserve local viewport cameras & active page so background
                                         // sync never snaps zoom/pan back or drops local view state.
+                                        let mut active_page_content_changed = false;
                                         let _ = notebook.try_update_untracked(|local| {
                                             let local_cameras: HashMap<String, _> = local
                                                 .pages
@@ -2167,13 +2193,19 @@ pub fn WhiteboardView() -> impl IntoView {
                                             {
                                                 merged_nb.active_page_id = local_active;
                                             }
+                                            active_page_content_changed = page_visual_content_differs(
+                                                local.active_page(),
+                                                merged_nb.active_page(),
+                                            );
                                             *local = merged_nb.clone();
                                         });
                                         page_tombstones.set_value(merged_tombs);
                                         refresh_known_element_ids(&merged_nb);
                                         chunks::save(&uid, &merged_nb, &page_tombstones.get_value(), false);
-                                        scene_cache_sig.set_value(None);
-                                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        if active_page_content_changed {
+                                            scene_cache_sig.set_value(None);
+                                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                                        }
                                     }
                                 }
                                 upload_in_flight.set_value(false);
@@ -2243,6 +2275,8 @@ pub fn WhiteboardView() -> impl IntoView {
         }
     };
 
+    let local_chunk_runner: StoredValue<Option<Rc<dyn Fn()>>, LocalStorage> =
+        StoredValue::new_local(None);
     let schedule_local_chunks = move || {
         if let Some(win) = web_sys::window() {
             if let Some(prev) = local_chunk_timer.get_value() {
@@ -2250,25 +2284,17 @@ pub fn WhiteboardView() -> impl IntoView {
             }
             let cb = Closure::once(move || {
                 local_chunk_timer.set_value(None);
-                if is_drawing_freehand.get_value() {
-                    if let Some(w) = web_sys::window() {
-                        let retry_cb = Closure::once(move || {
-                            local_chunk_timer.set_value(None);
-                            let _ = notebook.try_with_untracked(save_chunks);
-                        });
-                        if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            retry_cb.as_ref().unchecked_ref(),
-                            300,
-                        ) {
-                            local_chunk_timer.set_value(Some(h));
+                if is_canvas_interacting() {
+                    local_chunk_runner.with_value(|f| {
+                        if let Some(reschedule) = f {
+                            reschedule();
                         }
-                        retry_cb.forget();
-                    }
+                    });
                     return;
                 }
                 let _ = notebook.try_with_untracked(save_chunks);
             });
-            let local_debounce_ms = 450;
+            let local_debounce_ms = 900;
             if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
                 local_debounce_ms,
@@ -2278,9 +2304,54 @@ pub fn WhiteboardView() -> impl IntoView {
             cb.forget();
         }
     };
+    local_chunk_runner.set_value(Some(Rc::new(schedule_local_chunks)));
+
+    let arm_persist_timer_fn: StoredValue<Option<Rc<dyn Fn(i32)>>, LocalStorage> =
+        StoredValue::new_local(None);
+    let arm_persist_timer = {
+        let flush_persist_now = flush_persist_now.clone();
+        move |delay_ms: i32| {
+            let flush_now = flush_persist_now.clone();
+            if let Some(win) = web_sys::window() {
+                if let Some(prev) = persist_timer.get_value() {
+                    win.clear_timeout_with_handle(prev);
+                }
+                let cb = Closure::once(move || {
+                    persist_timer.set_value(None);
+                    if is_canvas_interacting() {
+                        arm_persist_timer_fn.with_value(|f| {
+                            if let Some(rearm) = f {
+                                rearm(500);
+                            }
+                        });
+                        return;
+                    }
+                    let idle_ms = now_ms().saturating_sub(last_local_edit_ms.get_value());
+                    if idle_ms < 2500 {
+                        let wait = (2500 - idle_ms).clamp(150, 2500) as i32;
+                        arm_persist_timer_fn.with_value(|f| {
+                            if let Some(rearm) = f {
+                                rearm(wait);
+                            }
+                        });
+                        return;
+                    }
+                    flush_now(local_dirty_rev.get_value(), false);
+                });
+                if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    delay_ms,
+                ) {
+                    persist_timer.set_value(Some(handle));
+                }
+                cb.forget();
+            }
+        }
+    };
+    arm_persist_timer_fn.set_value(Some(Rc::new(arm_persist_timer.clone())));
 
     let schedule_persist = {
-        let flush_persist_now = flush_persist_now.clone();
+        let arm_persist_timer = arm_persist_timer.clone();
         move || {
             local_dirty.set_value(true);
             let my_rev = local_dirty_rev.get_value().wrapping_add(1);
@@ -2291,43 +2362,7 @@ pub fn WhiteboardView() -> impl IntoView {
             } else {
                 let _ = cloud_status.try_set("local");
             }
-            let flush_now = flush_persist_now.clone();
-            if let Some(win) = web_sys::window() {
-                if let Some(prev) = persist_timer.get_value() {
-                    win.clear_timeout_with_handle(prev);
-                }
-                let cb = Closure::once(move || {
-                    persist_timer.set_value(None);
-                    // If the user is mid-stroke, wait briefly; even if still drawing after the
-                    // grace window, flush anyway so cloud_status never gets stranded on "syncing".
-                    if is_drawing_freehand.get_value() {
-                        if let Some(w) = web_sys::window() {
-                            let flush_retry = flush_now.clone();
-                            let retry_cb = Closure::once(move || {
-                                persist_timer.set_value(None);
-                                flush_retry(local_dirty_rev.get_value(), false);
-                            });
-                            if let Ok(h) = w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                retry_cb.as_ref().unchecked_ref(),
-                                350,
-                            ) {
-                                persist_timer.set_value(Some(h));
-                            }
-                            retry_cb.forget();
-                        }
-                        return;
-                    }
-                    flush_now(local_dirty_rev.get_value(), false);
-                });
-                let debounce_ms = 650;
-                if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                    cb.as_ref().unchecked_ref(),
-                    debounce_ms,
-                ) {
-                    persist_timer.set_value(Some(handle));
-                }
-                cb.forget();
-            }
+            arm_persist_timer(2500);
         }
     };
     let persist_notebook: Arc<dyn Fn(&NotebookWorkspace) + Send + Sync> = {
@@ -2379,13 +2414,9 @@ pub fn WhiteboardView() -> impl IntoView {
 
     // Cloud notebook load + multi-device Realtime/ETag/focus/visibility/online sync
     {
-        let active_fh_sync = active_freehand.clone();
-        let drag_sync = drag_state.clone();
         let pull_in_flight = Rc::new(std::cell::Cell::new(false));
         let pull_started_ms = Rc::new(std::cell::Cell::new(0u64));
         let pull_cloud_now: Rc<dyn Fn(bool)> = {
-            let active_fh_sync = active_fh_sync.clone();
-            let drag_sync = drag_sync.clone();
             let pull_in_flight = pull_in_flight.clone();
             let pull_started_ms = pull_started_ms.clone();
             let schedule_repush = schedule_persist.clone();
@@ -2425,11 +2456,7 @@ pub fn WhiteboardView() -> impl IntoView {
                     }
                 }
                 // Never interrupt an active stroke, drag, or inline text edit
-                if active_fh_sync.borrow().is_some()
-                    || is_drawing_freehand.get_value()
-                    || !matches!(*drag_sync.borrow(), DragAction::None)
-                    || editing_text.try_get_untracked().flatten().is_some()
-                {
+                if is_canvas_interacting() {
                     if !show_syncing {
                         pending_remote_pull.set_value(true);
                     }
@@ -2438,15 +2465,16 @@ pub fn WhiteboardView() -> impl IntoView {
                 if !show_syncing
                     && (local_dirty.get_value()
                         || persist_timer.get_value().is_some()
-                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 220)
+                        || now_ms().saturating_sub(last_local_edit_ms.get_value()) < 2500)
                 {
                     pending_remote_pull.set_value(true);
                     return;
                 }
                 pending_remote_pull.set_value(false);
                 let rev_before = local_dirty_rev.get_value();
+                let pull_start_ms = now_ms();
                 pull_in_flight.set(true);
-                pull_started_ms.set(now_ms());
+                pull_started_ms.set(pull_start_ms);
                 if show_syncing {
                     let _ = cloud_status.try_set("syncing");
                 }
@@ -2458,8 +2486,6 @@ pub fn WhiteboardView() -> impl IntoView {
                 };
                 let pull_in_flight_inner = pull_in_flight.clone();
                 let pull_started_inner = pull_started_ms.clone();
-                let active_fh_inner = active_fh_sync.clone();
-                let drag_inner = drag_sync.clone();
                 let schedule_repush_inner = schedule_repush.clone();
                 let epoch = cache_epoch.get_value();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -2473,17 +2499,16 @@ pub fn WhiteboardView() -> impl IntoView {
                         } => {
                             let local_changed_during_pull = local_dirty_rev.get_value() != rev_before
                                 || persist_timer.get_value().is_some()
-                                || local_dirty.get_value();
+                                || local_dirty.get_value()
+                                || last_local_edit_ms.get_value() > pull_start_ms;
+                            let interacting = is_canvas_interacting();
                             if !local_changed_during_pull
+                                && !interacting
                                 && auth
                                     .user
                                     .try_get_untracked()
                                     .flatten()
                                     .is_some_and(|user| user.uid == uid)
-                                && active_fh_inner.borrow().is_none()
-                                && !is_drawing_freehand.get_value()
-                                && matches!(*drag_inner.borrow(), DragAction::None)
-                                && editing_text.try_get_untracked().flatten().is_none()
                             {
                                 for (k, v) in page_tombstones.get_value() {
                                     cloud_tombs
@@ -2495,7 +2520,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                         })
                                         .or_insert(v);
                                 }
-                                let mut changed = false;
+                                let mut active_page_content_changed = false;
                                 let mut needs_repush = false;
                                 let needs_initial_cloud_hydration = cloud_hydrated_uid
                                     .get_value()
@@ -2504,7 +2529,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let is_untouched_fresh_local = !local_dirty.get_value()
                                     && local_dirty_rev.get_value() == 0
                                     && !cloud_nb.pages.is_empty();
-                                let _ = notebook.try_update(|local| {
+                                let _ = notebook.try_update_untracked(|local| {
                                     if let Some(ref e) = etag {
                                         set_last_notebook_etag(&uid, e.clone());
                                     }
@@ -2566,24 +2591,31 @@ pub fn WhiteboardView() -> impl IntoView {
                                                         || p.elements.len() != cp.elements.len()
                                                 })
                                         });
-                                    if merged != *local
-                                        || show_syncing
+                                    let active_changed = page_visual_content_differs(
+                                        local.active_page(),
+                                        merged.active_page(),
+                                    );
+                                    let metadata_changed = !active_changed && merged != *local;
+                                    if active_changed
+                                        || metadata_changed
                                         || needs_repush
                                         || cloud_tombs != page_tombstones.get_value()
                                     {
                                         chunks::save(&uid, &merged, &cloud_tombs, needs_repush);
                                         page_tombstones.set_value(cloud_tombs);
                                         refresh_known_element_ids(&merged);
-                                        *local = merged;
-                                        last_remote_apply_ms.set_value(now_ms());
-                                        changed = true;
+                                        if active_changed || metadata_changed {
+                                            *local = merged;
+                                            last_remote_apply_ms.set_value(now_ms());
+                                        }
+                                        active_page_content_changed = active_changed;
                                     }
                                 });
                                 cloud_hydrated_uid.set_value(Some(uid.clone()));
                                 if needs_repush {
                                     schedule_repush_inner();
                                 }
-                                if changed {
+                                if active_page_content_changed {
                                     renderer::clear_all_asset_failures();
                                     scene_cache_sig.set_value(None);
                                     let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
@@ -2594,6 +2626,8 @@ pub fn WhiteboardView() -> impl IntoView {
                                 // immediately so the upload path merges remote into the fresher
                                 // local copy instead of waiting for the next timer tick.
                                 schedule_repush_inner();
+                            } else if interacting {
+                                pending_remote_pull.set_value(true);
                             }
                             if auth
                                 .user
@@ -2613,7 +2647,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 .is_some_and(|user| user.uid == uid)
                             {
                                 cloud_hydrated_uid.set_value(Some(uid.clone()));
-                                if show_syncing && !local_dirty.get_value() {
+                                if !local_dirty.get_value() {
                                     let _ = cloud_status.try_set("synced");
                                 }
                             }
@@ -2648,7 +2682,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let mode = user.as_ref().map(|u|u.uid.clone());
             if previous_mode.as_ref() == Some(&mode) { return; }
             previous_mode = Some(mode.clone());
-            restoring.set_value(true);
             let epoch = restore_epoch.get_value().wrapping_add(1);
             restore_epoch.set_value(epoch);
             pull_in_flight_auth.set(false);
@@ -2665,11 +2698,48 @@ pub fn WhiteboardView() -> impl IntoView {
                 win.clear_timeout_with_handle(timer);
                 local_chunk_timer.set_value(None);
             }
+
+            let switching_mode = match &user {
+                None => {
+                    disconnect_whiteboard_realtime();
+                    last_cloud_etag.set_value(None);
+                    cloud_hydrated_uid.set_value(None);
+                    let was_cloud = active_mode_uid.get_value().is_some();
+                    if was_cloud {
+                        local_dirty.set_value(false);
+                        local_dirty_rev.set_value(0);
+                        active_mode_uid.set_value(None);
+                    }
+                    let _ = cloud_status.try_set("local");
+                    was_cloud
+                }
+                Some(u) => {
+                    let _ = auth_modal_open.try_set(false);
+                    let switching_account =
+                        active_mode_uid.get_value().as_deref() != Some(u.uid.as_str());
+                    if switching_account {
+                        local_dirty.set_value(false);
+                        local_dirty_rev.set_value(0);
+                        last_cloud_etag.set_value(crate::supabase::get_last_notebook_etag(&u.uid));
+                        cloud_hydrated_uid.set_value(None);
+                        active_mode_uid.set_value(Some(u.uid.clone()));
+                    }
+                    switching_account
+                }
+            };
+            // Keep canvas input immediately responsive during local-first IndexedDB restore.
+            restoring.set_value(false);
+
             let pull = pull_on_auth.clone();
+            let pull_rt = pull_on_auth.clone();
+            let pull_flag_rt = pull_in_flight_auth.clone();
+            let rt_coalesce_timer: StoredValue<Option<i32>> = StoredValue::new(None);
             wasm_bindgen_futures::spawn_local(async move {
                 let uid = mode.unwrap_or_default();
                 let result = chunks::restore(&uid).await;
-                if restore_epoch.try_get_value()!=Some(epoch) {return;}
+                if restore_epoch.try_get_value() != Some(epoch) {
+                    return;
+                }
                 let mut pending = local_dirty.get_value();
                 match result {
                     Ok(Some((mut ws, mut tombs, queued))) => {
@@ -2678,7 +2748,7 @@ pub fn WhiteboardView() -> impl IntoView {
                                 let current = tombs.entry(id).or_default();
                                 *current = (*current).max(deleted_at);
                             }
-                            notebook.with_untracked(|cur|ws=merge_notebooks(cur,&ws,&tombs));
+                            notebook.with_untracked(|cur| ws = merge_notebooks(cur, &ws, &tombs));
                         }
                         pending |= queued;
                         // Open on the page that was last edited (max updated_at) instead of
@@ -2688,105 +2758,106 @@ pub fn WhiteboardView() -> impl IntoView {
                         }
                         page_tombstones.set_value(tombs);
                         refresh_known_element_ids(&ws);
-                        notebook.set(ws);
+                        renderer::clear_all_asset_failures();
+                        let _ = notebook.try_set(ws);
                         scene_cache_sig.set_value(None);
-                        render_tick.update(|t|*t=t.wrapping_add(1));
+                        let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                     }
                     Ok(None) => {
-                        notebook.update(offload_notebook_media_in_place);
+                        if switching_mode {
+                            let fallback = if uid.is_empty() {
+                                load_local_notebook()
+                            } else {
+                                load_cloud_cached_notebook(&uid)
+                                    .unwrap_or_else(|| NotebookWorkspace::fresh(now_ms()))
+                            };
+                            refresh_known_element_ids(&fallback);
+                            renderer::clear_all_asset_failures();
+                            let _ = notebook.try_set(fallback);
+                            scene_cache_sig.set_value(None);
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                        } else {
+                            let _ = notebook.try_update(offload_notebook_media_in_place);
+                        }
                     }
                     Err(err) => {
                         if uid.is_empty() {
-                            restoring.set_value(false);
+                            if switching_mode {
+                                let local_nb = load_local_notebook();
+                                refresh_known_element_ids(&local_nb);
+                                let _ = notebook.try_set(local_nb);
+                                scene_cache_sig.set_value(None);
+                                let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
+                            }
                             toast.error(err);
-                            cloud_status.set("error");
+                            let _ = cloud_status.try_set("error");
                             return;
+                        }
+                        if switching_mode {
+                            let cached_cloud = load_cloud_cached_notebook(&uid)
+                                .unwrap_or_else(|| NotebookWorkspace::fresh(now_ms()));
+                            refresh_known_element_ids(&cached_cloud);
+                            renderer::clear_all_asset_failures();
+                            let _ = notebook.try_set(cached_cloud);
+                            scene_cache_sig.set_value(None);
+                            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
                         }
                         // In Cloud Mode, local IndexedDB is only a cache; always recover from cloud.
                     }
                 }
-                restoring.set_value(false);
                 local_dirty.set_value(pending && !uid.is_empty());
-                if pending || uid.is_empty() {notebook.with_untracked(save_chunks);}
+                if pending || uid.is_empty() {
+                    let _ = notebook.try_with_untracked(save_chunks);
+                }
                 if !uid.is_empty() {
-                    if pending {flush_persist_now(local_dirty_rev.get_value(),false)} else {pull(true)}
-                }
-            });
-            let Some(u) = user else {
-                disconnect_whiteboard_realtime();
-                last_cloud_etag.set_value(None);
-                cloud_hydrated_uid.set_value(None);
-                // Transitioning from Cloud Mode -> Local Mode: swap back to local storage only.
-                if active_mode_uid.get_value().is_some() {
-                    let local_nb = load_local_notebook();
-                    refresh_known_element_ids(&local_nb);
-                    let _ = notebook.try_set(local_nb);
-                    local_dirty.set_value(false);
-                    local_dirty_rev.set_value(0);
-                    active_mode_uid.set_value(None);
-                    scene_cache_sig.set_value(None);
-                    let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-                }
-                let _ = cloud_status.try_set("local");
-                return;
-            };
-            let _ = auth_modal_open.try_set(false);
-            // Transitioning from Local Mode (or another account) -> Cloud Mode:
-            // immediately show ONLY this account's cloud cache (never anonymous local files)
-            // and kick off an immediate cloud sync.
-            if active_mode_uid.get_value().as_deref() != Some(u.uid.as_str()) {
-                let cached_cloud = load_cloud_cached_notebook(&u.uid)
-                    .unwrap_or_else(|| NotebookWorkspace::fresh(now_ms()));
-                refresh_known_element_ids(&cached_cloud);
-                let _ = notebook.try_set(cached_cloud);
-                local_dirty.set_value(false);
-                local_dirty_rev.set_value(0);
-                last_cloud_etag.set_value(None);
-                cloud_hydrated_uid.set_value(None);
-                active_mode_uid.set_value(Some(u.uid.clone()));
-            }
-            renderer::clear_all_asset_failures();
-            scene_cache_sig.set_value(None);
-            let _ = render_tick.try_update(|t| *t = t.wrapping_add(1));
-            let pull_rt = pull_on_auth.clone();
-            let pull_flag_rt = pull_in_flight_auth.clone();
-            let rt_coalesce_timer: StoredValue<Option<i32>> = StoredValue::new(None);
-            connect_whiteboard_realtime(u.uid, move || {
-                if pull_flag_rt.get() {
-                    // Coalesce concurrent realtime notifications so a burst of remote
-                    // strokes arriving mid-pull is never dropped: keep a helper timer
-                    // alive until the in-flight pull finishes, then pull once more.
-                    if rt_coalesce_timer.with_value(|v| v.is_some()) {
+                    // Let the local-first hydrated paint settle before starting realtime + cloud pull.
+                    crate::supabase::yield_to_frame().await;
+                    if restore_epoch.try_get_value() != Some(epoch) {
                         return;
                     }
-                    let Some(win) = web_sys::window() else {
-                        return;
-                    };
-                    let pull_retry = pull_rt.clone();
-                    let flag_rt = pull_flag_rt.clone();
-                    let timer_slot = rt_coalesce_timer.clone();
-                    let cb = Closure::<dyn FnMut()>::new(move || {
-                        if flag_rt.get() {
-                            return;
-                        }
-                        let mut taken: Option<i32> = None;
-                        timer_slot.update_value(|v| taken = v.take());
-                        if let Some(id) = taken {
-                            if let Some(w) = web_sys::window() {
-                                w.clear_interval_with_handle(id);
+                    connect_whiteboard_realtime(uid, move || {
+                        if pull_flag_rt.get() {
+                            // Coalesce concurrent realtime notifications so a burst of remote
+                            // strokes arriving mid-pull is never dropped: keep a helper timer
+                            // alive until the in-flight pull finishes, then pull once more.
+                            if rt_coalesce_timer.with_value(|v| v.is_some()) {
+                                return;
                             }
+                            let Some(win) = web_sys::window() else {
+                                return;
+                            };
+                            let pull_retry = pull_rt.clone();
+                            let flag_rt = pull_flag_rt.clone();
+                            let timer_slot = rt_coalesce_timer.clone();
+                            let cb = Closure::<dyn FnMut()>::new(move || {
+                                if flag_rt.get() {
+                                    return;
+                                }
+                                let mut taken: Option<i32> = None;
+                                timer_slot.update_value(|v| taken = v.take());
+                                if let Some(id) = taken {
+                                    if let Some(w) = web_sys::window() {
+                                        w.clear_interval_with_handle(id);
+                                    }
+                                }
+                                pull_retry(false);
+                            });
+                            if let Ok(h) = win.set_interval_with_callback_and_timeout_and_arguments_0(
+                                cb.as_ref().unchecked_ref(),
+                                280,
+                            ) {
+                                timer_slot.set_value(Some(h));
+                            }
+                            cb.forget();
+                        } else {
+                            pull_rt(false);
                         }
-                        pull_retry(false);
                     });
-                    if let Ok(h) = win.set_interval_with_callback_and_timeout_and_arguments_0(
-                        cb.as_ref().unchecked_ref(),
-                        280,
-                    ) {
-                        timer_slot.set_value(Some(h));
+                    if pending {
+                        flush_persist_now(local_dirty_rev.get_value(), false);
+                    } else {
+                        pull(false);
                     }
-                    cb.forget();
-                } else {
-                    pull_rt(false);
                 }
             });
         });
@@ -2797,7 +2868,6 @@ pub fn WhiteboardView() -> impl IntoView {
             let flush_interval = flush_persist_now.clone();
             let pull_flag_watchdog = pull_in_flight.clone();
             let pull_started_watchdog = pull_started_ms.clone();
-            let drag_interval = drag_state.clone();
             let last_fallback_poll_ms: StoredValue<u64> = StoredValue::new(now_ms());
             let interval_cb = Closure::<dyn FnMut()>::new(move || {
                 let visible = web_sys::window()
@@ -2821,15 +2891,15 @@ pub fn WhiteboardView() -> impl IntoView {
                         pull_started_watchdog.set(0);
                         let _ = cloud_status.try_set("error");
                     }
-                    let pointer_busy = is_drawing_freehand.get_value()
-                        || !matches!(&*drag_interval.borrow(), DragAction::None);
-                    if pointer_busy {
+                    if is_canvas_interacting() {
                         return;
                     }
                     let dirty = local_dirty.get_value();
                     let no_timer = persist_timer.get_value().is_none();
                     let not_uploading = !upload_in_flight.get_value();
-                    if dirty && no_timer && not_uploading {
+                    let idle_settled =
+                        now_ms().saturating_sub(last_local_edit_ms.get_value()) >= 2500;
+                    if dirty && no_timer && not_uploading && idle_settled {
                         flush_interval(local_dirty_rev.get_value(), false);
                     } else if !dirty
                         && no_timer
@@ -2849,7 +2919,9 @@ pub fn WhiteboardView() -> impl IntoView {
                         if auth.user.try_get_untracked().flatten().is_none() {
                             let _ = cloud_status.try_set("local");
                         } else if dirty {
-                            flush_interval(local_dirty_rev.get_value(), false);
+                            if idle_settled {
+                                flush_interval(local_dirty_rev.get_value(), false);
+                            }
                         } else {
                             let _ = cloud_status.try_set("synced");
                         }

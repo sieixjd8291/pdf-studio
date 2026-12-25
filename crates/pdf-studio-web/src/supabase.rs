@@ -1953,9 +1953,40 @@ fn flush_cloud_notebook_keepalive(
     notify_whiteboard_realtime(uid, notebook.updated_at, None);
 }
 
+pub(crate) async fn yield_to_frame() {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let hidden = win.document().map(|d| d.hidden()).unwrap_or(false);
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let resolve_raf = resolve.clone();
+        if !hidden {
+            let cb = Closure::once(move || {
+                let _ = resolve_raf.call0(&wasm_bindgen::JsValue::NULL);
+            });
+            if win
+                .request_animation_frame(cb.as_ref().unchecked_ref())
+                .is_ok()
+            {
+                cb.forget();
+                return;
+            }
+        }
+        let cb = Closure::once(move || {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            0,
+        );
+        cb.forget();
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
 pub fn enqueue_cloud_notebook_save_with_callback<F>(
     uid: String,
-    mut notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
+    notebook: pdf_studio_core::whiteboard::NotebookWorkspace,
     tombstones: HashMap<String, u64>,
     known: Option<String>,
     on_complete: F,
@@ -1970,7 +2001,6 @@ pub fn enqueue_cloud_notebook_save_with_callback<F>(
         on_complete(Err("Not signed in.".into()));
         return;
     }
-    crate::storage::offload_notebook_media_in_place(&mut notebook);
     let compact_notebook = notebook;
     type SaveCallback = Box<dyn Fn(Result<CloudNotebookSaveOutcome, String>)>;
     // One writer per account. While an upload runs, coalesce into the latest snapshot + callback,
