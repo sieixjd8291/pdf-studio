@@ -207,12 +207,6 @@ async fn index_conditional(uid: &str, use_http_etag: bool) -> Result<IndexFetch,
     }
     Ok(IndexFetch::Found(m))
 }
-async fn index(uid: &str) -> Result<Option<Manifest>, String> {
-    match index_conditional(uid, false).await? {
-        IndexFetch::Found(m) => Ok(Some(m)),
-        IndexFetch::NotFound | IndexFetch::NotModified => Ok(None),
-    }
-}
 async fn load(uid: &str, m: &Manifest) -> Result<CloudNotebookPayload, String> {
     let mut loaded = HashMap::new();
     let mut missing = Vec::new();
@@ -375,10 +369,18 @@ pub(super) async fn sync_whiteboard_chunks_to_cloud(
 ) -> Result<CloudNotebookSaveOutcome, String> {
     let mut did_merge_remote = false;
     for attempt in 0..3 {
-        let base = index(uid).await?;
+        let (base, skip_remote_load) = match index_conditional(uid, attempt == 0 && known.is_some()).await? {
+            IndexFetch::NotModified => (None, true),
+            IndexFetch::NotFound => (None, false),
+            IndexFetch::Found(m) => {
+                let matches_known = attempt == 0 && known == Some(tag(&m)?.as_str());
+                (Some(m), matches_known)
+            }
+        };
         let remote = match &base {
-            Some(m) if attempt == 0 && known == Some(tag(m)?.as_str()) => None,
+            Some(_) if skip_remote_load => None,
             Some(m) => Some(load(uid, m).await?),
+            None if skip_remote_load => None,
             None => legacy(uid).await?.map(|(payload, _)| payload),
         };
         if let Some(remote) = remote {

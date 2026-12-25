@@ -252,11 +252,7 @@ async fn sha256_challenge(verifier: &str) -> Result<String, String> {
 pub async fn start_pkce_connect(provider: CloudProvider) -> Result<String, String> {
     let client_id = provider_client_id(provider);
     if client_id.is_empty() {
-        return Err(format!(
-            "{} is not configured. Set {} to enable linking.",
-            provider.display_name(),
-            provider.env_var_name()
-        ));
+        return Err(format!("{} is not configured.", provider.display_name()));
     }
 
     let verifier = random_url_safe(64);
@@ -281,20 +277,10 @@ pub async fn start_pkce_connect(provider: CloudProvider) -> Result<String, Strin
     );
 
     let win = web_sys::window().ok_or("No browser window")?;
-    let popup = win.open_with_url_and_target_and_features(
-        &auth_url,
-        "pdf_studio_cloud_oauth",
-        "width=520,height=660,menubar=no,toolbar=no,status=no",
-    );
-
-    match popup {
-        Ok(Some(_)) => Ok(format!("Opened {} sign-in window…", provider.display_name())),
-        _ => {
-            // Popup blocked — fall back to same-tab redirect.
-            let _ = win.location().set_href(&auth_url);
-            Ok(format!("Redirecting to {}…", provider.display_name()))
-        }
-    }
+    win.location()
+        .set_href(&auth_url)
+        .map_err(|_| format!("Unable to open {} sign-in.", provider.display_name()))?;
+    Ok(format!("Redirecting to {}…", provider.display_name()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
